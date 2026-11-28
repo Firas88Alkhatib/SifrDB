@@ -1,0 +1,36 @@
+# Rust build output
+/target
+kernel/target
+**/*.rs.bk
+*.pdb
+
+# Cargo.lock is committed: this is a binary crate
+
+# Coverage / profiling
+*.profraw
+*.profdata
+/coverage
+lcov.info
+tarpaulin-report.html
+perf.data*
+flamegraph.svg
+
+# Local database files created during development
+/data
+*.db
+*.db-journal
+*.wal
+*.log
+
+# Environment / secrets
+.env
+.env.*
+
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Claude Code local files
+CLAUDE.local.md
+.claude/settings.local.json

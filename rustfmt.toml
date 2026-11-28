@@ -1,0 +1,3 @@
+max_width = 120
+control_brace_style = "AlwaysSameLine"
+use_small_heuristics = "Max"

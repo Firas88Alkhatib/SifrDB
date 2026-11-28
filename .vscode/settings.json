@@ -1,0 +1,10 @@
+{
+  "rust-analyzer.cargo.target": "x86_64-unknown-none",
+  "rust-analyzer.linkedProjects": ["kernel/Cargo.toml"],
+  "rust-analyzer.inlayHints.typeHints.enable": false,
+  "rust-analyzer.inlayHints.parameterHints.enable": false,
+  "rust-analyzer.inlayHints.chainingHints.enable": false,
+  "rust-analyzer.inlayHints.closingBraceHints.enable": false,
+  "rust-analyzer.lens.implementations.enable": false,
+  "rust-analyzer.cargo.allTargets": false
+}
