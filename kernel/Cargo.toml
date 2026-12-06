@@ -9,3 +9,8 @@ bootloader_api = "0.11.17"
 spin = "0.12.3"
 uart_16550 = "0.9.0"
 x86_64 = "0.15.5"
+acpi_crate = { package = "acpi", version = "6.1.1" }
+buddy-slab-allocator = "=0.4.8"
+llfree = { git = "https://github.com/luhsra/llfree-rs.git", features = [
+  "tree_huge_32",
+] }

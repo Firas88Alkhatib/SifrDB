@@ -24,6 +24,7 @@ macro_rules! info {
     };
 }
 
+#[allow(unused_macros)]
 macro_rules! error {
     () => (s_print!("\n"));
     ($($arg:tt)*) => {

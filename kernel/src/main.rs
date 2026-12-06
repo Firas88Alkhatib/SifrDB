@@ -3,11 +3,17 @@
 #![feature(custom_test_frameworks)]
 #![test_runner(crate::test_runner)]
 
-use bootloader_api::{BootInfo, BootloaderConfig, config::Mapping, entry_point, info};
+extern crate alloc;
+
+use alloc::vec;
+use bootloader_api::{BootInfo, BootloaderConfig, config::Mapping, entry_point};
 use core::panic::PanicInfo;
 
 #[macro_use]
 mod drivers;
+mod acpi;
+mod cpu;
+mod memory;
 
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
@@ -16,20 +22,28 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
 };
 
 entry_point!(kernal_start, config = &BOOTLOADER_CONFIG);
-fn kernal_start(_boot_info: &'static mut BootInfo) -> ! {
+fn kernal_start(boot_info: &'static mut BootInfo) -> ! {
+    init(boot_info).unwrap_or_else(|e| panic!("{e}"));
+    cpu::halt_loop()
+}
+
+fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     drivers::serial::init();
     info!("SifrDB Kernel starting...");
-    loop {
-        x86_64::instructions::hlt()
-    }
+    memory::init_mapping(boot_info)?;
+    acpi::init(&boot_info)?;
+    let mut bfa = memory::boot_frame_allocator::BootFrameAllocator::new(&mut boot_info.memory_regions);
+    cpu::init_cpu_map(&mut bfa)?;
+
+    memory::init(bfa)?;
+
+    Ok(())
 }
 
 #[panic_handler]
 pub fn panic(info: &PanicInfo) -> ! {
     s_println!("[PANIC] {}", info);
-    loop {
-        x86_64::instructions::hlt()
-    }
+    cpu::halt_loop()
 }
 
 pub fn test_runner(tests: &[&dyn Fn()]) {
