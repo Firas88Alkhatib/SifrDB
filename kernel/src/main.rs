@@ -1,11 +1,10 @@
 #![no_std]
 #![no_main]
-#![feature(custom_test_frameworks)]
+#![feature(custom_test_frameworks, abi_x86_interrupt)]
 #![test_runner(crate::test_runner)]
 
 extern crate alloc;
 
-use alloc::vec;
 use bootloader_api::{BootInfo, BootloaderConfig, config::Mapping, entry_point};
 use core::panic::PanicInfo;
 
@@ -34,8 +33,8 @@ fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     acpi::init(&boot_info)?;
     let mut bfa = memory::boot_frame_allocator::BootFrameAllocator::new(&mut boot_info.memory_regions);
     cpu::init_cpu_map(&mut bfa)?;
-
     memory::init(bfa)?;
+    cpu::per_cpu::per_cpu_init()?;
 
     Ok(())
 }

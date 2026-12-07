@@ -14,3 +14,5 @@ buddy-slab-allocator = "=0.4.8"
 llfree = { git = "https://github.com/luhsra/llfree-rs.git", features = [
   "tree_huge_32",
 ] }
+raw-cpuid = "11.6.0"
+x2apic = "0.5.1"
