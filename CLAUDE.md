@@ -38,14 +38,16 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
 
 - `rust-toolchain.toml` pins `nightly-2026-11-28` with `rust-src`, `llvm-tools-preview`, `rustfmt`, `clippy`.
   Kernel target: `x86_64-unknown-none`. Edition 2024.
+- Workspace: `kernel` (has `forced-target = "x86_64-unknown-none"`), `xtask` (host). Root `cargo build/test` only
+  touch host crates. **Never** build the kernel and host crates in one command (`--workspace`): Cargo merges their
+  features (e.g. `bitflags/std`) and the kernel fails to build. Use `-p <package>` per package.
 - Dev machine: Linux under WSL2, with `/dev/kvm` and `qemu-system-x86_64`.
-- rust-analyzer is configured for `x86_64-unknown-none` (`.vscode/settings.json`).
+- rust-analyzer loads the root workspace and checks one package at a time (`.vscode/settings.json`).
 
 ## Commands
 
-Today (until roadmap 0.1 lands): `cargo run` builds the image (root `build.rs`, `bindeps`) and boots QEMU with a display.
-
-After M0 ([ADR 0008](docs/decisions/0008-build-tooling-xtask.md)):
+`cargo xtask` ([ADR 0008](docs/decisions/0008-build-tooling-xtask.md)); `build` and `run` exist, the rest arrive in M0.
+Add `--release` for an optimized build.
 
 | Command | What |
 |---|---|

@@ -8,26 +8,33 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
 
 ## M0 Foundation
 
-- [ ] **0.1 Workspace and xtask skeleton**
+- [x] **0.1 Workspace and xtask skeleton**
   - Root `Cargo.toml` becomes a workspace (`kernel`, `xtask`; `crates/*` added later). Remove root `build.rs`,
     `src/main.rs` and the `bindeps` artifact dependency.
   - `cargo xtask build` builds the kernel for `x86_64-unknown-none` and creates `target/.../uefi.img` with the
     `bootloader` crate. `cargo xtask run` boots it headless (`-nographic`, serial to stdio, KVM, q35, OVMF fetched by
     `ovmf-prebuilt`).
-  - Accept: `cargo xtask run` shows "SifrDB Kernel starting..." on the terminal; `cargo clippy` is clean for both
-    crates.
+  - Accept: `cargo xtask run` shows "SifrDB Kernel starting..." on the terminal; xtask is clippy-clean (the kernel's
+    existing clippy warnings moved to 0.4).
+  - Done: the kernel uses `forced-target` (nightly `per-package-target`). Lint each package on its own
+    (`cargo clippy -p xtask`, `cargo clippy -p SifrDB-kernel`): a `--workspace` build merges host features (e.g.
+    `bitflags/std`) into the kernel and fails.
   - Tests: none beyond the boot smoke check (the harness arrives in 0.2).
 - [ ] **0.2 In-QEMU test harness**
   - `#[test_case]` runner prints each test name and its result over serial; exits through `isa-debug-exit` (success/failure
     codes); panic in a test exits with failure; a QEMU timeout in xtask.
   - `cargo xtask qemu-test` builds the kernel test binary, wraps it in an image, runs it, and maps the exit code.
   - Accept: a passing and a deliberately failing sample test both produce the right exit status.
+  - From the 0.1 review: find kernel binaries from cargo's JSON output (`executable` of `compiler-artifact`), since test
+    binaries land in `deps/<name>-<hash>`; decode the isa-debug-exit code (`(value << 1) | 1`) in one place shared by
+    `run` and `qemu-test`.
 - [ ] **0.3 First kernel tests**
   - Heap Box/Vec allocation, frame allocation (4 KiB and 2 MiB alignment, free and reuse), CPU map contents, GS
     `get_cpu_id`, breakpoint exception returns, page-fault handler reached (expected-panic test).
 - [ ] **0.4 `cargo xtask ci` and cleanup**
-  - `ci` = fmt check, clippy (`-D warnings`), host tests, QEMU tests. Fix `kernal_start` and other small issues found
-    in M0 (each listed in the commit).
+  - `ci` = fmt check, clippy (`-D warnings`, one invocation per package), host tests, QEMU tests.
+  - Make the kernel clippy-clean (10 existing warnings: unused vectors, `GDT` acronym, needless casts, ...), fix
+    `kernal_start` and other small issues found in M0 (each listed in the commit).
 
 ## M1 Time and SMP
 

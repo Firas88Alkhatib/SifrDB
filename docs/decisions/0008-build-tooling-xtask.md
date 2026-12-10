@@ -19,3 +19,7 @@ is the single local gate.
 
 - Replaces the root `build.rs` and the `bindeps` artifact dependency (roadmap 0.1).
 - The pinned nightly is still needed for kernel features (`abi_x86_interrupt`, `custom_test_frameworks`).
+- The kernel package uses nightly `per-package-target` (`forced-target = "x86_64-unknown-none"`), so it always builds
+  for bare metal while `xtask` and `crates/*` build for the host. Consequence: never build the kernel and host crates
+  in one Cargo command (`--workspace`), because Cargo unifies their dependency features (e.g. `bitflags/std`) and the
+  kernel fails to build. Lint and build with `-p <package>`; `cargo xtask ci` does this.

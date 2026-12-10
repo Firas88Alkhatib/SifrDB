@@ -1,12 +1,11 @@
-[package]
-name = "SifrDB"
+[workspace]
+resolver = "3"
+members = ["kernel", "xtask"]
+# `cargo build/test` at the root only touch host crates; the kernel is built through `cargo xtask`.
+default-members = ["xtask"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 authors = ["Firas Alkhatib <firas88alkhatib@gmail.com>"]
-
-[dependencies]
-ovmf-prebuilt = "0.2.9"
-
-[build-dependencies]
-kernel = { path = "kernel", package = "SifrDB-kernel", artifact = "bin", target = "x86_64-unknown-none" }
-bootloader = "0.11.15"
+license = "MIT"

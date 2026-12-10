@@ -23,12 +23,13 @@ When the VM is already the isolation boundary, most of that is redundant. SifrDB
 
 - Rust
 - QEMU
-- A KVM-enabled environment
+- A KVM-enabled environment (falls back to slow TCG without `/dev/kvm`)
+- Network access on the first run (OVMF firmware is downloaded once into `target/ovmf`)
 
 ### Run
 
 ```bash
-cargo run
+cargo xtask run        # boots headless; serial output on the terminal, Ctrl-A X quits
 ```
 
 ## Contributing

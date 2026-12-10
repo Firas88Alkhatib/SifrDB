@@ -1,6 +1,5 @@
 # Rust build output
 /target
-kernel/target
 **/*.rs.bk
 *.pdb
 

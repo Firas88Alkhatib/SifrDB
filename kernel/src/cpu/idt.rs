@@ -4,12 +4,7 @@ use x86_64::{
     structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode},
 };
 
-use super::{
-    gdt::ist,
-    get_cpu_id, halt_loop,
-    lapic::read_lapic_error_status_register,
-    per_cpu::get_cpu_info,
-};
+use super::{gdt::ist, get_cpu_id, halt_loop, lapic::read_lapic_error_status_register, per_cpu::get_cpu_info};
 
 pub const TIMER_VECTOR: u8 = 32;
 pub const YILED_VECTOR: u8 = 33;
