@@ -30,8 +30,9 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     config
 };
 
-/// Brings up the boot CPU: serial, memory mapping, ACPI, the TSC clock, CPU map, frame allocator and heap, per-CPU
-/// state (GDT/TSS, IDT, LAPIC, GS), then the LAPIC timer calibration. Interrupts are enabled when it returns.
+/// Brings up the boot CPU: serial, memory mapping, ACPI, the TSC clock, CPU map, frame allocator, heap and kernel stacks,
+/// per-CPU state (GDT/TSS, IDT, LAPIC, GS), the LAPIC timer calibration, then starts every AP (they halt until roadmap
+/// 1.3). Interrupts are enabled when it returns.
 pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     drivers::serial::init();
     info!("SifrDB Kernel starting...");
@@ -41,10 +42,14 @@ pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     time::init()?;
     let mut bfa = memory::boot_frame_allocator::BootFrameAllocator::new(&mut boot_info.memory_regions);
     cpu::init_cpu_map(&mut bfa)?;
+    // Low pages for the AP trampoline, taken before LLFree gets every remaining frame.
+    cpu::smp::reserve_low_memory(&mut bfa)?;
     memory::init(bfa)?;
     cpu::per_cpu::per_cpu_init()?;
     // Needs this core's LAPIC (`per_cpu_init`) and the TSC frequency.
     time::init_lapic_timer()?;
+    // Needs this core's LAPIC (IPIs), `busy_wait`, and the stack allocator (`memory::init`).
+    cpu::smp::start_aps()?;
 
     Ok(())
 }

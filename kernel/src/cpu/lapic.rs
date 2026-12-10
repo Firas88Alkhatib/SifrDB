@@ -354,17 +354,22 @@ impl LapicState {
     }
 
     /// Writes the interrupt command register: `low` (vector, delivery mode, level, shorthand, ...) and the physical
-    /// destination APIC ID `dest`, in the layout of this core's mode. x2APIC: one 64-bit WRMSR to 0x830 with `dest`
-    /// in bits 63:32. xAPIC: `dest` into bits 31:24 of the high dword (0x310) first, since writing the low dword
-    /// (0x300) sends the IPI; then waits (bounded) until the delivery status clears, as the SDM asks before the next
-    /// ICR write. (The `x2apic` crate's `send_ipi` puts the xAPIC destination in bits 7:0 of the high dword.)
+    /// destination APIC ID `dest`, in the layout of this core's mode. x2APIC: MFENCE; LFENCE (so earlier stores are
+    /// visible to the target first), then one 64-bit WRMSR to 0x830 with `dest` in bits 63:32. xAPIC: `dest` into
+    /// bits 31:24 of the high dword (0x310) first, since writing the low dword (0x300) sends the IPI; then waits
+    /// (bounded) until the delivery status clears, as the SDM asks before the next ICR write. xAPIC MMIO writes are
+    /// uncached and already ordered after earlier stores, so they need no fence. (The `x2apic` crate's `send_ipi` puts the xAPIC destination in bits 7:0 of the high dword.)
     ///
     /// # Panics
     ///
     /// xAPIC: if `dest` does not fit in 8 bits, or the LAPIC never accepts the IPI.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests; IPIs arrive with roadmap 1.2"))]
     pub fn write_icr(&mut self, dest: u32, low: u32) {
         if self.regs.is_x2apic() {
+            // SAFETY: MFENCE; LFENCE only order memory accesses and instruction execution. A WRMSR to the x2APIC ICR
+            // is not serializing and may run before earlier stores are globally visible (SDM Vol. 3A, "x2APIC
+            // Register Address Space"), so the target could miss data written for it; this is Linux's
+            // `weak_wrmsr_fence`. No `nomem`: it is also a compiler barrier for those stores.
+            unsafe { asm!("mfence", "lfence", options(nostack, preserves_flags)) };
             // SAFETY: x2APIC mode, where the ICR is the 64-bit MSR 0x830; `&mut self` is this core's state, and the
             // caller chose the IPI (its target must handle it).
             unsafe { Msr::new(ICR_LOW.msr).write((u64::from(dest) << 32) | u64::from(low)) };

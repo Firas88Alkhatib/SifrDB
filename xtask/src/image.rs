@@ -53,14 +53,25 @@ pub fn build_tests(opts: &BuildOptions) -> Result<Vec<TestExecutable>> {
         .collect()
 }
 
-/// Writes `<executable>.img` next to the executable, so every executable has its own image.
+/// Writes `<executable>.img` next to the executable, so every executable has its own image. Written to a per-process
+/// temporary file, then renamed over the image: a QEMU of a concurrent xtask run that has the old image open keeps
+/// reading the old file instead of a half-written one.
 fn create_image(executable: &Path) -> Result<PathBuf> {
     let mut name = OsString::from(executable.as_os_str());
     name.push(".img");
-    let image = PathBuf::from(name);
-    UefiBoot::new(executable)
-        .create_disk_image(&image)
-        .map_err(|e| format!("creating UEFI image for {}: {e}", executable.display()))?;
+    let image = PathBuf::from(&name);
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(name);
+    let created = UefiBoot::new(executable)
+        .create_disk_image(&tmp)
+        .map_err(|e| format!("creating UEFI image for {}: {e}", executable.display()))
+        .and_then(|()| {
+            std::fs::rename(&tmp, &image).map_err(|e| format!("renaming {} to {}: {e}", tmp.display(), image.display()))
+        });
+    if created.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    created?;
     Ok(image)
 }
 

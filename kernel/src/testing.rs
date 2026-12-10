@@ -61,6 +61,17 @@ pub fn test_panic(info: &core::panic::PanicInfo) -> ! {
     exit_qemu(QemuExitCode::Failed)
 }
 
+/// Start of the unmapped guard page below this core's double-fault IST stack, for `tests/stack_guard.rs`.
+///
+/// # Safety
+///
+/// `init` has run and the caller is on the boot CPU (its `PerCPU` exists).
+pub unsafe fn double_fault_stack_guard() -> u64 {
+    // SAFETY: the caller guarantees `per_cpu_init` ran on this core.
+    let gdt = unsafe { crate::cpu::per_cpu::get_cpu_info() }.gdt;
+    gdt.ist_stack(crate::cpu::gdt::ist::DOUBLE_FAULT).guard().as_u64()
+}
+
 #[test_case]
 fn harness_runs_a_passing_test() {
     // `black_box` keeps the check at run time (and keeps clippy's `eq_op` quiet).

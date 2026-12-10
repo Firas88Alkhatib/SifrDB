@@ -91,6 +91,27 @@ impl LLFreeFrameAllocator {
         Some(PhysAddr::new(self.base_addr + frame.0 as u64 * Size4KiB::SIZE))
     }
 
+    /// Test helper: whether LLFree could hand out the 4 KiB frame at `phys` right now (it owns it and it is free).
+    /// Frames outside LLFree's range or never handed to it (boot allocations) report `false`.
+    ///
+    /// Test-only because it is not side-effect free: allocating and freeing through the global trees can steal or
+    /// demote another core's tree reservation, and a free frame held in a core's reservation may report `false`.
+    #[cfg(test)]
+    pub fn is_free(&self, phys: PhysAddr) -> bool {
+        let Some(offset) = phys.as_u64().checked_sub(self.base_addr) else { return false };
+        let id = FrameId((offset / Size4KiB::SIZE) as usize);
+        // `local: None` asks the global trees: a request for a specific frame through a core's reservation underflows
+        // inside LLFree (`get_local`: `(1 << order) - free`) when the frame is in another tree.
+        let request = Request::new(0, Class(0), None);
+        match self.inner.get(Some(id), request) {
+            Ok((frame, _)) => {
+                self.inner.put(frame, request).expect("LLFree rejected a frame it just handed out");
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// # Safety
     /// `frame` must have been returned by `allocate::<PS>` and must no longer be in use.
     pub unsafe fn deallocate<PS: PageSize>(&self, frame: PhysFrame<PS>) {
@@ -250,6 +271,18 @@ mod tests {
     #[test_case]
     fn freed_huge_frame_can_be_allocated_again() {
         check_freed_frame_is_allocatable_again::<Size2MiB>();
+    }
+
+    /// `is_free` (used to prove boot allocations never reach LLFree) must see a frame's state, or such checks would pass
+    /// vacuously.
+    #[test_case]
+    fn is_free_tracks_allocation() {
+        let alloc = get_frame_allocator();
+        let frame: PhysFrame<Size4KiB> = alloc.allocate().expect("out of 4 KiB frames");
+        assert!(!alloc.is_free(frame.start_address()), "a live frame reports free");
+        // SAFETY: allocated above and never used.
+        unsafe { alloc.deallocate(frame) };
+        assert!(alloc.is_free(frame.start_address()), "a freed frame reports not free");
     }
 
     #[test_case]

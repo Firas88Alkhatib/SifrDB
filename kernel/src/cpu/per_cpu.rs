@@ -50,7 +50,7 @@ pub fn per_cpu_init() -> Result<(), &'static str> {
     let cpu_id = get_cpu_id_by_lapic_id(super::current_apic_id().ok_or("CPUID reports no APIC ID")?)
         .ok_or("Failed to get CPU id")?;
 
-    let gdt = Gdt::new();
+    let gdt = Gdt::new()?;
     gdt.load();
 
     let static_per_cpu = Box::leak(Box::new(PerCPU {

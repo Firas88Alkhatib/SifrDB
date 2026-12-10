@@ -5,7 +5,7 @@ use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
-    process::{Command, ExitCode, ExitStatus, Stdio},
+    process::{self, Command, ExitCode, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -44,10 +44,18 @@ pub enum TestRun {
     TimedOut,
 }
 
+/// How to configure the virtual machine (beyond the fixed shape: q35, 4 GiB, 4 CPUs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QemuOptions {
+    /// Hide x2APIC from the guest (`-cpu ...,-x2apic`), so the kernel uses xAPIC MMIO (and its IPI path).
+    pub no_x2apic: bool,
+}
+
 /// Boots `image` with serial (and the QEMU monitor, multiplexed) on stdio. Success when the user quits (exit 0) or the
 /// kernel reports success.
-pub fn run(image: &Path) -> Result<ExitCode> {
-    let status = command(image)?.status().map_err(|e| format!("running qemu-system-x86_64: {e}"))?;
+pub fn run(image: &Path, opts: QemuOptions) -> Result<ExitCode> {
+    let mut vm = Vm::new(image, opts)?;
+    let status = vm.command.status().map_err(|e| format!("running qemu-system-x86_64: {e}"))?;
     Ok(match Outcome::from_status(status) {
         Outcome::Success | Outcome::NoReport(Some(0)) => ExitCode::SUCCESS,
         Outcome::Failed => {
@@ -62,9 +70,9 @@ pub fn run(image: &Path) -> Result<ExitCode> {
 }
 
 /// Boots `image` headless with no stdin, killing QEMU if it runs longer than `timeout`.
-pub fn run_test(image: &Path, timeout: Duration) -> Result<TestRun> {
-    let mut child =
-        command(image)?.stdin(Stdio::null()).spawn().map_err(|e| format!("running qemu-system-x86_64: {e}"))?;
+pub fn run_test(image: &Path, opts: QemuOptions, timeout: Duration) -> Result<TestRun> {
+    let mut vm = Vm::new(image, opts)?;
+    let mut child = vm.command.stdin(Stdio::null()).spawn().map_err(|e| format!("running qemu-system-x86_64: {e}"))?;
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -87,37 +95,64 @@ pub fn run_test(image: &Path, timeout: Duration) -> Result<TestRun> {
     }
 }
 
-/// The QEMU command line shared by `run` and `qemu-test`.
-fn command(image: &Path) -> Result<Command> {
-    // The first run downloads OVMF (needs network); later runs use the cached copy.
-    let ovmf = Prebuilt::fetch(Source::LATEST, target_dir().join("ovmf")).map_err(|e| format!("fetching OVMF: {e}"))?;
-    let code = ovmf.get_file(Arch::X64, FileType::Code);
-    // OVMF writes to its variable store, so each run gets a fresh, writable copy named after the image, so images in
-    // the same directory don't share one.
-    let vars = vars_path(image);
-    fs::copy(ovmf.get_file(Arch::X64, FileType::Vars), &vars)
-        .map_err(|e| format!("copying OVMF vars to {}: {e}", vars.display()))?;
-
-    let mut cmd = Command::new("qemu-system-x86_64");
-    cmd.args(["-machine", "q35", "-m", "4G", "-smp", "4", "-nographic", "-no-reboot"]);
-    let forced = env::var(ACCEL_ENV).ok();
-    let accel = choose_accel(forced.as_deref(), kvm_available())?;
-    if accel == Accel::Tcg && forced.is_none() {
-        eprintln!("xtask: /dev/kvm is not usable, falling back to TCG (slow)");
-    }
-    cmd.args(accel.qemu_args());
-    cmd.arg("-drive").arg(format!("if=pflash,format=raw,readonly=on,file={}", code.display()));
-    cmd.arg("-drive").arg(format!("if=pflash,format=raw,file={}", vars.display()));
-    cmd.arg("-drive").arg(format!("format=raw,file={}", image.display()));
-    // Lets the kernel end the run with an exit code (see `Outcome`).
-    cmd.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
-    Ok(cmd)
+/// A QEMU command line plus this run's private OVMF variable store, deleted when the run is over (drop).
+struct Vm {
+    command: Command,
+    vars: PathBuf,
 }
 
-/// `<image>.vars.fd`.
-fn vars_path(image: &Path) -> PathBuf {
+impl Vm {
+    fn new(image: &Path, opts: QemuOptions) -> Result<Vm> {
+        // The first run downloads OVMF (needs network); later runs use the cached copy.
+        let ovmf =
+            Prebuilt::fetch(Source::LATEST, target_dir().join("ovmf")).map_err(|e| format!("fetching OVMF: {e}"))?;
+        let code = ovmf.get_file(Arch::X64, FileType::Code);
+        // OVMF writes to its variable store, so each run gets a fresh, writable copy of its own (see `vars_path`).
+        let vars = vars_path(image, process::id());
+        fs::copy(ovmf.get_file(Arch::X64, FileType::Vars), &vars)
+            .map_err(|e| format!("copying OVMF vars to {}: {e}", vars.display()))?;
+        // Owns `vars` from here on, so an early return below still deletes it.
+        let mut vm = Vm { command: Command::new("qemu-system-x86_64"), vars };
+
+        let forced = env::var(ACCEL_ENV).ok();
+        let accel = choose_accel(forced.as_deref(), kvm_available())?;
+        if accel == Accel::Tcg && forced.is_none() {
+            eprintln!("xtask: /dev/kvm is not usable, falling back to TCG (slow)");
+        }
+        vm.command.args(qemu_args(accel, opts, &code, &vm.vars, image));
+        Ok(vm)
+    }
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.vars);
+    }
+}
+
+/// The QEMU arguments shared by `run` and `qemu-test`.
+fn qemu_args(accel: Accel, opts: QemuOptions, ovmf_code: &Path, vars: &Path, image: &Path) -> Vec<String> {
+    let mut args: Vec<String> =
+        ["-machine", "q35", "-m", "4G", "-smp", "4", "-nographic", "-no-reboot"].map(str::to_owned).to_vec();
+    args.extend(["-accel".to_owned(), accel.name().to_owned(), "-cpu".to_owned(), accel.cpu(opts)]);
+    args.push("-drive".to_owned());
+    args.push(format!("if=pflash,format=raw,readonly=on,file={}", ovmf_code.display()));
+    args.push("-drive".to_owned());
+    args.push(format!("if=pflash,format=raw,file={}", vars.display()));
+    // `snapshot=on`: guest writes go to a temporary overlay and the image is only opened for reading, so concurrent
+    // runs of the same image don't fight over QEMU's write lock (and a run can't modify the image).
+    args.push("-drive".to_owned());
+    args.push(format!("format=raw,snapshot=on,file={}", image.display()));
+    // Lets the kernel end the run with an exit code (see `Outcome`).
+    args.extend(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"].map(str::to_owned));
+    args
+}
+
+/// `<image>.vars.<pid>.fd`: per image, so images in the same directory don't share one, and per xtask process, so two
+/// concurrent runs of the same image don't either (QEMU write-locks it). Deleted after the run.
+fn vars_path(image: &Path, pid: u32) -> PathBuf {
     let mut name = OsString::from(image.as_os_str());
-    name.push(".vars.fd");
+    name.push(format!(".vars.{pid}.fd"));
     PathBuf::from(name)
 }
 
@@ -132,14 +167,22 @@ enum Accel {
 }
 
 impl Accel {
-    fn qemu_args(self) -> [&'static str; 4] {
+    fn name(self) -> &'static str {
         match self {
+            Accel::Kvm => "kvm",
+            Accel::Tcg => "tcg",
+        }
+    }
+
+    fn cpu(self, opts: QemuOptions) -> String {
+        let base = match self {
             // `+invtsc` exposes the invariant-TSC bit (CPUID 0x80000007 EDX[8]); it blocks live migration, which we
             // don't use. With it, QEMU also fills the hypervisor timing leaf 0x40000010 (TSC and LAPIC kHz).
-            Accel::Kvm => ["-accel", "kvm", "-cpu", "host,+invtsc"],
+            Accel::Kvm => "host,+invtsc",
             // TCG can't provide invtsc (QEMU warns and drops it), so it is not requested.
-            Accel::Tcg => ["-accel", "tcg", "-cpu", "max"],
-        }
+            Accel::Tcg => "max",
+        };
+        if opts.no_x2apic { format!("{base},-x2apic") } else { base.to_owned() }
     }
 }
 
@@ -199,12 +242,39 @@ mod tests {
 
     #[test]
     fn kvm_requests_invariant_tsc() {
-        assert_eq!(Accel::Kvm.qemu_args(), ["-accel", "kvm", "-cpu", "host,+invtsc"]);
-        assert_eq!(Accel::Tcg.qemu_args(), ["-accel", "tcg", "-cpu", "max"]);
+        let x2apic = QemuOptions::default();
+        assert_eq!(Accel::Kvm.cpu(x2apic), "host,+invtsc");
+        assert_eq!(Accel::Tcg.cpu(x2apic), "max");
     }
 
     #[test]
-    fn vars_file_is_per_image() {
-        assert_eq!(vars_path(Path::new("/t/deps/k-abc.img")), Path::new("/t/deps/k-abc.img.vars.fd"));
+    fn no_x2apic_hides_it_from_the_guest() {
+        let opts = QemuOptions { no_x2apic: true };
+        assert_eq!(Accel::Kvm.cpu(opts), "host,+invtsc,-x2apic");
+        assert_eq!(Accel::Tcg.cpu(opts), "max,-x2apic");
+    }
+
+    #[test]
+    fn command_line() {
+        let args = qemu_args(
+            Accel::Kvm,
+            QemuOptions { no_x2apic: true },
+            Path::new("/o/code.fd"),
+            Path::new("/t/k.img.vars.7.fd"),
+            Path::new("/t/k.img"),
+        );
+        assert_eq!(
+            args.join(" "),
+            "-machine q35 -m 4G -smp 4 -nographic -no-reboot -accel kvm -cpu host,+invtsc,-x2apic \
+             -drive if=pflash,format=raw,readonly=on,file=/o/code.fd -drive if=pflash,format=raw,file=/t/k.img.vars.7.fd \
+             -drive format=raw,snapshot=on,file=/t/k.img -device isa-debug-exit,iobase=0xf4,iosize=0x04"
+        );
+        let default = qemu_args(Accel::Tcg, QemuOptions::default(), Path::new("c"), Path::new("v"), Path::new("i"));
+        assert!(default.join(" ").contains("-accel tcg -cpu max -drive"));
+    }
+
+    #[test]
+    fn vars_file_is_per_image_and_process() {
+        assert_eq!(vars_path(Path::new("/t/deps/k-abc.img"), 42), Path::new("/t/deps/k-abc.img.vars.42.fd"));
     }
 }

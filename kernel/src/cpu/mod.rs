@@ -14,10 +14,11 @@ use crate::{
     memory::boot_frame_allocator::BootFrameAllocator,
 };
 
-mod gdt;
+pub(crate) mod gdt;
 pub(crate) mod idt;
 pub(crate) mod lapic;
 pub mod per_cpu;
+pub mod smp;
 
 /// `repr(transparent)`: `get_cpu_id` reads it as a plain `usize` at `gs:[0]`.
 #[repr(transparent)]

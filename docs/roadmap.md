@@ -78,10 +78,28 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
     once APs run (1.3; all vCPUs share one TSC under KVM); a callback/reactor hook for timer interrupts (2.3); the
     `x2apic` crate's `send_ipi_self` writes to MMIO offset 0xFFFF in xAPIC mode and `send_ipi` puts the xAPIC
     destination in the wrong ICR bits, so IPIs (1.2) must use `LapicState::write_icr`, not the crate.
-- [ ] **1.2 AP trampoline**: INIT-SIPI-SIPI, real mode → long mode trampoline below 1 MiB, a stack per AP (guard page).
+- [x] **1.2 AP trampoline**: INIT-SIPI-SIPI, real mode → long mode trampoline below 1 MiB, a stack per AP (guard page).
   Also give the IST stacks (double fault etc., `cpu/gdt.rs`) guard pages: today they come from the heap, so an overflow
   during panic formatting silently corrupts the heap (0.3 review).
   Tests: every AP reaches Rust code and reports its APIC ID.
+  - Done: `kernel/src/cpu/smp/` starts the APs one at a time from `lib::init` (after `init_lapic_timer`) with
+    `LapicState::write_icr` (INIT, 10 ms, SIPI, 200 µs, a second SIPI only if the trampoline has not set `started`,
+    then 100 ms for `ready` or an `Err`). The trampoline (`smp/trampoline.rs`, AT&T `global_asm!`) is copied into a
+    page below 0xA0000 taken by `BootFrameAllocator::alloc_below` before LLFree exists; a parameter block at offset
+    0x800 carries the GDT, far pointers, the BSP's CR0/CR4/EFER/PAT, CR3s, stack, entry and CPU index. The AP switches
+    modes on transition page tables (4 frames, the highest free ones below 4 GiB via `alloc_top_below`: a copy of the
+    active tables along the path to the trampoline page, sharing every other mapping, plus its identity map), reloads
+    GDTR with the GDT's physical-memory-window address and calls `ap_entry`, which loads the kernel CR3, points GS at
+    its CPU-map entry, records its APIC ID and RSP, sets `ready` (release) and halts. `memory/vmm.rs` claims a free
+    higher-half level-4 entry and maps guarded stacks (4 KiB guard unmapped, RW + NX pages from LLFree, bump
+    allocated): 128 KiB per AP and the 16 KiB IST stacks (the heap version is gone). Verified under KVM (x2APIC and
+    xAPIC) and TCG.
+  - Follow-ups: start the APs in parallel (one INIT-SIPI-SIPI broadcast or overlapping waits) to cut the ~10 ms per AP
+    boot cost; APs run on the trampoline GDT and have no IDT (an NMI would triple-fault) until 1.3; a huge page on the
+    trampoline's path in the active tables could be split instead of refused; `LapicState::write_icr` panics (and
+    leaves the debug `lapic_borrowed` flag set) if an xAPIC never accepts an IPI; the 5 reserved low pages are never
+    reclaimed. `cargo xtask ci` runs the debug QEMU tests a second time with x2APIC hidden (`--no-x2apic`), so the
+    xAPIC IPI path is covered.
 - [ ] **1.3 Per-core init on APs**: GDT/TSS/IDT/LAPIC/GS on every AP, a "core ready" barrier. Tests: every core's
   `get_cpu_id` is unique and matches the CPU map; heap and frame allocation work concurrently on all cores.
 

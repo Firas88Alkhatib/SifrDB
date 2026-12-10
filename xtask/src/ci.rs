@@ -6,7 +6,9 @@ use std::{
 };
 
 use crate::{
-    BuildOptions, Profile, Result, qemu_test,
+    BuildOptions, Profile, Result,
+    qemu::QemuOptions,
+    qemu_test,
     workspace::{self, Members, cargo, run_status},
 };
 
@@ -30,14 +32,19 @@ pub fn run(timeout: Duration) -> bool {
     let release = BuildOptions { profile: Profile::Release, features: None };
     let selftest = BuildOptions { profile: Profile::Debug, features: Some(HARNESS_SELFTEST_FEATURE.to_owned()) };
 
+    let x2apic = QemuOptions::default();
+    let xapic = QemuOptions { no_x2apic: true };
+
     type Stage<'a> = (&'static str, Box<dyn Fn() -> StageResult + 'a>);
-    let stages: [Stage; 6] = [
+    let stages: [Stage; 7] = [
         ("fmt", Box::new(fmt_check)),
         ("clippy", Box::new(|| clippy(members.as_ref()?))),
         ("host-tests", Box::new(|| check(host_tests(members.as_ref()?), "a host test failed"))),
-        ("qemu-tests", Box::new(|| qemu_tests(&debug, timeout))),
-        ("qemu-tests-release", Box::new(|| qemu_tests(&release, timeout))),
-        ("harness-selftest", Box::new(|| selftest_verdict(qemu_test::run(&selftest, timeout)))),
+        ("qemu-tests", Box::new(|| qemu_tests(&debug, x2apic, timeout))),
+        ("qemu-tests-release", Box::new(|| qemu_tests(&release, x2apic, timeout))),
+        // The same debug tests with x2APIC hidden, so the xAPIC (MMIO) LAPIC and IPI paths run too.
+        ("qemu-tests-xapic", Box::new(|| qemu_tests(&debug, xapic, timeout))),
+        ("harness-selftest", Box::new(|| selftest_verdict(qemu_test::run(&selftest, x2apic, timeout)))),
     ];
 
     let mut reports = Vec::with_capacity(stages.len());
@@ -99,8 +106,8 @@ fn clippy_invocations(members: &Members) -> Vec<(String, Vec<String>)> {
     all
 }
 
-fn qemu_tests(opts: &BuildOptions, timeout: Duration) -> StageResult {
-    let report = qemu_test::run(opts, timeout).map_err(|e| e.to_string())?;
+fn qemu_tests(opts: &BuildOptions, qemu_opts: QemuOptions, timeout: Duration) -> StageResult {
+    let report = qemu_test::run(opts, qemu_opts, timeout).map_err(|e| e.to_string())?;
     if report.passed() { Ok(()) } else { Err("a kernel test executable did not report success".to_owned()) }
 }
 

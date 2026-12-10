@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     BuildOptions, Result, image,
-    qemu::{self, Outcome, TestRun},
+    qemu::{self, Outcome, QemuOptions, TestRun},
 };
 
 /// One kernel test executable's run.
@@ -64,12 +64,12 @@ impl Report {
 
 /// Builds every kernel test executable, runs each in QEMU and prints a summary. `Err` means nothing could be run (a
 /// build error, ...); per-executable failures, including QEMU errors, are in the report.
-pub fn run(opts: &BuildOptions, timeout: Duration) -> Result<Report> {
+pub fn run(opts: &BuildOptions, qemu_opts: QemuOptions, timeout: Duration) -> Result<Report> {
     let tests = image::build_tests(opts)?;
     let mut runs = Vec::with_capacity(tests.len());
     for test in tests {
         println!("\nxtask: running {}", display_name(&test.executable));
-        let result = qemu::run_test(&test.image, timeout).map_err(|e| e.to_string());
+        let result = qemu::run_test(&test.image, qemu_opts, timeout).map_err(|e| e.to_string());
         if let Err(e) = &result {
             eprintln!("xtask: {e}");
         }

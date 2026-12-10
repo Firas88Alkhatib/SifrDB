@@ -1,7 +1,5 @@
 use alloc::boxed::Box;
-use core::mem::MaybeUninit;
 use x86_64::{
-    VirtAddr,
     instructions::tables::load_tss,
     registers::segmentation::{self, Segment},
     structures::{
@@ -10,25 +8,20 @@ use x86_64::{
     },
 };
 
+use crate::memory::vmm::{self, GuardedStack};
+
 /// Interrupt Stack Table slots in the TSS. The IDT entries must use the same index (`set_stack_index`).
 pub mod ist {
     pub const NMI: u16 = 0;
     pub const DOUBLE_FAULT: u16 = 1;
     pub const MACHINE_CHECK: u16 = 2;
+    /// The slots `Gdt::new` fills.
+    pub const USED: [u16; 3] = [NMI, DOUBLE_FAULT, MACHINE_CHECK];
 }
 
-const STACK_SIZE: usize = 16 * 1024;
-
-/// 16-byte alignment, as the System V ABI expects for the stack pointer.
-#[repr(C, align(16))]
-struct Stack([u8; STACK_SIZE]);
-
-/// Allocates a stack that lives forever and returns its top (stacks grow down).
-fn alloc_stack() -> VirtAddr {
-    // `new_uninit` avoids building the 16 KiB array on the current stack first.
-    let stack: &'static mut MaybeUninit<Stack> = Box::leak(Box::new_uninit());
-    VirtAddr::from_ptr(stack.as_ptr()) + STACK_SIZE as u64
-}
+/// Size of each IST stack. Each one has an unmapped guard page below it (`memory::vmm`), so an overflow (e.g. while
+/// formatting a panic) faults instead of silently corrupting memory.
+pub const IST_STACK_SIZE: u64 = 16 * 1024;
 
 /// Ring 0 only: SifrDB has no userspace, so there are no user segments (and no SYSCALL/SYSRET, whose STAR layout would
 /// need them). Layout: 0 null, 1 kernel code (0x08), 2 kernel data (0x10), 3-4 TSS (0x18; a 64-bit TSS descriptor takes
@@ -49,7 +42,7 @@ pub struct Gdt {
 }
 
 impl Gdt {
-    pub fn new() -> &'static Self {
+    pub fn new() -> Result<&'static Self, &'static str> {
         // Move to the heap first: the TSS descriptor stores the TSS's address, so the TSS must already be at
         // its final location when the descriptor is created.
         let gdt = Box::leak(Box::new(Self {
@@ -63,9 +56,9 @@ impl Gdt {
         }));
 
         // Dedicated stacks for exceptions that can arrive while the current stack is unusable.
-        gdt.tss.interrupt_stack_table[ist::NMI as usize] = alloc_stack();
-        gdt.tss.interrupt_stack_table[ist::DOUBLE_FAULT as usize] = alloc_stack();
-        gdt.tss.interrupt_stack_table[ist::MACHINE_CHECK as usize] = alloc_stack();
+        for slot in ist::USED {
+            gdt.tss.interrupt_stack_table[slot as usize] = vmm::alloc_stack(IST_STACK_SIZE)?.top();
+        }
 
         let kernel_code = gdt.table.append(Descriptor::kernel_code_segment());
         let kernel_data = gdt.table.append(Descriptor::kernel_data_segment());
@@ -73,7 +66,13 @@ impl Gdt {
         let tss_sel = gdt.table.append(unsafe { Descriptor::tss_segment_unchecked(&raw const gdt.tss) });
         gdt.selectors = SegmentSelectors { kernel_code, kernel_data, tss_sel };
 
-        gdt
+        Ok(gdt)
+    }
+
+    /// The guarded stack in IST `slot` (one of `ist::USED`), rebuilt from the top stored in the TSS.
+    pub fn ist_stack(&self, slot: u16) -> GuardedStack {
+        let top = self.tss.interrupt_stack_table[usize::from(slot)];
+        GuardedStack::from_top(top, IST_STACK_SIZE)
     }
     pub fn load(&'static self) {
         self.table.load();
@@ -160,10 +159,24 @@ mod tests {
     #[test_case]
     fn ist_stacks_are_set() {
         let tss = &cpu_info().gdt.tss;
-        for slot in [ist::NMI, ist::DOUBLE_FAULT, ist::MACHINE_CHECK] {
+        for slot in ist::USED {
             let top = tss.interrupt_stack_table[slot as usize];
             assert!(!top.is_null(), "IST slot {slot} has no stack");
             assert!(top.is_aligned(16u64), "IST slot {slot} stack top is not 16-byte aligned");
+        }
+    }
+
+    /// Each IST stack is mapped writable and NX, with an unmapped guard page right below it, and no two share pages.
+    #[test_case]
+    fn ist_stacks_have_guard_pages() {
+        let gdt = cpu_info().gdt;
+        for slot in ist::USED {
+            let stack = gdt.ist_stack(slot);
+            assert_eq!(stack.top() - stack.bottom(), super::IST_STACK_SIZE);
+            crate::memory::vmm::assert_guarded(&stack);
+            for other in ist::USED.into_iter().filter(|&o| o != slot).map(|o| gdt.ist_stack(o)) {
+                assert!(other.top() <= stack.guard() || other.guard() >= stack.top(), "IST stacks overlap");
+            }
         }
     }
 }

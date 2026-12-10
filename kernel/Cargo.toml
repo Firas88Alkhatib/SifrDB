@@ -31,6 +31,11 @@ bench = false
 name = "page_fault"
 harness = false
 
+# Expected-fault test: a write to the guard page under the double-fault IST stack must page-fault.
+[[test]]
+name = "stack_guard"
+harness = false
+
 [dependencies]
 bootloader_api = "0.11.17"
 spin = "0.12.3"

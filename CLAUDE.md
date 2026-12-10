@@ -9,8 +9,8 @@ Phase 1 is a Redis-compatible key-value store; Phase 2 is relational SQL. Archit
 Decisions: [docs/decisions/](docs/decisions/). Progress and next task: [docs/roadmap.md](docs/roadmap.md).
 
 Status: the boot CPU comes up (UEFI, serial, ACPI/MADT, CPU map, LLFree frames, per-CPU slab heap, GDT/IDT/LAPIC, GS
-per-CPU data, TSC clock and LAPIC timer). M0 (workspace, xtask, test harness, `cargo xtask ci`) and 1.1 are done; next:
-roadmap 1.2.
+per-CPU data, TSC clock and LAPIC timer), then starts every AP (INIT-SIPI-SIPI trampoline, guarded stacks; APs halt until
+1.3). M0 (workspace, xtask, test harness, `cargo xtask ci`), 1.1 and 1.2 are done; next: roadmap 1.3.
 
 ## How we work
 
@@ -56,7 +56,7 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
 `cargo xtask` ([ADR 0008](docs/decisions/0008-build-tooling-xtask.md)); `build`, `run`, `test`, `qemu-test` and `ci`
 exist, `e2e`, `bench` and `fuzz` arrive with their milestones. Options: `--release` (optimized build) and
 `--features <list>` (kernel cargo features) for `build`/`run`/`qemu-test`; `--timeout <secs>` for `qemu-test` and `ci`
-(per QEMU test run, default 120). QEMU uses KVM (`-cpu host,+invtsc`) when `/dev/kvm` works, else TCG (`-cpu max`);
+(per QEMU test run, default 120); `--no-x2apic` for `run`/`qemu-test` hides x2APIC (tests the xAPIC path). QEMU uses KVM (`-cpu host,+invtsc`) when `/dev/kvm` works, else TCG (`-cpu max`);
 `SIFRDB_ACCEL=tcg` (or `kvm`) forces one, e.g. `SIFRDB_ACCEL=tcg cargo xtask qemu-test --timeout 600` to check the
 TCG fallbacks (no invariant TSC, no TSC-deadline, PM-timer calibration). **`cargo xtask ci` is the gate**: the
 validator runs it, and a task is done only when it exits 0.
@@ -70,7 +70,7 @@ validator runs it, and a task is done only when it exits 0.
 | `cargo xtask e2e` | end-to-end tests (redis-cli, crash/restart) |
 | `cargo xtask bench` | benchmarks against `bench/baseline.json` |
 | `cargo xtask fuzz` | cargo-fuzz targets |
-| `cargo xtask ci` | the gate: fmt check, clippy `-D warnings` (one run per package), host tests, QEMU tests (debug and `--release`), harness self-test (must fail); every stage runs, then a summary table; exit 1 if any failed |
+| `cargo xtask ci` | the gate: fmt check, clippy `-D warnings` (one run per package), host tests, QEMU tests (debug, `--release`, and debug with `--no-x2apic`), harness self-test (must fail); every stage runs, then a summary table; exit 1 if any failed |
 
 ## Code style
 
