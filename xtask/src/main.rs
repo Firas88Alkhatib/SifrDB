@@ -17,7 +17,7 @@ usage: cargo xtask <command> [options]
 
 commands:
   build       build the kernel and its UEFI disk image
-  run         build, then boot the image headless in QEMU (serial on stdio; Ctrl-A X quits)
+  run         build, then boot the image headless in QEMU (serial on stdio; Ctrl-C or Ctrl-A X quits)
   test        host unit tests: `cargo test` for every workspace member except the kernel
   qemu-test   build every kernel test executable, boot each headless in QEMU, report pass/fail
   ci          the local gate: fmt check, clippy (-D warnings, per package), host tests, QEMU tests (debug, release,

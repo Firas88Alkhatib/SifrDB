@@ -108,6 +108,7 @@ impl Vm {
             Prebuilt::fetch(Source::LATEST, target_dir().join("ovmf")).map_err(|e| format!("fetching OVMF: {e}"))?;
         let code = ovmf.get_file(Arch::X64, FileType::Code);
         // OVMF writes to its variable store, so each run gets a fresh, writable copy of its own (see `vars_path`).
+        remove_stale_vars(image);
         let vars = vars_path(image, process::id());
         fs::copy(ovmf.get_file(Arch::X64, FileType::Vars), &vars)
             .map_err(|e| format!("copying OVMF vars to {}: {e}", vars.display()))?;
@@ -133,7 +134,13 @@ impl Drop for Vm {
 /// The QEMU arguments shared by `run` and `qemu-test`.
 fn qemu_args(accel: Accel, opts: QemuOptions, ovmf_code: &Path, vars: &Path, image: &Path) -> Vec<String> {
     let mut args: Vec<String> =
-        ["-machine", "q35", "-m", "4G", "-smp", "4", "-nographic", "-no-reboot"].map(str::to_owned).to_vec();
+        ["-machine", "q35", "-m", "4G", "-smp", "4", "-display", "none", "-no-reboot"].map(str::to_owned).to_vec();
+    // Serial and the QEMU monitor share stdio (Ctrl-A C switches, Ctrl-A X quits), as with `-nographic`, but with
+    // `signal=on`: `-nographic` turns it off, so Ctrl-C went to the guest and could not stop QEMU.
+    args.extend(
+        ["-chardev", "stdio,id=con,mux=on,signal=on", "-serial", "chardev:con", "-mon", "chardev=con"]
+            .map(str::to_owned),
+    );
     args.extend(["-accel".to_owned(), accel.name().to_owned(), "-cpu".to_owned(), accel.cpu(opts)]);
     args.push("-drive".to_owned());
     args.push(format!("if=pflash,format=raw,readonly=on,file={}", ovmf_code.display()));
@@ -154,6 +161,25 @@ fn vars_path(image: &Path, pid: u32) -> PathBuf {
     let mut name = OsString::from(image.as_os_str());
     name.push(format!(".vars.{pid}.fd"));
     PathBuf::from(name)
+}
+
+/// Deletes `<image>.vars.<pid>.fd` files whose xtask process is gone. Ctrl-C reaches xtask as well as QEMU, so xtask
+/// can die before `Vm`'s drop deletes its file.
+fn remove_stale_vars(image: &Path) {
+    let (Some(dir), Some(name)) = (image.parent(), image.file_name()) else { return };
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        if stale_vars_pid(name, &file).is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The pid in `file` if it is `<image_name>.vars.<pid>.fd`.
+fn stale_vars_pid(image_name: &std::ffi::OsStr, file: &std::ffi::OsStr) -> Option<u32> {
+    let rest = file.to_str()?.strip_prefix(image_name.to_str()?)?.strip_prefix(".vars.")?;
+    rest.strip_suffix(".fd")?.parse().ok()
 }
 
 /// Environment variable that forces the accelerator: `kvm` or `tcg` (e.g. to check the kernel's TCG fallbacks on a
@@ -265,12 +291,24 @@ mod tests {
         );
         assert_eq!(
             args.join(" "),
-            "-machine q35 -m 4G -smp 4 -nographic -no-reboot -accel kvm -cpu host,+invtsc,-x2apic \
+            "-machine q35 -m 4G -smp 4 -display none -no-reboot -chardev stdio,id=con,mux=on,signal=on \
+             -serial chardev:con -mon chardev=con -accel kvm -cpu host,+invtsc,-x2apic \
              -drive if=pflash,format=raw,readonly=on,file=/o/code.fd -drive if=pflash,format=raw,file=/t/k.img.vars.7.fd \
              -drive format=raw,snapshot=on,file=/t/k.img -device isa-debug-exit,iobase=0xf4,iosize=0x04"
         );
         let default = qemu_args(Accel::Tcg, QemuOptions::default(), Path::new("c"), Path::new("v"), Path::new("i"));
         assert!(default.join(" ").contains("-accel tcg -cpu max -drive"));
+    }
+
+    #[test]
+    fn stale_vars_names() {
+        use std::ffi::OsStr;
+        let img = OsStr::new("k-abc.img");
+        assert_eq!(stale_vars_pid(img, OsStr::new("k-abc.img.vars.42.fd")), Some(42));
+        assert_eq!(stale_vars_pid(img, OsStr::new("k-abc.img")), None);
+        assert_eq!(stale_vars_pid(img, OsStr::new("k-abc.img.vars.fd")), None);
+        assert_eq!(stale_vars_pid(img, OsStr::new("k-abc.img.vars.x.fd")), None);
+        assert_eq!(stale_vars_pid(img, OsStr::new("other.img.vars.42.fd")), None);
     }
 
     #[test]
