@@ -9,8 +9,9 @@ Phase 1 is a Redis-compatible key-value store; Phase 2 is relational SQL. Archit
 Decisions: [docs/decisions/](docs/decisions/). Progress and next task: [docs/roadmap.md](docs/roadmap.md).
 
 Status: the boot CPU comes up (UEFI, serial, ACPI/MADT, CPU map, LLFree frames, per-CPU slab heap, GDT/IDT/LAPIC, GS
-per-CPU data, TSC clock and LAPIC timer), then starts every AP (INIT-SIPI-SIPI trampoline, guarded stacks; APs halt until
-1.3). M0 (workspace, xtask, test harness, `cargo xtask ci`), 1.1 and 1.2 are done; next: roadmap 1.3.
+per-CPU data, TSC clock and LAPIC timer), then starts every AP (INIT-SIPI-SIPI trampoline, guarded stacks) and runs the same
+per-core init on each (core-ready barrier, `smp::run_on` cross-core calls, TSC warp check). M0 (workspace, xtask,
+test harness, `cargo xtask ci`) and M1 (1.1–1.3) are done; next: roadmap 2.1.
 
 ## How we work
 

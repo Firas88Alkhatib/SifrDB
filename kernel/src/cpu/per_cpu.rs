@@ -30,6 +30,8 @@ pub struct PerCPU {
     /// GS-relative `add` (only this core writes it); the aligned 8-byte store is single-copy atomic on x86, so any
     /// core may `load` it. An `AtomicU64` so those reads are atomic on the Rust side.
     pub timer_interrupts: AtomicU64,
+    /// Cross-core call wakeup IPIs (`CALL_VECTOR`, `smp::call`) handled on this core; bumped like `timer_interrupts`.
+    pub call_ipis: AtomicU64,
     pub gdt: &'static Gdt,
     /// Mutable LAPIC state; only through `with_local_apic`.
     lapic: UnsafeCell<LapicState>,
@@ -42,9 +44,23 @@ pub struct PerCPU {
 const _: () = assert!(offset_of!(PerCPU, id) == 0);
 const _: () = assert!(offset_of!(PerCPU, lapic_regs) == 8);
 const _: () = assert!(offset_of!(PerCPU, timer_interrupts) % 8 == 0);
+const _: () = assert!(offset_of!(PerCPU, call_ipis) % 8 == 0);
 
-/// Brings up this core's per-CPU state: LAPIC (mode decided here, once), GDT/TSS, GS, IDT; enables interrupts.
+/// Brings up this core's per-CPU state: IDT, LAPIC (mode decided here, once), GDT/TSS, GS; enables interrupts.
+///
+/// Runs once on every core: on the BSP from `init`, on each AP from `smp::ap_entry`, possibly at the same time as
+/// other cores. Call with interrupts disabled and GS pointing at this core's `CpuEntry` (`set_cpu_id`): the heap's
+/// per-CPU slab and LLFree's per-core reservation are picked by `get_cpu_id`. Everything shared it touches is safe
+/// to use concurrently: the IDT (a `Once`, built by the BSP and only loaded here), the heap and LLFree, the kernel
+/// stack allocator (`vmm`, behind a lock), and the LAPIC MMIO address (a `Once`). The LAPIC timer frequency is global
+/// and calibrated once on the BSP (`time::init_lapic_timer`), never here.
 pub fn per_cpu_init() -> Result<(), &'static str> {
+    // First, so an exception during the rest is reported instead of triple-faulting (an AP starts with no IDT). The
+    // gates name `gdt::KERNEL_CODE_SELECTOR`, a 64-bit code segment in the bootloader's and the AP trampoline's GDT too,
+    // so delivery works before `gdt.load()`; the handlers only read `get_cpu_id`, which works with GS on the
+    // `CpuEntry`. The IST vectors (NMI, double fault, machine check) stay fatal until `gdt.load()`: there is no TSS
+    // (TR) to take their stacks from yet.
+    get_idt().load();
     let lapic = new_lapic()?;
     let lapic_regs = lapic.regs();
     let cpu_id = get_cpu_id_by_lapic_id(super::current_apic_id().ok_or("CPUID reports no APIC ID")?)
@@ -57,6 +73,7 @@ pub fn per_cpu_init() -> Result<(), &'static str> {
         id: cpu_id,
         lapic_regs,
         timer_interrupts: AtomicU64::new(0),
+        call_ipis: AtomicU64::new(0),
         gdt,
         lapic: UnsafeCell::new(lapic),
         #[cfg(debug_assertions)]
@@ -64,7 +81,6 @@ pub fn per_cpu_init() -> Result<(), &'static str> {
     }));
     set_gs_base(VirtAddr::from_ptr(static_per_cpu));
 
-    get_idt().load();
     interrupts::enable();
     Ok(())
 }

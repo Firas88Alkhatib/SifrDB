@@ -335,7 +335,9 @@ pub fn init_lapic_timer() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Nanoseconds since `time::init` (early boot). Monotonic on a core. Hot path: no division, no lock, no branch beyond
+/// Nanoseconds since `time::init` (early boot). Monotonic on a core. Across cores it is comparable only as far as the
+/// TSCs agree: `smp::tsc_sync` measures that at boot (0 under KVM) and warns if it is above its tolerance, in which
+/// case compare `now()` values only from the same core. Hot path: no division, no lock, no branch beyond
 /// a saturation check. Before `init` it returns `Instant::ZERO`.
 #[inline]
 pub fn now() -> Instant {

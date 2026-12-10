@@ -22,7 +22,10 @@ mod memory;
 pub mod testing;
 pub mod time;
 
-pub use cpu::halt_loop;
+pub use cpu::{
+    get_cpu_id, halt_loop,
+    smp::call::{CallError, run_on, run_on_all},
+};
 
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
@@ -31,8 +34,9 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
 };
 
 /// Brings up the boot CPU: serial, memory mapping, ACPI, the TSC clock, CPU map, frame allocator, heap and kernel stacks,
-/// per-CPU state (GDT/TSS, IDT, LAPIC, GS), the LAPIC timer calibration, then starts every AP (they halt until roadmap
-/// 1.3). Interrupts are enabled when it returns.
+/// per-CPU state (GDT/TSS, IDT, LAPIC, GS), the LAPIC timer calibration, then brings up every AP (the same per-core
+/// init, a "core ready" barrier and a TSC warp check). When it returns, every AP idles in `hlt` with interrupts on and
+/// serves cross-core calls (`run_on`), and interrupts are enabled on the boot CPU.
 pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     drivers::serial::init();
     info!("SifrDB Kernel starting...");
@@ -48,8 +52,9 @@ pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     cpu::per_cpu::per_cpu_init()?;
     // Needs this core's LAPIC (`per_cpu_init`) and the TSC frequency.
     time::init_lapic_timer()?;
-    // Needs this core's LAPIC (IPIs), `busy_wait`, and the stack allocator (`memory::init`).
-    cpu::smp::start_aps()?;
+    // Needs this core's LAPIC (IPIs), `busy_wait`, the stack allocator (`memory::init`) and the LAPIC timer frequency
+    // (the APs use it and never recalibrate).
+    cpu::smp::init()?;
 
     Ok(())
 }

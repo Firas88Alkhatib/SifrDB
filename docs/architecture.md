@@ -36,8 +36,12 @@ UEFI boot through `bootloader` 0.11 (OVMF in QEMU). Target `x86_64-unknown-none`
 (MADT, FADT) parsing, CPU map, GDT/TSS, IDT, LAPIC, GS-based per-CPU data and the clock on the boot CPU, and AP
 startup (roadmap 1.2): INIT-SIPI-SIPI one AP at a time into a real mode → long mode trampoline copied to a reserved page
 below 0xA0000, which switches modes on small transition page tables (below 4 GiB, sharing the kernel's mappings plus an
-identity map of the trampoline page) and calls Rust on the AP's own guarded stack. Planned: per-core init on the APs
-(roadmap 1.3).
+identity map of the trampoline page) and calls Rust on the AP's own guarded stack. Per-core init on every AP (roadmap
+1.3): the same `per_cpu_init` as the BSP (IDT, LAPIC, GDT/TSS with guarded IST stacks, GS → its own `PerCPU`), a
+"core ready" barrier over per-AP status words (`Ready` / `Failed(message)`), and a TSC warp check across all cores.
+Ready APs sleep in `hlt` with interrupts on and run cross-core calls (`smp::call::run_on` / `run_on_all`: a
+two-cache-line slot per (target, caller) pair, no lock or allocation, a wakeup IPI on `CALL_VECTOR`; a waiting AP
+keeps serving, so mutual calls complete), used by bring-up and tests until the SPSC rings (M2) exist.
 
 The clock (`kernel/src/time/`, arithmetic in `crates/timeconv`): the TSC is the time base. Its frequency comes from the
 hypervisor leaf 0x40000010 (only for KVM, VMware and QEMU/TCG signatures), else CPUID 0x15, else a calibration against
@@ -50,12 +54,12 @@ through the `unsafe` `per_cpu::with_local_apic`, which runs a closure with inter
 
 ### Memory
 Built today: a physical-memory offset mapping, LLFree frame allocator (4 KiB and 2 MiB frames, a reservation per core),
-and a buddy-slab heap with a slab per CPU. Kernel stacks (`memory/vmm.rs`) live in the first empty higher-half level-4
-entry (one of entries 256..512, 512 GiB, claimed at boot): bump-allocated, 4 KiB pages from LLFree mapped RW + NX, each
-with an unmapped 4 KiB guard page below it (AP stacks 128 KiB, IST stacks 16 KiB). Low memory: before LLFree receives
-the rest, the boot allocator reserves the AP trampoline page (the lowest free page below 0xA0000, never page 0) and four
-transition page-table frames (the highest free pages below 4 GiB). Planned: DMA buffer pools backed by huge pages,
-per-core arenas (M3, M7).
+and a buddy-slab heap with a slab per CPU (its `ax-kspin` locks need the `smp` feature, enabled by the kernel). Kernel
+stacks (`memory/vmm.rs`) live in the first empty higher-half level-4 entry (one of entries 256..512, 512 GiB, claimed at
+boot): bump-allocated, 4 KiB pages from LLFree mapped RW + NX, each with an unmapped 4 KiB guard page below it (AP
+stacks 128 KiB, IST stacks 16 KiB). Low memory: before LLFree receives the rest, the boot allocator reserves the AP
+trampoline page (the lowest free page below 0xA0000, never page 0) and four transition page-table frames (the highest
+free pages below 4 GiB). Planned: DMA buffer pools backed by huge pages, per-core arenas (M3, M7).
 
 ### Concurrency
 Seastar-style shared-nothing ([ADR 0005](decisions/0005-concurrency-shared-nothing-seastar-style.md)). Each core owns

@@ -61,8 +61,8 @@ fn translate(phys_offset: u64, addr: u64) -> Option<x86_64::PhysAddr> {
     let (l4_frame, _) = Cr3::read();
     let l4_ptr = (offset + l4_frame.start_address().as_u64()).as_mut_ptr::<PageTable>();
     // SAFETY: CR3 holds the physical address of the active level-4 table, and all physical memory is mapped at
-    // `offset`, so `l4_ptr` points at a valid table. It is only read here, and the APs halt without touching page
-    // tables, so nothing modifies them meanwhile.
+    // `offset`, so `l4_ptr` points at a valid table. It is only read here, and the APs idle in `hlt` (no call is
+    // sent to them in this test), so nothing modifies the tables meanwhile.
     let table = unsafe { OffsetPageTable::new(&mut *l4_ptr, offset) };
     table.translate_addr(VirtAddr::new(addr))
 }

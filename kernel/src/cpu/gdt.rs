@@ -10,6 +10,11 @@ use x86_64::{
 
 use crate::memory::vmm::{self, GuardedStack};
 
+/// The kernel code selector (GDT entry 1, ring 0). Every IDT gate names it explicitly, and the bootloader's GDT, the AP
+/// trampoline's GDT and `Gdt::new` all put a 64-bit code segment there, so an exception is delivered correctly whichever
+/// of them is loaded.
+pub const KERNEL_CODE_SELECTOR: SegmentSelector = SegmentSelector::new(1, x86_64::PrivilegeLevel::Ring0);
+
 /// Interrupt Stack Table slots in the TSS. The IDT entries must use the same index (`set_stack_index`).
 pub mod ist {
     pub const NMI: u16 = 0;
@@ -64,6 +69,9 @@ impl Gdt {
         let kernel_data = gdt.table.append(Descriptor::kernel_data_segment());
         // SAFETY: `gdt` is leaked, so the TSS stays valid at this address forever and is never moved.
         let tss_sel = gdt.table.append(unsafe { Descriptor::tss_segment_unchecked(&raw const gdt.tss) });
+        if kernel_code != KERNEL_CODE_SELECTOR {
+            return Err("the kernel code segment is not at KERNEL_CODE_SELECTOR");
+        }
         gdt.selectors = SegmentSelectors { kernel_code, kernel_data, tss_sel };
 
         Ok(gdt)
@@ -92,6 +100,7 @@ impl Gdt {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
     use core::ptr::read_volatile;
 
     use x86_64::{
@@ -101,12 +110,15 @@ mod tests {
         structures::gdt::SegmentSelector,
     };
 
-    use super::ist;
-    use crate::cpu::per_cpu::{PerCPU, get_cpu_info};
+    use super::{Gdt, ist};
+    use crate::cpu::{
+        per_cpu::{PerCPU, get_cpu_info},
+        smp::call::run_on_all,
+    };
 
     fn cpu_info() -> &'static PerCPU {
-        // SAFETY: test binaries run `init` (which calls `per_cpu_init` on the BSP) before any test, and tests run on
-        // the BSP.
+        // SAFETY: tests run on the BSP after `init` (which runs `per_cpu_init` on every core), or on an AP through
+        // `run_on`/`run_on_all`, which only reach APs that finished `per_cpu_init`.
         unsafe { get_cpu_info() }
     }
 
@@ -119,8 +131,7 @@ mod tests {
     }
 
     /// Ring 0 only (no user segments): kernel code 0x08, kernel data 0x10, TSS 0x18, all loaded by `per_cpu_init`.
-    #[test_case]
-    fn segment_registers_and_task_register_use_this_cores_gdt() {
+    fn check_segment_and_task_registers() {
         let selectors = &cpu_info().gdt.selectors;
         assert_eq!(selectors.kernel_code, SegmentSelector::new(1, PrivilegeLevel::Ring0));
         assert_eq!(selectors.kernel_data, SegmentSelector::new(2, PrivilegeLevel::Ring0));
@@ -133,10 +144,14 @@ mod tests {
         assert_eq!(read_tr(), selectors.tss_sel);
     }
 
-    /// Checks what the CPU actually uses: GDTR points at this core's table, and the descriptor `ltr` loaded points at
-    /// this core's TSS (so the IST test below inspects the TSS the CPU will use).
     #[test_case]
-    fn gdtr_and_loaded_tss_descriptor_are_this_cores() {
+    fn segment_registers_and_task_register_use_this_cores_gdt() {
+        check_segment_and_task_registers();
+    }
+
+    /// Checks what the CPU actually uses: GDTR points at this core's table, and the descriptor `ltr` loaded points at
+    /// this core's TSS (so the IST checks inspect the TSS the CPU will use).
+    fn check_gdtr_and_loaded_tss_descriptor() {
         let gdt = cpu_info().gdt;
         // `DescriptorTablePointer` is packed: copy the fields out instead of referencing them.
         let gdtr = sgdt();
@@ -157,6 +172,11 @@ mod tests {
     }
 
     #[test_case]
+    fn gdtr_and_loaded_tss_descriptor_are_this_cores() {
+        check_gdtr_and_loaded_tss_descriptor();
+    }
+
+    #[test_case]
     fn ist_stacks_are_set() {
         let tss = &cpu_info().gdt.tss;
         for slot in ist::USED {
@@ -167,8 +187,7 @@ mod tests {
     }
 
     /// Each IST stack is mapped writable and NX, with an unmapped guard page right below it, and no two share pages.
-    #[test_case]
-    fn ist_stacks_have_guard_pages() {
+    fn check_ist_stacks_have_guard_pages() {
         let gdt = cpu_info().gdt;
         for slot in ist::USED {
             let stack = gdt.ist_stack(slot);
@@ -176,6 +195,44 @@ mod tests {
             crate::memory::vmm::assert_guarded(&stack);
             for other in ist::USED.into_iter().filter(|&o| o != slot).map(|o| gdt.ist_stack(o)) {
                 assert!(other.top() <= stack.guard() || other.guard() >= stack.top(), "IST stacks overlap");
+            }
+        }
+    }
+
+    #[test_case]
+    fn ist_stacks_have_guard_pages() {
+        check_ist_stacks_have_guard_pages();
+    }
+
+    /// On every core (through `run_on_all`): the checks above hold for that core's own GDT and TSS, and no two cores
+    /// share a GDT, a TSS or an IST stack.
+    #[test_case]
+    fn every_core_has_its_own_gdt_tss_and_guarded_ist_stacks() {
+        fn check(_: usize) -> u64 {
+            check_segment_and_task_registers();
+            check_gdtr_and_loaded_tss_descriptor();
+            check_ist_stacks_have_guard_pages();
+            cpu_info().gdt as *const Gdt as u64
+        }
+        let mut gdts = Vec::new();
+        run_on_all(check, 0, |_, gdt| gdts.push(gdt)).expect("run_on_all failed");
+        assert!(gdts.len() >= 2, "no APs: the test is vacuous");
+        let mut sorted = gdts.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), gdts.len(), "two cores share a GDT/TSS");
+        // IST stacks of different cores don't overlap either.
+        let stacks: Vec<_> = gdts
+            .iter()
+            .flat_map(|&g| {
+                // SAFETY: each address is a core's leaked, live `Gdt` (returned above); only read here.
+                let gdt = unsafe { &*(g as *const Gdt) };
+                ist::USED.map(|slot| gdt.ist_stack(slot))
+            })
+            .collect();
+        for (i, a) in stacks.iter().enumerate() {
+            for b in &stacks[i + 1..] {
+                assert!(a.top() <= b.guard() || b.top() <= a.guard(), "IST stacks {a:?} and {b:?} overlap");
             }
         }
     }

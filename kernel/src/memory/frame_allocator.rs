@@ -177,13 +177,20 @@ fn alloc_meta_data(bfa: &mut BootFrameAllocator, sizes: MetaSize) -> Result<Meta
 
 #[cfg(test)]
 mod tests {
-    use core::ptr::{read_volatile, write_volatile};
+    use core::{
+        ptr::{read_volatile, write_volatile},
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     use llfree::{Alloc, FrameId};
     use x86_64::structures::paging::{PageSize, PhysFrame, Size2MiB, Size4KiB};
 
     use super::{frame_index, get_frame_allocator, order_of};
-    use crate::memory::mapping::phys_to_virt_mut;
+    use crate::{
+        cpu::{cpu_count, get_cpu_id, smp::barrier::SpinBarrier, smp::call::run_on_all},
+        memory::mapping::phys_to_virt_mut,
+        time::Duration,
+    };
 
     /// Physical byte range `[start, end)` of a frame.
     fn range<PS: PageSize>(frame: PhysFrame<PS>) -> (u64, u64) {
@@ -303,5 +310,95 @@ mod tests {
         }
         // SAFETY: allocated above; no references into it remain.
         unsafe { alloc.deallocate(frame) };
+    }
+
+    const SMALL_PER_CORE: usize = 64;
+    const HUGE_PER_CORE: usize = 2;
+    const FRAMES_PER_CORE: usize = SMALL_PER_CORE + HUGE_PER_CORE;
+    const MAX_TEST_CORES: usize = 64;
+    /// Every core's live frames (start addresses; 4 KiB first, then 2 MiB), published while all of them are held.
+    static LIVE: [[AtomicU64; FRAMES_PER_CORE]; MAX_TEST_CORES] =
+        [const { [const { AtomicU64::new(0) }; FRAMES_PER_CORE] }; MAX_TEST_CORES];
+    static FRAME_BARRIER: SpinBarrier = SpinBarrier::new();
+
+    fn frame_size(slot: usize) -> u64 {
+        if slot < SMALL_PER_CORE { Size4KiB::SIZE } else { Size2MiB::SIZE }
+    }
+
+    /// Fills (or, with `check`, verifies) the frame at `start` with a pattern of `tag`.
+    fn pattern(start: u64, size: u64, tag: u64, check: bool) {
+        let base = phys_to_virt_mut::<u64>(x86_64::PhysAddr::new(start));
+        // One word per 64-byte line keeps the 2 MiB frames cheap and still covers every page.
+        for i in (0..(size / 8) as usize).step_by(8) {
+            let value = tag ^ i as u64;
+            // SAFETY: the frame is this core's until it is freed below, and mapped through the physical-memory window.
+            unsafe {
+                if check {
+                    assert_eq!(read_volatile(base.add(i)), value, "frame {start:#x} was written by another core");
+                } else {
+                    write_volatile(base.add(i), value);
+                }
+            }
+        }
+    }
+
+    /// One core's part: allocates 4 KiB and 2 MiB frames, fills them with its pattern and publishes them; after a
+    /// barrier (every core holds its frames) checks its patterns and that no live frame of any core overlaps one of
+    /// its own; after a second barrier frees them. Returns 1 (participation).
+    fn churn_frames(_: usize) -> u64 {
+        let cores = cpu_count();
+        let cpu = get_cpu_id();
+        let alloc = get_frame_allocator();
+        let tag = 0xF4A3_0000_0000_0000 | ((cpu as u64) << 40);
+        let timeout = Duration::from_secs(4);
+        // Everyone allocates at the same moment.
+        assert!(FRAME_BARRIER.wait(cores, timeout), "CPU {cpu}: the other cores never arrived");
+        for (slot, live) in LIVE[cpu].iter().enumerate() {
+            let start = if slot < SMALL_PER_CORE {
+                alloc.allocate::<Size4KiB>().expect("out of 4 KiB frames").start_address().as_u64()
+            } else {
+                alloc.allocate::<Size2MiB>().expect("out of 2 MiB frames").start_address().as_u64()
+            };
+            pattern(start, frame_size(slot), tag, false);
+            live.store(start, Ordering::Release);
+        }
+        assert!(FRAME_BARRIER.wait(cores, timeout), "CPU {cpu}: the other cores never arrived");
+        for (slot, mine) in LIVE[cpu].iter().enumerate() {
+            let (start, size) = (mine.load(Ordering::Relaxed), frame_size(slot));
+            pattern(start, size, tag, true);
+            for (other_cpu, other) in LIVE.iter().enumerate().take(cores) {
+                for (other_slot, theirs) in other.iter().enumerate() {
+                    if (other_cpu, other_slot) == (cpu, slot) {
+                        continue;
+                    }
+                    let theirs = theirs.load(Ordering::Acquire);
+                    let overlap = start < theirs + frame_size(other_slot) && theirs < start + size;
+                    assert!(!overlap, "CPU {cpu} frame {start:#x} overlaps CPU {other_cpu}'s frame {theirs:#x}");
+                }
+            }
+        }
+        assert!(FRAME_BARRIER.wait(cores, timeout), "CPU {cpu}: the other cores never arrived");
+        for (slot, mine) in LIVE[cpu].iter().enumerate() {
+            let start = x86_64::PhysAddr::new(mine.load(Ordering::Relaxed));
+            // SAFETY: allocated above by this core with the size `frame_size(slot)` says; no longer used.
+            unsafe {
+                if slot < SMALL_PER_CORE {
+                    alloc.deallocate(PhysFrame::<Size4KiB>::containing_address(start));
+                } else {
+                    alloc.deallocate(PhysFrame::<Size2MiB>::containing_address(start));
+                }
+            }
+        }
+        1
+    }
+
+    #[test_case]
+    fn frames_are_allocated_concurrently_on_every_core_without_sharing() {
+        let cores = cpu_count();
+        assert!(cores <= MAX_TEST_CORES, "raise MAX_TEST_CORES");
+        let mut took_part = 0;
+        run_on_all(churn_frames, 0, |_, one| took_part += one).expect("run_on_all failed");
+        assert!(took_part >= 2, "only {took_part} core(s) took part");
+        assert_eq!(took_part as usize, cores);
     }
 }

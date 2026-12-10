@@ -32,11 +32,15 @@ pub const PARAMS_OFFSET: usize = 0x800;
 /// The trampoline page size; the parameter block must end inside it.
 pub const PAGE_SIZE: usize = 4096;
 
-/// GDT used by the trampoline (and by the AP until roadmap 1.3 loads its own): null, 32-bit flat code (0x08), flat
-/// data (0x10), 64-bit code (0x18).
-const GDT: [u64; 4] = [0, 0x00CF_9A00_0000_FFFF, 0x00CF_9200_0000_FFFF, 0x00AF_9A00_0000_FFFF];
-const CODE32_SELECTOR: u16 = 0x08;
-const CODE64_SELECTOR: u16 = 0x18;
+/// GDT used by the trampoline (and by the AP until `per_cpu_init` loads its own): null, 64-bit code (0x08), flat data
+/// (0x10), 32-bit flat code (0x18). The 64-bit code segment is at 0x08 as in the kernel's own GDT (and the
+/// bootloader's), because the IDT gates name 0x08 (`gdt::KERNEL_CODE_SELECTOR`): an exception on an AP before
+/// `per_cpu_init` loads the AP's GDT is then delivered through a valid long-mode code segment. The IST vectors (NMI,
+/// double fault, machine check) stay fatal until then: there is no TSS (TR) to take their stacks from.
+const GDT: [u64; 4] = [0, 0x00AF_9A00_0000_FFFF, 0x00CF_9200_0000_FFFF, 0x00CF_9A00_0000_FFFF];
+const CODE64_SELECTOR: u16 = 0x08;
+const CODE32_SELECTOR: u16 = 0x18;
+const _: () = assert!(CODE64_SELECTOR == crate::cpu::gdt::KERNEL_CODE_SELECTOR.0);
 
 /// The operand of `lgdt` starts at `limit` (offset 6): a 16-bit limit followed by the base (32-bit operand size reads 4
 /// bytes of it, 64-bit mode 8).
@@ -89,7 +93,8 @@ pub struct TrampolineParams {
     params_virt: u64,
     /// Set to 1 by the trampoline's first instructions (real mode): the AP woke up, so a second SIPI is not needed.
     pub started: u32,
-    /// Set to 1 by `ap_entry` (release) once it has recorded its APIC ID; the BSP waits for it (acquire).
+    /// Set to 1 by `ap_entry` (release) once it has recorded its APIC ID and no longer reads this block; the BSP waits
+    /// for it (acquire) before reusing the block for the next AP.
     pub ready: u32,
 }
 

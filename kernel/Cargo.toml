@@ -36,6 +36,11 @@ harness = false
 name = "stack_guard"
 harness = false
 
+# Expected-panic test: a panic on an AP (inside `run_on`) must reach the panic handler and exit QEMU.
+[[test]]
+name = "ap_panic"
+harness = false
+
 [dependencies]
 bootloader_api = "0.11.17"
 spin = "0.12.3"
@@ -49,6 +54,9 @@ llfree = { git = "https://github.com/luhsra/llfree-rs.git", features = [
 raw-cpuid = "11.6.0"
 x2apic = "0.5.1"
 timeconv = { path = "../crates/timeconv" }
+# Not a new crate: `buddy-slab-allocator` already depends on it. Without `smp` its `SpinRaw` locks (the heap's buddy
+# allocator and per-CPU slabs) compile to no-ops, which is only sound on one core (roadmap 1.3).
+ax-kspin = { version = "0.3.17", default-features = false, features = ["smp"] }
 
 [features]
 # Adds a deliberately failing in-QEMU test, only to prove the harness reports failure (roadmap 0.2).

@@ -17,6 +17,17 @@ const PAGE_SIZE: usize = Size4KiB::SIZE as usize;
 const HEAP_ORDER: usize = 14; // 2^14 × 4 KiB = 64 MiB
 const HEAP_SIZE: usize = (1 << HEAP_ORDER) * PAGE_SIZE;
 
+// The heap's locks (`buddy` and each `PerCpuSlab`) are `ax_kspin::SpinRaw`, which is a real lock only with
+// `ax-kspin`'s `smp` feature (the kernel's `Cargo.toml` enables it): without it the lock's `AtomicBool` is compiled
+// out. Fails the build if that happens. (`ax-kspin`'s `lockdep` feature also adds state to the lock, so with `lockdep`
+// on this check alone would not catch a missing `smp`; keep `lockdep` off or check the feature another way.) The
+// `ax-kspin` version in `Cargo.toml` must stay the one `buddy-slab-allocator` requires, or the feature lands on a
+// second copy of the crate and this checks the wrong one.
+const _: () = assert!(
+    size_of::<ax_kspin::SpinRaw<()>>() >= size_of::<core::sync::atomic::AtomicBool>(),
+    "ax-kspin without `smp`: the heap is not SMP-safe"
+);
+
 #[global_allocator]
 static ALLOCATOR: GlobalAllocator<PAGE_SIZE> = GlobalAllocator::new();
 
@@ -77,6 +88,10 @@ mod tests {
     use alloc::{boxed::Box, vec::Vec};
 
     use super::PAGE_SIZE;
+    use crate::{
+        cpu::{cpu_count, get_cpu_id, smp::barrier::SpinBarrier, smp::call::run_on_all},
+        time::Duration,
+    };
 
     #[test_case]
     fn box_holds_its_value() {
@@ -140,5 +155,51 @@ mod tests {
         drop(v);
         let v = alloc::vec![0xA5u8; SIZE];
         assert!(v.iter().all(|&b| b == 0xA5));
+    }
+
+    /// All cores allocate at once; every allocation must be private to its core.
+    static ROUND_BARRIER: SpinBarrier = SpinBarrier::new();
+
+    /// One core's part: rounds of mixed-size allocations (slab classes and, above 2 KiB, the shared buddy allocator,
+    /// including a burst of 8 KiB buffers) filled with a per-core pattern. A barrier before each allocation phase makes
+    /// the cores hit the allocator at the same moment; a barrier after it has every core hold its memory while it is
+    /// checked: memory handed to two cores at once would carry the other core's pattern (or corrupt the allocator).
+    /// Returns 1 (participation).
+    fn churn_heap(_: usize) -> u64 {
+        const ROUNDS: u64 = 4;
+        const BOXES: usize = 256;
+        const VEC_SIZES: [usize; 8] = [1, 24, 100, 700, 2048, 3000, 9000, 70_000];
+        const BURST: usize = 128;
+        const BURST_SIZE: usize = 8 * 1024;
+        let cores = cpu_count();
+        let cpu = get_cpu_id() as u64;
+        let timeout = Duration::from_secs(4);
+        for round in 0..ROUNDS {
+            let tag = (cpu << 56) | (round << 48);
+            let byte = |i: usize| (cpu as u8) ^ (round as u8) ^ (i as u8).wrapping_mul(31);
+            assert!(ROUND_BARRIER.wait(cores, timeout), "CPU {cpu}: the other cores never arrived");
+            let burst: Vec<Vec<u8>> = (0..BURST).map(|i| alloc::vec![byte(i); BURST_SIZE]).collect();
+            let boxes: Vec<Box<[u64; 3]>> = (0..BOXES as u64).map(|i| Box::new([tag | i, !(tag | i), i])).collect();
+            let vecs: Vec<Vec<u8>> = VEC_SIZES.iter().enumerate().map(|(i, &len)| alloc::vec![byte(i); len]).collect();
+            assert!(ROUND_BARRIER.wait(cores, timeout), "CPU {cpu}: the other cores never arrived");
+            for (i, b) in boxes.iter().enumerate() {
+                let i = i as u64;
+                assert_eq!(**b, [tag | i, !(tag | i), i], "CPU {cpu}: box {i} of round {round} was overwritten");
+            }
+            for (i, v) in vecs.iter().chain(&burst).enumerate() {
+                let i = if i < VEC_SIZES.len() { i } else { i - VEC_SIZES.len() };
+                assert!(v.iter().all(|&b| b == byte(i)), "CPU {cpu}: buffer {i} of round {round} was overwritten");
+            }
+            // Freed here, while other cores may already wait for the next round.
+        }
+        1
+    }
+
+    #[test_case]
+    fn heap_works_concurrently_on_every_core() {
+        let mut cores = 0;
+        run_on_all(churn_heap, 0, |_, took_part| cores += took_part).expect("run_on_all failed");
+        assert!(cores >= 2, "only {cores} core(s) took part");
+        assert_eq!(cores as usize, cpu_count());
     }
 }

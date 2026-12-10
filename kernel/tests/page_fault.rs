@@ -62,7 +62,7 @@ fn translate(phys_offset: u64, addr: u64) -> Option<x86_64::PhysAddr> {
     let l4_ptr = (offset + l4_frame.start_address().as_u64()).as_mut_ptr::<PageTable>();
     // SAFETY: CR3 holds the physical address of the active level-4 table, and all physical memory is mapped at
     // `offset`, so `l4_ptr` points at a valid table. It is only read here (`translate_addr` doesn't modify it), and
-    // nothing else touches the page tables while this single core runs the test.
+    // nothing else touches the page tables meanwhile (the APs idle in `hlt`; this test sends them no calls).
     let table = unsafe { OffsetPageTable::new(&mut *l4_ptr, offset) };
     table.translate_addr(VirtAddr::new(addr))
 }

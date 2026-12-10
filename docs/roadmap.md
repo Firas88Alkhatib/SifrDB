@@ -95,13 +95,45 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
     allocated): 128 KiB per AP and the 16 KiB IST stacks (the heap version is gone). Verified under KVM (x2APIC and
     xAPIC) and TCG.
   - Follow-ups: start the APs in parallel (one INIT-SIPI-SIPI broadcast or overlapping waits) to cut the ~10 ms per AP
-    boot cost; APs run on the trampoline GDT and have no IDT (an NMI would triple-fault) until 1.3; a huge page on the
-    trampoline's path in the active tables could be split instead of refused; `LapicState::write_icr` panics (and
-    leaves the debug `lapic_borrowed` flag set) if an xAPIC never accepts an IPI; the 5 reserved low pages are never
-    reclaimed. `cargo xtask ci` runs the debug QEMU tests a second time with x2APIC hidden (`--no-x2apic`), so the
-    xAPIC IPI path is covered.
-- [ ] **1.3 Per-core init on APs**: GDT/TSS/IDT/LAPIC/GS on every AP, a "core ready" barrier. Tests: every core's
+    boot cost; the APs' missing GDT and IDT (an NMI would triple-fault) were resolved in 1.3; a huge page on the
+    trampoline's path in the active tables could be split instead of refused; `LapicState::write_icr` panics (and leaves
+    the debug `lapic_borrowed` flag set) if an xAPIC never accepts an IPI; the 5 reserved low pages are never reclaimed.
+    `cargo xtask ci` runs the debug QEMU tests a second time with x2APIC hidden (`--no-x2apic`), so the xAPIC IPI path
+    is covered.
+- [x] **1.3 Per-core init on APs**: GDT/TSS/IDT/LAPIC/GS on every AP, a "core ready" barrier. Tests: every core's
   `get_cpu_id` is unique and matches the CPU map; heap and frame allocation work concurrently on all cores.
+  - Done: `ap_entry` records its APIC ID, releases the trampoline block (so the BSP starts the next AP meanwhile), then
+    runs `set_cpu_id` + the same `per_cpu_init` as the BSP (LAPIC in this core's mode, GDT/TSS with guarded IST stacks,
+    GS → its own `PerCPU`, interrupts on; the LAPIC timer frequency stays the BSP's calibration). The IDT is loaded
+    first, every gate names `gdt::KERNEL_CODE_SELECTOR` (0x08) explicitly, and the trampoline GDT is now [null, 64-bit
+    code 0x08, data 0x10, 32-bit code 0x18], so an exception on an AP before its own GDT is loaded is delivered and
+    reported (checked once with a temporary `int3` there); the IST vectors (NMI, #DF, #MC) stay fatal until `gdt.load()`
+    (no TSS yet). Each AP reports in a cache-line `ApStatus` (`Offline`/`Started`/`Ready`/`Failed` + a `&'static str`);
+    `smp::init` waits for all (1 s), else `Err` naming the CPU and APIC ID. Ready APs idle in `call::serve` (`cli`,
+    scan, `sti; hlt`). Cross-core calls `run_on(cpu, fn(usize) -> u64, arg)` and `run_on_all`: one two-cache-line slot
+    per (target, caller) pair (request line written by the caller, response line by the target; no CAS, no lock),
+    release/acquire sequence numbers, one fixed IPI on `CALL_VECTOR` (0x30; the handler counts in `PerCPU.call_ipis` and
+    EOIs), 5 s timeout (then that slot is poisoned). A waiting serving AP keeps running calls to itself, so A ↔ B and A
+    → B → A complete; a nested call to a target the same core is already waiting on is `Busy`. An AP marks itself online
+    for calls before it reports `Ready`. The BSP never serves: `run_on(0)` from an AP is `Offline`, `run_on_all` from an
+    AP skips it. `LapicState::send_ipi` added. TSC warp check (`smp/tsc_sync.rs`, like Linux `check_tsc_warp` but
+    lock-free with `fetch_max`): all cores for 5 ms; measured 0 ticks under KVM (x2APIC and xAPIC) and TCG; tolerance 1
+    µs, above it `init` warns and `time::now()` is per-core monotonic only; a 50 ms artificial skew on CPU 1 is detected
+    (test). Boot: "3 APs ready in ~32 ms" (KVM). **SMP-unsafe heap fixed**: `buddy-slab-allocator`'s `ax-kspin`
+    `SpinRaw` locks are no-ops without the `smp` feature; the kernel now enables `ax-kspin/smp` (direct dependency only
+    for the feature, same version), and a compile-time assert (`size_of::<SpinRaw<()>>() > 0`) fails the build without
+    it. Verified: with the feature removed (and the assert disabled), `heap_works_concurrently_on_every_core` failed 3
+    of 3 runs under KVM.
+  - Follow-ups: the BSP does not serve calls; a parked failed AP still runs on the trampoline's GDT if it failed before
+    `per_cpu_init` loaded its own; the heap's `SpinRaw` locks don't disable interrupts, and the serial and `vmm`
+    `spin::Mutex`es don't either (serial printing does), so an interrupt handler that allocates, maps or logs through
+    them on a core holding them would deadlock (no handler does today; `with_local_apic` runs with interrupts off, so it
+    is not affected); `x2apic`'s `enable` unmasks LINT0/1 with vector 0 on every core (pre-existing); the real
+    cross-core rings replace `run_on` on hot paths (2.1–2.2); re-run the warp check on hardware without a shared TSC
+    (and decide whether `now()` needs per-core offsets); 3.2/7.1: the `PerCpuSlab`s are packed next to each other in one
+    boot allocation, so their locks share cache lines (false sharing): pad them or move to per-core arenas. 2.1: the
+    `run_on` request line also holds the caller-only `busy`/`poisoned` flags, which the target's scans read along with
+    `seq`; split them off (or drop `run_on` for the rings).
 
 ## M2 Per-core runtime
 

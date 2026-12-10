@@ -140,6 +140,11 @@ pub fn set_cpu_id(cpu_id: CpuID) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Number of cores in the CPU map (1 before `init_cpu_map`).
+pub fn cpu_count() -> usize {
+    CPU_MAP.get().map_or(1, |map| map.len())
+}
+
 pub fn get_cpu_id_by_lapic_id(apic_id: u32) -> Option<CpuID> {
     CPU_MAP.get()?.iter().find(|e| e.apic_id == apic_id).map(|e| e.cpu_id)
 }
@@ -200,5 +205,49 @@ mod tests {
         let info = unsafe { get_cpu_info() };
         assert_eq!(info.id, CpuID::new(0));
         assert_eq!(super::get_gs_base().as_u64(), info as *const PerCPU as u64);
+    }
+
+    /// On the calling core: the GS index is the CPU-map entry whose APIC ID is this core's (CPUID), `PerCPU.id` agrees
+    /// and GS points at that `PerCPU`. Returns the index.
+    fn check_this_cores_identity(_: usize) -> u64 {
+        let id = get_cpu_id();
+        let apic_id = current_apic_id().expect("CPUID reports no APIC ID");
+        let map = CPU_MAP.get().expect("CPU map not initialized");
+        assert_eq!(map[id].apic_id, apic_id, "CPU {id}: CPU-map APIC ID differs from CPUID's");
+        assert_eq!(get_cpu_id_by_lapic_id(apic_id), Some(CpuID::new(id)));
+        // SAFETY: runs on the BSP after `init` or on an AP through `run_on_all` (after its `per_cpu_init`).
+        let info = unsafe { get_cpu_info() };
+        assert_eq!(info.id, CpuID::new(id), "CPU {id}: PerCPU.id differs");
+        assert_eq!(super::get_gs_base().as_u64(), info as *const PerCPU as u64, "CPU {id}: GS is not its PerCPU");
+        id as u64
+    }
+
+    #[test_case]
+    fn every_core_has_a_unique_cpu_id_matching_the_cpu_map() {
+        let map = CPU_MAP.get().expect("CPU map not initialized");
+        assert!(map.len() >= 2, "no APs: the test is vacuous");
+        let mut seen = [false; crate::cpu::smp::call::MAX_CPUS];
+        crate::cpu::smp::call::run_on_all(check_this_cores_identity, 0, |cpu, id| {
+            assert_eq!(id, cpu as u64, "CPU {cpu} reports index {id}");
+            assert!(!seen[cpu], "index {cpu} reported twice");
+            seen[cpu] = true;
+        })
+        .expect("run_on_all failed");
+        assert_eq!(seen.iter().filter(|&&s| s).count(), map.len());
+    }
+
+    /// Every core's `PerCPU` is its own (distinct addresses).
+    #[test_case]
+    fn every_core_has_its_own_per_cpu() {
+        fn per_cpu_addr(_: usize) -> u64 {
+            // SAFETY: runs on the BSP after `init` or on an AP through `run_on_all`.
+            unsafe { get_cpu_info() as *const PerCPU as u64 }
+        }
+        let mut addrs = alloc::vec::Vec::new();
+        crate::cpu::smp::call::run_on_all(per_cpu_addr, 0, |_, addr| addrs.push(addr)).expect("run_on_all failed");
+        let n = addrs.len();
+        addrs.sort_unstable();
+        addrs.dedup();
+        assert_eq!(addrs.len(), n, "two cores share a PerCPU");
     }
 }

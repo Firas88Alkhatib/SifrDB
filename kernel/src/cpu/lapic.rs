@@ -353,6 +353,14 @@ impl LapicState {
         }
     }
 
+    /// Sends a fixed IPI with `vector` to the core with APIC ID `dest` (physical destination, no shorthand).
+    ///
+    /// `vector` must have an IDT handler that ends with an EOI on the target.
+    pub fn send_ipi(&mut self, dest: u32, vector: u8) {
+        debug_assert!(vector >= 32, "vectors 0..32 are exceptions");
+        self.write_icr(dest, u32::from(vector) | ICR_LEVEL_ASSERT);
+    }
+
     /// Writes the interrupt command register: `low` (vector, delivery mode, level, shorthand, ...) and the physical
     /// destination APIC ID `dest`, in the layout of this core's mode. x2APIC: MFENCE; LFENCE (so earlier stores are
     /// visible to the target first), then one 64-bit WRMSR to 0x830 with `dest` in bits 63:32. xAPIC: `dest` into
@@ -414,8 +422,9 @@ mod tests {
 
     use crate::{
         cpu::{
-            idt::{TEST_IPI_NO_EOI_VECTOR, TEST_IPI_VECTOR, test_ipi_count, test_ipi_no_eoi_count},
+            idt::{TEST_IPI_NO_EOI_VECTOR, TEST_IPI_VECTOR, TIMER_VECTOR, test_ipi_count, test_ipi_no_eoi_count},
             per_cpu::{get_cpu_info, with_local_apic},
+            smp::call::run_on,
         },
         time,
     };
@@ -503,5 +512,56 @@ mod tests {
         // SAFETY: as above.
         without_interrupts(|| unsafe { super::end_of_interrupt() });
         assert!(!with_lapic(|lapic| lapic.is_in_service(TEST_IPI_NO_EOI_VECTOR)));
+    }
+
+    /// On an AP, through `run_on`: arms this core's LAPIC timer (the real `TIMER_VECTOR`, counted in `PerCPU`) once in
+    /// the default mode and once in count mode, which uses the frequency calibrated on the BSP. Returns how many timer
+    /// interrupts this core counted.
+    fn timer_fires_here(_: usize) -> u64 {
+        // SAFETY: runs on an AP through `run_on`, so this core finished `per_cpu_init`.
+        let counter = &unsafe { get_cpu_info() }.timer_interrupts;
+        let before = counter.load(Ordering::Relaxed);
+        // SAFETY: as above; the closures do not re-enter `with_local_apic`.
+        let deadline_mode = unsafe { with_local_apic(|lapic| lapic.uses_tsc_deadline()) };
+        for (round, use_deadline) in [(1, deadline_mode), (2, false)] {
+            // SAFETY: as above.
+            unsafe {
+                with_local_apic(|lapic| {
+                    if lapic.uses_tsc_deadline() != use_deadline {
+                        lapic.set_uses_tsc_deadline(use_deadline);
+                    }
+                    lapic.arm_oneshot(TIMER_VECTOR, Duration::from_millis(1));
+                })
+            };
+            assert!(
+                wait_for(Duration::from_millis(500), || counter.load(Ordering::Relaxed) >= before + round),
+                "CPU {}: timer interrupt {round} (TSC-deadline {use_deadline}) never came",
+                crate::cpu::get_cpu_id()
+            );
+        }
+        // SAFETY: as above.
+        unsafe {
+            with_local_apic(|lapic| {
+                lapic.disarm();
+                if deadline_mode {
+                    lapic.set_uses_tsc_deadline(true);
+                }
+            })
+        };
+        counter.load(Ordering::Relaxed) - before
+    }
+
+    #[test_case]
+    fn lapic_timer_fires_on_each_ap_and_counts_there() {
+        let cpus = crate::cpu::CPU_MAP.get().expect("CPU map").len();
+        assert!(cpus >= 2, "no APs: the test is vacuous");
+        // SAFETY: tests run on the BSP after `per_cpu_init`.
+        let bsp = &unsafe { get_cpu_info() }.timer_interrupts;
+        for cpu in 1..cpus {
+            let bsp_before = bsp.load(Ordering::Relaxed);
+            let fired = run_on(cpu, timer_fires_here, 0).expect("call failed");
+            assert_eq!(fired, 2, "CPU {cpu} counted {fired} timer interrupts for 2 one-shots");
+            assert_eq!(bsp.load(Ordering::Relaxed), bsp_before, "the AP's timer interrupt reached the BSP");
+        }
     }
 }
