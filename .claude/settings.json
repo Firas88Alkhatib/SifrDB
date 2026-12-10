@@ -13,7 +13,12 @@
       "Bash(git diff:*)",
       "Bash(git log:*)",
       "Bash(git show:*)",
-      "Bash(qemu-system-x86_64 --version)"
+      "Bash(qemu-system-x86_64 --version)",
+      "Bash(cargo test:*)",
+      "Bash(cargo xtask:*)",
+      "Bash(cargo fmt:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)"
     ]
   }
 }
