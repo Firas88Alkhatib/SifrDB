@@ -1,50 +1,79 @@
 # SifrDB architecture
 
-> Living document. Only describe what has been **decided** (see [decisions/](decisions/)). Mark everything else as
-> *open*.
+> Living document. It describes what has been **decided** (see [decisions/](decisions/)) and what is **built** today.
+> Progress is tracked in [roadmap.md](roadmap.md).
 
 ## Overview
 
 SifrDB is a single bootable image: kernel and database in one address space, running in a VM. There is no userspace
-and there are no syscalls.
+and there are no syscalls. Phase 1 is a Redis-compatible key-value store; Phase 2 adds relational SQL
+([ADR 0001](decisions/0001-product-redis-compatible-kv-first.md)).
 
 ```
-+-------------------------------------------------------------+
-|                      SifrDB image (ring 0)                    |
-|                                                             |
-|   query / wire protocol    <- open                          |
-|   storage engine           <- open                          |
-|   per-core workers         <- open                          |
-|   memory management        <- open                          |
-|   drivers (net, block)     <- open                          |
-|   boot / arch (x86_64)     <- open                          |
-+-------------------------------------------------------------+
-|                 VM (QEMU/KVM, UEFI via OVMF)                 |
-+-------------------------------------------------------------+
++------------------------------------------------------------------+
+|                       SifrDB image (ring 0)                      |
+|                                                                  |
+|  core 0          core 1          ...          core N-1           |
+|  +-----------+   +-----------+                +-----------+      |
+|  | RESP      |   | RESP      |                | RESP      |      |
+|  | shard KV  |<->| shard KV  |<-- SPSC rings ->| shard KV  |      |
+|  | memtable  |   | memtable  |                | memtable  |      |
+|  | WAL + LSM |   | WAL + LSM |                | WAL + LSM |      |
+|  | smoltcp   |   | smoltcp   |                | smoltcp   |      |
+|  | reactor   |   | reactor   |                | reactor   |      |
+|  +--+-----+--+   +--+-----+--+                +--+-----+--+      |
+|     |     |         |     |                      |     |         |
+|  net q0 nvme q0  net q1 nvme q1              net qN  nvme qN     |
++------------------------------------------------------------------+
+|              VM (QEMU/KVM, UEFI via OVMF, q35)                   |
++------------------------------------------------------------------+
 ```
 
 ## Layers
 
 ### Boot and arch
-*Open.* Target: `x86_64-unknown-none`.
+UEFI boot through `bootloader` 0.11 (OVMF in QEMU). Target `x86_64-unknown-none`. Built today: serial logging, ACPI
+(MADT) parsing, CPU map, GDT/TSS, IDT, LAPIC, and GS-based per-CPU data on the boot CPU. Planned: TSC clock, SMP
+bring-up (roadmap M1).
 
 ### Memory
-*Open.*
+Built today: a physical-memory offset mapping, LLFree frame allocator (4 KiB and 2 MiB frames, a reservation per core),
+and a buddy-slab heap with a slab per CPU. Planned: DMA buffer pools backed by huge pages, per-core arenas (M3, M7).
 
-### Concurrency / SMP
-*Open.* Goal: one shared-nothing worker per core.
+### Concurrency
+Seastar-style shared-nothing ([ADR 0005](decisions/0005-concurrency-shared-nothing-seastar-style.md)). Each core owns
+a key-hash shard and runs a polling reactor; requests are forwarded between cores over lock-free SPSC rings.
 
 ### Drivers
-*Open.* Goal: direct NIC and disk access, with no filesystem.
-
-### Storage engine
-*Open.*
+PCIe through ECAM (ACPI MCFG). NVMe with an I/O queue pair per core, and modern virtio-net with a queue pair per core.
+Polled, with no interrupts on the hot path ([ADR 0003](decisions/0003-devices-nvme-and-virtio-net-polled.md)).
 
 ### Network and protocol
-*Open.*
+smoltcp, one instance per core ([ADR 0004](decisions/0004-network-stack-smoltcp.md)). RESP2/RESP3 with the core string
+commands.
+
+### Storage engine
+A per-core WAL with group commit, and an LSM tree: skiplist memtable, SSTables with bloom filters, manifest, leveled
+compaction ([ADR 0002](decisions/0002-storage-per-core-wal-and-lsm.md)). No filesystem: each core owns an LBA range.
+
+## Code layout (target after roadmap M0)
+
+| Path | What |
+|---|---|
+| `kernel/` | the bootable kernel (`x86_64-unknown-none`) |
+| `xtask/` | host build, run, test, E2E and benchmark driver ([ADR 0008](decisions/0008-build-tooling-xtask.md)) |
+| `crates/*` | no_std logic crates tested on the host: `ring`, `resp`, `wal`, `lsm`, `shard` |
+| `bench/` | benchmark baseline ([ADR 0007](decisions/0007-performance-target.md)) |
 
 ## Decisions index
 
 | ADR | Title | Status |
 |-----|-------|--------|
-| —   | none yet | — |
+| [0001](decisions/0001-product-redis-compatible-kv-first.md) | Redis-compatible KV first, SQL later | accepted |
+| [0002](decisions/0002-storage-per-core-wal-and-lsm.md) | Per-core WAL + LSM tree | accepted |
+| [0003](decisions/0003-devices-nvme-and-virtio-net-polled.md) | NVMe + virtio-net, polled | accepted |
+| [0004](decisions/0004-network-stack-smoltcp.md) | smoltcp per core | accepted |
+| [0005](decisions/0005-concurrency-shared-nothing-seastar-style.md) | Seastar-style shared-nothing | accepted |
+| [0006](decisions/0006-testing-strategy.md) | Testing strategy | accepted |
+| [0007](decisions/0007-performance-target.md) | Beat Redis on the same VM shape | accepted |
+| [0008](decisions/0008-build-tooling-xtask.md) | cargo xtask, local only | accepted |

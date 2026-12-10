@@ -1,0 +1,109 @@
+# SifrDB roadmap
+
+Tasks run **one at a time** through the loop in [CLAUDE.md](../CLAUDE.md#task-loop). A task is done when every
+acceptance criterion holds, `cargo xtask ci` is green (before 0.4 exists: the validation commands listed in the task),
+code-reviewer reports no blockers, and the task has its commit on `main`. Tick the box in the same commit.
+
+Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task must add.
+
+## M0 Foundation
+
+- [ ] **0.1 Workspace and xtask skeleton**
+  - Root `Cargo.toml` becomes a workspace (`kernel`, `xtask`; `crates/*` added later). Remove root `build.rs`,
+    `src/main.rs` and the `bindeps` artifact dependency.
+  - `cargo xtask build` builds the kernel for `x86_64-unknown-none` and creates `target/.../uefi.img` with the
+    `bootloader` crate. `cargo xtask run` boots it headless (`-nographic`, serial to stdio, KVM, q35, OVMF fetched by
+    `ovmf-prebuilt`).
+  - Accept: `cargo xtask run` shows "SifrDB Kernel starting..." on the terminal; `cargo clippy` is clean for both
+    crates.
+  - Tests: none beyond the boot smoke check (the harness arrives in 0.2).
+- [ ] **0.2 In-QEMU test harness**
+  - `#[test_case]` runner prints each test name and its result over serial; exits through `isa-debug-exit` (success/failure
+    codes); panic in a test exits with failure; a QEMU timeout in xtask.
+  - `cargo xtask qemu-test` builds the kernel test binary, wraps it in an image, runs it, and maps the exit code.
+  - Accept: a passing and a deliberately failing sample test both produce the right exit status.
+- [ ] **0.3 First kernel tests**
+  - Heap Box/Vec allocation, frame allocation (4 KiB and 2 MiB alignment, free and reuse), CPU map contents, GS
+    `get_cpu_id`, breakpoint exception returns, page-fault handler reached (expected-panic test).
+- [ ] **0.4 `cargo xtask ci` and cleanup**
+  - `ci` = fmt check, clippy (`-D warnings`), host tests, QEMU tests. Fix `kernal_start` and other small issues found
+    in M0 (each listed in the commit).
+
+## M1 Time and SMP
+
+- [ ] **1.1 Clock**: TSC frequency from CPUID 0x15/0x16, or calibrated against the ACPI PM timer/HPET; monotonic
+  `now()`; LAPIC timer calibration. Tests: monotonicity, a 10 ms busy-wait measured within tolerance.
+- [ ] **1.2 AP trampoline**: INIT-SIPI-SIPI, real mode → long mode trampoline below 1 MiB, a stack per AP (guard page).
+  Tests: every AP reaches Rust code and reports its APIC ID.
+- [ ] **1.3 Per-core init on APs**: GDT/TSS/IDT/LAPIC/GS on every AP, a "core ready" barrier. Tests: every core's
+  `get_cpu_id` is unique and matches the CPU map; heap and frame allocation work concurrently on all cores.
+
+## M2 Per-core runtime
+
+- [ ] **2.1 `crates/ring`**: bounded lock-free SPSC with cache-line padding and batch push/pop. Tests: host unit,
+  proptest, loom, miri.
+- [ ] **2.2 Ring mesh**: a ring for every ordered pair of cores (N×N), set up in the kernel. Tests: cross-core
+  ping-pong, all-to-all message count.
+- [ ] **2.3 Reactor**: a polling run loop per core and a minimal async executor (no hot-path allocation). Tests: task
+  wake/poll order, cross-core request/response future.
+
+## M3 PCI and memory for DMA
+
+- [ ] **3.1 PCIe**: ECAM from ACPI MCFG, device enumeration, BAR sizing and uncached mapping. Tests: the NVMe and
+  virtio-net devices are found under QEMU.
+- [ ] **3.2 DMA memory**: physically contiguous buffers backed by huge pages, giving virtual↔physical addresses, buffer
+  pools per core. Tests: alignment, contiguity, pool exhaustion and reuse.
+
+## M4 Network and first end-to-end
+
+- [ ] **4.1 virtio-net init (single queue)**: feature negotiation, virtqueues, raw frame TX/RX. Tests: ARP reply under
+  QEMU.
+- [ ] **4.2 smoltcp adapter + TCP echo**: E2E over QEMU user networking with hostfwd. Tests: E2E echo.
+- [ ] **4.3 Multiqueue**: one queue pair per core, hash steering. Needs a host tap setup script (the user runs it with
+  sudo). Tests: connections land on several cores.
+- [ ] **4.4 `crates/resp`**: zero-copy RESP2/RESP3 parser and encoder. Tests: host unit, proptest round-trip, fuzz
+  target.
+- [ ] **4.5 In-memory KV + commands**: per-core hash table, string command dispatch, cross-shard forwarding over rings,
+  `crates/shard`. Tests: E2E with redis-cli for every supported command.
+- [ ] **4.6 Benchmark setup**: `cargo xtask bench` (redis-benchmark / memtier), Redis baseline in a Linux guest with
+  the same VM shape (cloud image download needs the user's approval); writes `bench/baseline.json`.
+
+## M5 NVMe
+
+- [ ] **5.1 Controller init**: reset/enable, admin queue, Identify controller and namespace. Tests: QEMU
+  `-device nvme`, Identify fields.
+- [ ] **5.2 Per-core I/O queues**: one SQ/CQ pair per core, polled reads and writes, a block-device trait, an LBA range
+  per core. Tests: write/read-back patterns from every core at once.
+
+## M6 WAL and durability
+
+- [ ] **6.1 `crates/wal`**: record format (CRC32C, LSN), group commit writer, recovery. Tests: host unit, torn-write
+  and corruption cases, fuzz the decoder.
+- [ ] **6.2 WAL in the kernel**: a WAL per core on NVMe, wired into SET/DEL; acknowledge after the write is durable.
+  Tests: QEMU, plus E2E restart keeps the data.
+- [ ] **6.3 Crash tests**: kill QEMU during writes, reboot, verify that nothing acknowledged was lost. Tests: E2E crash
+  loop.
+
+## M7 LSM engine
+
+- [ ] **7.1 Memtable**: ordered skiplist per core, allocated from an arena. Tests: host unit, proptest against
+  `BTreeMap`.
+- [ ] **7.2 SSTable**: data blocks, block index, bloom filter. Tests: host unit, fuzz the decoders.
+- [ ] **7.3 Flush, manifest and recovery** (WAL + manifest). Tests: recovery after a crash at each step.
+- [ ] **7.4 Compaction and block cache**: leveled compaction. Tests: proptest model check of the whole engine against
+  `BTreeMap`, space amplification bounds.
+
+## M8 Completing the string commands
+
+- [ ] TTL/expiry (lazy + active), full SET options, HELLO/RESP3, cross-shard MGET/MSET, COMMAND, INFO. Tests: E2E
+  compatibility suite.
+
+## M9 Performance
+
+- [ ] Profiling, zero-copy paths, huge pages everywhere, batch size tuning. Goal: beat the Redis baseline on
+  throughput and p99 ([ADR 0007](decisions/0007-performance-target.md)).
+
+## Later
+
+- More Redis data types: hash, list, set.
+- Phase 2: relational SQL layer.

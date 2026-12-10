@@ -4,56 +4,83 @@ SifrDB is a database unikernel written in Rust. The database **is** the OS: a si
 no syscalls, and one address space, running directly in a VM (QEMU/KVM). It is influenced by the author's earlier OS
 project HexSifr (https://github.com/Firas88Alkhatib/Hexsifr).
 
-Design goals (from README): one address space, direct device I/O (NIC + disk, no filesystem), the database controls
-memory (huge pages, layout), and one shared-nothing worker per core with no locks on the hot path.
+Phase 1 is a Redis-compatible key-value store; Phase 2 is relational SQL. Architecture: [docs/architecture.md](docs/architecture.md).
+Decisions: [docs/decisions/](docs/decisions/). Progress and next task: [docs/roadmap.md](docs/roadmap.md).
 
-Status: very early. Right now `src/main.rs` is still the `cargo new` hello-world, and there are no commits yet.
+Status: the boot CPU comes up (UEFI, serial, ACPI/MADT, CPU map, LLFree frames, per-CPU slab heap, GDT/IDT/LAPIC, GS
+per-CPU data). Next: roadmap M0 (workspace, xtask, tests).
 
-## How to work with me (the author)
+## How we work
 
-- **No vibe coding.** The author implements SifrDB. Claude explains, reviews, and answers questions.
-- Default help style: explain the concept or approach and show **short illustrative snippets in chat**. **Don't edit
-  source files unless explicitly asked.**
-- **Always ask; never assume.** If a design choice is open (see "Open decisions"), ask before writing anything that
-  depends on it. Don't add dependencies, crates, or files on your own initiative.
-- Prefer citing primary sources: Intel SDM, AMD APM, UEFI spec, virtio spec (OASIS), NVMe spec, OSDev wiki, crate docs.
-- Keep answers concise. Point to `file:line` rather than pasting large blocks back.
+Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code and **every needed test**.
+
+### Task loop
+1. Take the next unchecked task in [docs/roadmap.md](docs/roadmap.md). Restate its scope and acceptance criteria. Use
+   `spec-researcher` first when the task touches hardware or a protocol. List any new crate and why.
+2. `kernel-implementer`: tests first, then the code.
+3. `validator`: run the full validation. On failure, back to step 2. After 3 failed attempts, stop and ask the author.
+4. `code-reviewer`: blockers go back to step 2.
+5. `perf-analyst` for tasks that touch the hot path (M4 on).
+6. One commit for the task, directly on `main`, with the roadmap box ticked. Report to the author, then **wait for
+   the go-ahead** before starting the next task.
+
+### Rules
+- Refactoring existing code is allowed, inside a task.
+- New dependencies: propose them in the task's plan; the author's go-ahead approves them. Prefer maintained no_std
+  crates; write our own for hot-path code.
+- Ask the author before anything needing sudo, large downloads, or a change to an accepted ADR. A changed design
+  decision gets a new ADR (supersede, don't rewrite).
+- Hot path: no allocation, no locks, no false sharing (pad to cache lines), batch where possible.
+- Prefer primary sources: Intel SDM, AMD APM, UEFI, ACPI, virtio (OASIS), NVMe, RESP3 spec, OSDev wiki, crate docs.
+- Keep reports to the author short; point to `file:line`.
 
 ## Environment and toolchain
 
-- Toolchain: `rust-toolchain.toml` pins `nightly-2026-11-28` with `rust-src`, `llvm-tools-preview`, `rustfmt`,
-  `clippy`. Target: `x86_64-unknown-none`. Nightly is required because of `bindeps`.
-- `.cargo/config.toml`: `[unstable] bindeps = true` (artifact dependencies, used in HexSifr to build the kernel crate).
-- Edition 2024. Dependency: `ovmf-prebuilt = 0.2.9` (UEFI firmware for QEMU).
-- Dev machine: Linux under WSL2, with `/dev/kvm` available.
+- `rust-toolchain.toml` pins `nightly-2026-11-28` with `rust-src`, `llvm-tools-preview`, `rustfmt`, `clippy`.
+  Kernel target: `x86_64-unknown-none`. Edition 2024.
+- Dev machine: Linux under WSL2, with `/dev/kvm` and `qemu-system-x86_64`.
 - rust-analyzer is configured for `x86_64-unknown-none` (`.vscode/settings.json`).
 
 ## Commands
 
-- Run: `cargo run` (intended to build the image and boot it in QEMU; not wired up yet).
-- Format: `cargo fmt`. Lint: `cargo clippy`.
-- Tests: none yet (the testing approach is an open decision).
+Today (until roadmap 0.1 lands): `cargo run` builds the image (root `build.rs`, `bindeps`) and boots QEMU with a display.
+
+After M0 ([ADR 0008](docs/decisions/0008-build-tooling-xtask.md)):
+
+| Command | What |
+|---|---|
+| `cargo xtask build` | build the kernel and the UEFI image |
+| `cargo xtask run` | boot headless in QEMU (serial on stdio) |
+| `cargo xtask test` | host unit tests for `crates/*` |
+| `cargo xtask qemu-test` | in-QEMU kernel tests |
+| `cargo xtask e2e` | end-to-end tests (redis-cli, crash/restart) |
+| `cargo xtask bench` | benchmarks against `bench/baseline.json` |
+| `cargo xtask fuzz` | cargo-fuzz targets |
+| `cargo xtask ci` | the gate: fmt check, clippy `-D warnings`, host tests, QEMU tests |
 
 ## Code style
 
 - `rustfmt.toml`: `max_width = 120`, `control_brace_style = "AlwaysSameLine"`, `use_small_heuristics = "Max"`.
-- Each `unsafe` block should have a `// SAFETY:` comment explaining the invariant.
+- Each `unsafe` block has a `// SAFETY:` comment explaining the invariant.
+- Logic that doesn't need hardware goes in a no_std crate under `crates/` so it can be tested on the host.
 
-## Open decisions (ask before assuming)
+## Subagents (`.claude/agents/`)
 
-These are tracked in [docs/decisions/](docs/decisions/). When one is decided, record it as an ADR and update this list.
+| Agent | Role |
+|---|---|
+| `kernel-implementer` | implements one roadmap task, tests first |
+| `validator` | runs the validation commands, reports pass/fail per stage |
+| `code-reviewer` | read-only review of the uncommitted diff |
+| `spec-researcher` | finds the exact spec sections and register layouts |
+| `perf-analyst` | runs benchmarks, compares to the baseline, reviews hot-path code |
 
-- Workspace/build layout: HexSifr-style (`kernel` crate as a bindeps artifact, `build.rs` using `bootloader` 0.11
-  `UefiBoot` to produce `uefi.img`, QEMU + OVMF) or something else.
-- Boot: UEFI vs BIOS, and which bootloader (or a custom one).
-- Testing strategy: custom test framework in QEMU, host-side unit tests for `no_std` logic crates, or both.
-- Drivers: virtio-net / virtio-blk vs NVMe, and polling vs interrupts.
-- Network stack: own TCP/IP, `smoltcp`, or other. Wire protocol (custom, Redis RESP, PostgreSQL, ...).
-- Storage engine: data model (KV, relational, ...), on-disk format (LSM, B+tree, log-structured), durability/WAL.
-- Memory: allocator design, use of huge pages, per-core arenas.
-- Concurrency: SMP bring-up, per-core sharding scheme, cross-core messaging.
+## Decided (see ADRs)
 
-## Docs map
+0001 Redis KV first, SQL later · 0002 per-core WAL + LSM · 0003 NVMe + virtio-net, polled · 0004 smoltcp per core ·
+0005 Seastar-style shared-nothing · 0006 host + QEMU + E2E + fuzz tests · 0007 beat Redis on the same VM shape ·
+0008 cargo xtask, local only.
 
-- [docs/architecture.md](docs/architecture.md): the current architecture, kept in sync with decisions.
-- [docs/decisions/](docs/decisions/): ADRs (`NNNN-title.md`, see `0000-template.md`).
+## Still open
+
+- Allocator details: whether to replace the pinned `buddy-slab-allocator` with per-core arenas (decide in 3.2 or 7.1).
+- Exact on-disk layout (LBA ranges per core, SSTable block size), decided in M5–M7.
