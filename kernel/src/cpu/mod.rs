@@ -55,11 +55,14 @@ pub fn set_gs_base(value: VirtAddr) {
     let has_fsgsbase = CpuId::new().get_extended_feature_info().map(|ext| ext.has_fsgsbase()).unwrap_or(false);
 
     if has_fsgsbase {
+        // SAFETY: CPUID reports FSGSBASE, so setting CR4.FSGSBASE is valid; it only enables the rd/wr{fs,gs}base
+        // instructions.
         unsafe { Cr4::update(|f| f.insert(Cr4Flags::FSGSBASE)) }
     }
 
     let gs_base_access = GS_BASE_ACCESS.call_once(|| {
         if has_fsgsbase {
+            // SAFETY: CR4.FSGSBASE was set above. Callers only store a pointer to this core's `CpuEntry`/`PerCPU`.
             GsBaseAccess { read: || GS::read_base(), write: |v| unsafe { GS::write_base(v) } }
         } else {
             GsBaseAccess { read: || GsBase::read(), write: |v| GsBase::write(v) }
@@ -191,7 +194,10 @@ mod tests {
     fn gs_cpu_id_is_zero_on_the_bsp() {
         assert_eq!(get_cpu_id(), 0);
         // After `per_cpu_init`, GS points at this core's `PerCPU`, not at its CPU map entry.
-        assert_eq!(get_cpu_info().id, CpuID::new(0));
-        assert_eq!(super::get_gs_base().as_u64(), get_cpu_info() as *const PerCPU as u64);
+        // SAFETY: test binaries run `init` (which calls `per_cpu_init` on the BSP) before any test, and tests run on
+        // the BSP.
+        let info = unsafe { get_cpu_info() };
+        assert_eq!(info.id, CpuID::new(0));
+        assert_eq!(super::get_gs_base().as_u64(), info as *const PerCPU as u64);
     }
 }

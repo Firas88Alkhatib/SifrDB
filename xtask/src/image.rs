@@ -4,17 +4,16 @@
 //! paths: test executables land in `deps/<name>-<hash>`.
 
 use std::{
-    env,
     ffi::OsString,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 use bootloader::UefiBoot;
 use serde_json::Value;
 
-use crate::{BuildOptions, Profile, Result, workspace_root};
+use crate::{BuildOptions, Profile, Result, workspace::cargo, workspace_root};
 
 const KERNEL_PACKAGE: &str = "SifrDB-kernel";
 
@@ -29,8 +28,16 @@ pub fn build(opts: &BuildOptions) -> Result<PathBuf> {
     create_image(&kernel.executable)
 }
 
-/// Builds every kernel test executable and an image for each; returns `(executable, image)` pairs.
-pub fn build_tests(opts: &BuildOptions) -> Result<Vec<(PathBuf, PathBuf)>> {
+/// A kernel test executable and its UEFI image.
+pub struct TestExecutable {
+    pub executable: PathBuf,
+    pub image: PathBuf,
+    /// The lib's unit-test executable (`kind: ["lib"]`), not a `tests/*.rs` binary.
+    pub lib_unit_tests: bool,
+}
+
+/// Builds every kernel test executable and an image for each.
+pub fn build_tests(opts: &BuildOptions) -> Result<Vec<TestExecutable>> {
     let artifacts = cargo_kernel(&["test", "--no-run"], opts)?;
     let tests: Vec<_> = artifacts.into_iter().filter(|a| a.test).collect();
     if tests.is_empty() {
@@ -40,7 +47,8 @@ pub fn build_tests(opts: &BuildOptions) -> Result<Vec<(PathBuf, PathBuf)>> {
         .into_iter()
         .map(|a| {
             let image = create_image(&a.executable)?;
-            Ok((a.executable, image))
+            let lib_unit_tests = a.kinds.iter().any(|k| k == "lib");
+            Ok(TestExecutable { executable: a.executable, image, lib_unit_tests })
         })
         .collect()
 }
@@ -68,11 +76,8 @@ struct Artifact {
 /// Runs `cargo <subcommand> -p SifrDB-kernel` with JSON messages on stdout (human diagnostics still go to stderr) and
 /// returns the kernel package's executables.
 fn cargo_kernel(subcommand: &[&str], opts: &BuildOptions) -> Result<Vec<Artifact>> {
-    // `CARGO` is set when running under `cargo xtask`; it points at the toolchain's cargo.
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut cmd = Command::new(cargo);
-    cmd.current_dir(workspace_root())
-        .args(subcommand)
+    let mut cmd = cargo();
+    cmd.args(subcommand)
         .args(["--package", KERNEL_PACKAGE, "--message-format=json-render-diagnostics"])
         .stdout(Stdio::piped());
     if let Profile::Release = opts.profile {

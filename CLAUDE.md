@@ -8,7 +8,7 @@ Phase 1 is a Redis-compatible key-value store; Phase 2 is relational SQL. Archit
 Decisions: [docs/decisions/](docs/decisions/). Progress and next task: [docs/roadmap.md](docs/roadmap.md).
 
 Status: the boot CPU comes up (UEFI, serial, ACPI/MADT, CPU map, LLFree frames, per-CPU slab heap, GDT/IDT/LAPIC, GS
-per-CPU data). Next: roadmap M0 (workspace, xtask, tests).
+per-CPU data). M0 (workspace, xtask, test harness, `cargo xtask ci`) is done; next: roadmap M1.
 
 ## How we work
 
@@ -50,20 +50,22 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
 
 ## Commands
 
-`cargo xtask` ([ADR 0008](docs/decisions/0008-build-tooling-xtask.md)); `build`, `run` and `qemu-test` exist, the rest
-arrive in M0. Options: `--release` (optimized build), `--features <list>` (kernel cargo features), `--timeout <secs>`
-(`qemu-test` only, per test binary, default 120).
+`cargo xtask` ([ADR 0008](docs/decisions/0008-build-tooling-xtask.md)); `build`, `run`, `test`, `qemu-test` and `ci`
+exist, `e2e`, `bench` and `fuzz` arrive with their milestones. Options: `--release` (optimized build) and
+`--features <list>` (kernel cargo features) for `build`/`run`/`qemu-test`; `--timeout <secs>` for `qemu-test` and `ci`
+(per QEMU test run, default 120). **`cargo xtask ci` is the gate**: the validator runs it, and a task is done only
+when it exits 0.
 
 | Command | What |
 |---|---|
 | `cargo xtask build` | build the kernel and the UEFI image |
 | `cargo xtask run` | boot headless in QEMU (serial on stdio) |
-| `cargo xtask test` | host unit tests for `crates/*` |
+| `cargo xtask test` | host unit tests: `cargo test` for every workspace member except the kernel (from `cargo metadata`) |
 | `cargo xtask qemu-test` | in-QEMU kernel tests (`#[test_case]`; exit via isa-debug-exit; `--features harness-selftest-fail` must fail) |
 | `cargo xtask e2e` | end-to-end tests (redis-cli, crash/restart) |
 | `cargo xtask bench` | benchmarks against `bench/baseline.json` |
 | `cargo xtask fuzz` | cargo-fuzz targets |
-| `cargo xtask ci` | the gate: fmt check, clippy `-D warnings`, host tests, QEMU tests |
+| `cargo xtask ci` | the gate: fmt check, clippy `-D warnings` (one run per package), host tests, QEMU tests (debug and `--release`), harness self-test (must fail); every stage runs, then a summary table; exit 1 if any failed |
 
 ## Code style
 

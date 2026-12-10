@@ -6,7 +6,7 @@ code-reviewer reports no blockers, and the task has its commit on `main`. Tick t
 
 Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task must add.
 
-## M0 Foundation
+## M0 Foundation (complete)
 
 - [x] **0.1 Workspace and xtask skeleton**
   - Root `Cargo.toml` becomes a workspace (`kernel`, `xtask`; `crates/*` added later). Remove root `build.rs`,
@@ -42,7 +42,12 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
     `lib.rs` split; check cargo still reports `profile.test: true` for it).
   - Heap Box/Vec allocation, frame allocation (4 KiB and 2 MiB alignment, free and reuse), CPU map contents, GS
     `get_cpu_id`, breakpoint exception returns, page-fault handler reached (expected-panic test).
-- [ ] **0.4 `cargo xtask ci` and cleanup**
+- [x] **0.4 `cargo xtask ci` and cleanup**
+  - Done: `cargo xtask test` (host members from `cargo metadata`, kernel excluded) and `cargo xtask ci` (stages fmt,
+    clippy per package, host-tests, qemu-tests, qemu-tests-release, harness-selftest; continues past failures, prints
+    a summary table). Kernel clippy-clean with `-D warnings`; the GDT is ring 0 only (no user segments, TSS at 0x18,
+    checked against GDTR and the busy TSS descriptor). Unused vectors 33/35 and the commented-out scheduler stubs
+    were removed. `get_cpu_info()` returns `&PerCPU` (was an aliasable `&mut`); EOI writes the LAPIC register directly.
   - `ci` = fmt check, clippy (`-D warnings`, one invocation per package), host tests, QEMU tests.
     `ci` also runs `qemu-test --features harness-selftest-fail` and requires it to fail, so a harness that always
     reports success is caught.
@@ -53,6 +58,9 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
 
 - [ ] **1.1 Clock**: TSC frequency from CPUID 0x15/0x16, or calibrated against the ACPI PM timer/HPET; monotonic
   `now()`; LAPIC timer calibration. Tests: monotonicity, a 10 ms busy-wait measured within tolerance.
+  Follow-ups from 0.4: decide x2APIC vs xAPIC once per core so EOI is a single WRMSR on the hot path; keep per-core
+  timer state in an `UnsafeCell` behind an `unsafe fn` (interrupts disabled, current core only) to reach the x2apic
+  crate's `&mut self` operations; strengthen the EOI test with a self-IPI once IPIs exist.
 - [ ] **1.2 AP trampoline**: INIT-SIPI-SIPI, real mode → long mode trampoline below 1 MiB, a stack per AP (guard page).
   Also give the IST stacks (double fault etc., `cpu/gdt.rs`) guard pages: today they come from the heap, so an overflow
   during panic formatting silently corrupts the heap (0.3 review).
@@ -73,6 +81,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
 
 - [ ] **3.1 PCIe**: ECAM from ACPI MCFG, device enumeration, BAR sizing and uncached mapping. Tests: the NVMe and
   virtio-net devices are found under QEMU.
+  Follow-up from 0.4: map device MMIO (BARs, LAPIC) uncached explicitly instead of relying on the firmware MTRRs.
 - [ ] **3.2 DMA memory**: physically contiguous buffers backed by huge pages, giving virtual↔physical addresses, buffer
   pools per core. Tests: alignment, contiguity, pool exhaustion and reuse.
 

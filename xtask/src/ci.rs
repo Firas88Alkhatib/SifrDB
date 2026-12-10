@@ -1,0 +1,220 @@
+//! `ci`: the local gate (ADR 0008). Runs every stage, even after a failure, then prints a summary table.
+
+use std::{
+    fmt::Write as _,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    BuildOptions, Profile, Result, qemu_test,
+    workspace::{self, Members, cargo, run_status},
+};
+
+/// Kernel feature that adds a deliberately failing in-QEMU test (see `kernel/Cargo.toml`).
+const HARNESS_SELFTEST_FEATURE: &str = "harness-selftest-fail";
+
+/// `Err` carries a short reason shown under the summary table.
+type StageResult = std::result::Result<(), String>;
+
+struct StageReport {
+    name: &'static str,
+    result: StageResult,
+    elapsed: Duration,
+}
+
+/// Runs every stage in order and prints the summary. Returns whether all stages passed.
+pub fn run(timeout: Duration) -> bool {
+    // Looked up once; if it fails, the stages that need it fail with the reason.
+    let members = workspace::members().map_err(|e| e.to_string());
+    let debug = BuildOptions { profile: Profile::Debug, features: None };
+    let release = BuildOptions { profile: Profile::Release, features: None };
+    let selftest = BuildOptions { profile: Profile::Debug, features: Some(HARNESS_SELFTEST_FEATURE.to_owned()) };
+
+    type Stage<'a> = (&'static str, Box<dyn Fn() -> StageResult + 'a>);
+    let stages: [Stage; 6] = [
+        ("fmt", Box::new(fmt_check)),
+        ("clippy", Box::new(|| clippy(members.as_ref()?))),
+        ("host-tests", Box::new(|| check(host_tests(members.as_ref()?), "a host test failed"))),
+        ("qemu-tests", Box::new(|| qemu_tests(&debug, timeout))),
+        ("qemu-tests-release", Box::new(|| qemu_tests(&release, timeout))),
+        ("harness-selftest", Box::new(|| selftest_verdict(qemu_test::run(&selftest, timeout)))),
+    ];
+
+    let mut reports = Vec::with_capacity(stages.len());
+    for (name, stage) in &stages {
+        println!("\n==> ci: {name}");
+        let start = Instant::now();
+        let result = stage();
+        reports.push(StageReport { name, result, elapsed: start.elapsed() });
+    }
+    print!("\n{}", format_summary(&reports));
+    reports.iter().all(|r| r.result.is_ok())
+}
+
+/// Host unit tests: `cargo test` for every workspace member except the kernel, in one Cargo command. The kernel is
+/// never included: it only builds for bare metal, and a mixed command would unify its features with host crates'.
+pub fn host_tests(members: &Members) -> Result<bool> {
+    if members.host.is_empty() {
+        return Err("the workspace has no host crates to test".into());
+    }
+    let mut cmd = cargo();
+    cmd.arg("test");
+    for package in &members.host {
+        cmd.args(["-p", &package.name]);
+    }
+    run_status(&mut cmd)
+}
+
+fn fmt_check() -> StageResult {
+    check(run_status(cargo().args(["fmt", "--all", "--", "--check"])), "files need formatting (run `cargo fmt`)")
+}
+
+/// One `cargo clippy` per member (never `--workspace`, see ADR 0008), plus the kernel again with the self-test feature
+/// so that code is linted too. Continues past failures.
+fn clippy(members: &Members) -> StageResult {
+    let mut failed = Vec::new();
+    for (label, args) in clippy_invocations(members) {
+        println!("xtask: cargo {}", args.join(" "));
+        if !run_status(cargo().args(&args)).map_err(|e| e.to_string())? {
+            failed.push(label);
+        }
+    }
+    if failed.is_empty() { Ok(()) } else { Err(format!("warnings or errors in: {}", failed.join(", "))) }
+}
+
+/// The clippy stage's runs as `(label, cargo args)`; each is `clippy -p <package> --all-targets [...] -- -D warnings`.
+fn clippy_invocations(members: &Members) -> Vec<(String, Vec<String>)> {
+    let args = |package: &str, extra: &[&str]| {
+        let mut args: Vec<String> = ["clippy", "-p", package, "--all-targets"].map(str::to_owned).to_vec();
+        args.extend(extra.iter().map(|s| (*s).to_owned()));
+        args.extend(["--", "-D", "warnings"].map(str::to_owned));
+        args
+    };
+    let mut all: Vec<_> = members.all().map(|p| (p.name.clone(), args(&p.name, &[]))).collect();
+    let kernel = &members.kernel.name;
+    all.push((
+        format!("{kernel} ({HARNESS_SELFTEST_FEATURE})"),
+        args(kernel, &["--features", HARNESS_SELFTEST_FEATURE]),
+    ));
+    all
+}
+
+fn qemu_tests(opts: &BuildOptions, timeout: Duration) -> StageResult {
+    let report = qemu_test::run(opts, timeout).map_err(|e| e.to_string())?;
+    if report.passed() { Ok(()) } else { Err("a kernel test executable did not report success".to_owned()) }
+}
+
+/// The harness self-test passes only if the lib's unit-test executable (which holds the deliberately failing test)
+/// reported failure through isa-debug-exit and every other executable passed. A build error, a timeout, a silent exit,
+/// or a failure in another executable proves nothing about the harness.
+fn selftest_verdict(result: Result<qemu_test::Report>) -> StageResult {
+    match result {
+        Err(e) => Err(format!("could not run the self-test: {e}")),
+        Ok(report) if report.only_lib_unit_tests_failed() => Ok(()),
+        Ok(report) if report.passed() => Err("every test passed: the deliberate failure was not reported".to_owned()),
+        Ok(_) => Err(
+            "expected only the lib unit tests to report failure (see the qemu-test summary above for what happened)"
+                .to_owned(),
+        ),
+    }
+}
+
+/// `Ok(true)` → ok, `Ok(false)` → `failure`, `Err` → its message.
+fn check(result: Result<bool>, failure: &str) -> StageResult {
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(failure.to_owned()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn format_summary(reports: &[StageReport]) -> String {
+    let width = reports.iter().map(|r| r.name.len()).max().unwrap_or(0).max("stage".len());
+    let mut out = String::from("ci summary:\n");
+    // `write!` to a `String` cannot fail.
+    let _ = writeln!(out, "  {:<width$}  {:<6}  {:>7}", "stage", "result", "seconds");
+    for r in reports {
+        let result = if r.result.is_ok() { "ok" } else { "FAILED" };
+        let _ = writeln!(out, "  {:<width$}  {result:<6}  {:>7.1}", r.name, r.elapsed.as_secs_f64());
+    }
+    for r in reports {
+        if let Err(reason) = &r.result {
+            let _ = writeln!(out, "  {}: {reason}", r.name);
+        }
+    }
+    let failed = reports.iter().filter(|r| r.result.is_err()).count();
+    let _ = writeln!(out, "{} of {} stages passed", reports.len() - failed, reports.len());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::{
+        qemu::{Outcome, TestRun},
+        qemu_test::tests::{FAILED, OK, report},
+        workspace::Package,
+    };
+
+    #[test]
+    fn selftest_passes_only_when_just_the_lib_unit_tests_fail() {
+        assert_eq!(selftest_verdict(Ok(report(FAILED, &[OK]))), Ok(()));
+        assert!(selftest_verdict(Ok(report(OK, &[OK]))).unwrap_err().contains("every test passed"));
+        // A failing page_fault-style binary must not satisfy it.
+        assert!(selftest_verdict(Ok(report(OK, &[FAILED]))).unwrap_err().contains("only the lib unit tests"));
+        assert!(selftest_verdict(Ok(report(TestRun::TimedOut, &[OK]))).is_err());
+        assert!(selftest_verdict(Ok(report(TestRun::Finished(Outcome::NoReport(Some(0))), &[OK]))).is_err());
+        let build_error = selftest_verdict(Err("kernel build failed (exit status: 101)".into())).unwrap_err();
+        assert!(build_error.contains("could not run") && build_error.contains("kernel build failed"));
+    }
+
+    #[test]
+    fn clippy_lints_every_member_alone_and_the_kernel_with_the_selftest_feature() {
+        let package = |name: &str| Package { name: name.to_owned(), manifest_path: PathBuf::from("/w/Cargo.toml") };
+        let members = Members { kernel: package("kernel"), host: vec![package("xtask"), package("resp")] };
+        let invocations = clippy_invocations(&members);
+        let labels: Vec<&str> = invocations.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["kernel", "xtask", "resp", "kernel (harness-selftest-fail)"]);
+        let lines: Vec<String> = invocations.iter().map(|(_, args)| args.join(" ")).collect();
+        assert_eq!(
+            lines,
+            [
+                "clippy -p kernel --all-targets -- -D warnings",
+                "clippy -p xtask --all-targets -- -D warnings",
+                "clippy -p resp --all-targets -- -D warnings",
+                "clippy -p kernel --all-targets --features harness-selftest-fail -- -D warnings",
+            ]
+        );
+        assert!(lines.iter().all(|l| !l.contains("--workspace")));
+    }
+
+    #[test]
+    fn check_maps_status_and_errors() {
+        assert_eq!(check(Ok(true), "bad"), Ok(()));
+        assert_eq!(check(Ok(false), "bad"), Err("bad".to_owned()));
+        assert_eq!(check(Err("no cargo".into()), "bad"), Err("no cargo".to_owned()));
+    }
+
+    #[test]
+    fn summary_lists_every_stage_and_the_failure_reasons() {
+        let reports = [
+            StageReport { name: "fmt", result: Ok(()), elapsed: Duration::from_millis(300) },
+            StageReport {
+                name: "qemu-tests-release",
+                result: Err("a kernel test executable did not report success".to_owned()),
+                elapsed: Duration::from_secs(12),
+            },
+        ];
+        assert_eq!(
+            format_summary(&reports),
+            "ci summary:\n\
+             \x20 stage               result  seconds\n\
+             \x20 fmt                 ok          0.3\n\
+             \x20 qemu-tests-release  FAILED     12.0\n\
+             \x20 qemu-tests-release: a kernel test executable did not report success\n\
+             1 of 2 stages passed\n"
+        );
+    }
+}

@@ -12,23 +12,34 @@ const PCI_CONFIG_ADDRESS: u16 = 0xCF8;
 const PCI_CONFIG_DATA: u16 = 0xCFC;
 const PCI_CONFIG_ENABLE: u32 = 1 << 31;
 
+// The memory/IO helpers below serve the `acpi` crate's `Handler` callbacks, which are safe by the crate's design: only
+// its AML interpreter calls them, with SystemMemory/SystemIO addresses taken from firmware (operation regions). Their
+// soundness therefore rests on trusting the firmware's tables, like every ACPI-based kernel. `address` is physical.
+
 fn read_mem<T>(address: usize) -> T {
-    unsafe { (address as *const T).read_volatile() }
+    let ptr = phys_to_virt_mut::<T>(PhysAddr::new(address as u64));
+    // SAFETY: the physical-memory window maps this range (otherwise the access page-faults), and the firmware-provided
+    // address names a device or memory register of type `T` (see above). MMIO is reached through the window's
+    // write-back mapping; it is uncached only because the firmware's MTRRs mark device ranges UC (roadmap 3.1).
+    unsafe { ptr.read_volatile() }
 }
 fn write_mem<T>(address: usize, value: T) {
-    unsafe { (address as *mut T).write_volatile(value) }
+    let ptr = phys_to_virt_mut::<T>(PhysAddr::new(address as u64));
+    // SAFETY: as in `read_mem`; the firmware asked for this write.
+    unsafe { ptr.write_volatile(value) }
 }
 
 fn read_io<T: PortRead>(port: u16) -> T {
+    // SAFETY: the port comes from a firmware SystemIO region (see above); port I/O does not touch Rust memory.
     unsafe { Port::<T>::new(port).read() }
 }
 fn write_io<T: PortWrite>(port: u16, value: T) {
+    // SAFETY: as in `read_io`.
     unsafe { Port::<T>::new(port).write(value) }
 }
 
-/// Reads 32‑bit PCI configuration space.
-/// # Safety
-/// Caller must ensure `bus`, `device`, `function`, `offset` are valid.
+/// Reads PCI configuration space through the legacy 0xCF8/0xCFC mechanism. The address/data pair is not atomic:
+/// concurrent callers on different cores can interleave (only the AML interpreter calls this today).
 pub fn read_pci_config<T: PortRead>(bus: u8, device: u8, function: u8, offset: u8) -> T {
     // TODO use MCFG  if available
 
@@ -44,6 +55,8 @@ pub fn read_pci_config<T: PortRead>(bus: u8, device: u8, function: u8, offset: u
         | ((function as u32) << 8)
         | ((offset as u32) & 0xFC);
 
+    // SAFETY: 0xCF8/0xCFC are the PCI configuration address/data ports on x86 (q35 has them); config-space accesses do
+    // not touch Rust memory.
     unsafe {
         Port::<u32>::new(PCI_CONFIG_ADDRESS).write(address);
         Port::<T>::new(PCI_CONFIG_DATA).read()
@@ -57,6 +70,7 @@ pub fn write_pci_config<T: PortWrite>(bus: u8, device: u8, function: u8, offset:
         | ((device as u32) << 11)
         | ((function as u32) << 8)
         | ((offset as u32) & 0xFC);
+    // SAFETY: as in `read_pci_config`; the write was requested by firmware AML.
     unsafe {
         Port::<u32>::new(PCI_CONFIG_ADDRESS).write(address);
         Port::<T>::new(PCI_CONFIG_DATA).write(value);
@@ -75,7 +89,7 @@ impl Handler for AcpiHandler {
             virtual_start: NonNull::new(virt).expect("Failed to map physical region in AcpiHandler"),
             region_length: size,
             mapped_length: size,
-            handler: self.clone(),
+            handler: *self,
         }
     }
 

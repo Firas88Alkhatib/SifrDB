@@ -2,49 +2,29 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use spin::Once;
 use x86_64::{
-    instructions::interrupts::without_interrupts,
     registers::control::Cr2,
     structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode},
 };
 
-use super::{gdt::ist, get_cpu_id, lapic::read_lapic_error_status_register, per_cpu::get_cpu_info};
+use super::{
+    gdt::ist,
+    get_cpu_id,
+    lapic::{end_of_interrupt, read_lapic_error_status_register},
+};
 
+// Vector 33 (formerly a scheduler yield vector) and 35 (formerly an xHCI MSI-X vector) are free: no scheduler or USB
+// driver exists. Keep the numbers below stable.
 pub const TIMER_VECTOR: u8 = 32;
-pub const YILED_VECTOR: u8 = 33;
 pub const APIC_ERROR_VECTOR: u8 = 34;
-pub const XHCI_MSIX_VECTOR: u8 = 35;
 
 pub const SPURIOUS_VECTOR: u8 = 255;
 
 static IDT: Once<InterruptDescriptorTable> = Once::new();
 
+/// Signals end-of-interrupt to this core's LAPIC. Call it once, at the end of a LAPIC-delivered interrupt handler.
 pub fn eoi() {
-    unsafe { get_cpu_info().lapic.end_of_interrupt() };
+    end_of_interrupt();
 }
-
-// macro_rules! context_stub {
-//     ($handler:path) => {{
-//          const _: extern "C" fn(&mut TaskContext) = $handler;
-//         #[unsafe(naked)]
-//         extern "C" fn stub() {
-//             core::arch::naked_asm!(
-//                 "push r15", "push r14", "push r13", "push r12", "push r11", "push r10", "push r9", "push r8",
-//                 "push rbp", "push rdi", "push rsi", "push rdx", "push rcx", "push rbx", "push rax",
-
-//                 "mov rdi, rsp",
-//                 "cld",
-//                 "call {h}",
-
-//                 "pop rax", "pop rbx", "pop rcx", "pop rdx", "pop rsi", "pop rdi", "pop rbp",
-//                 "pop r8", "pop r9", "pop r10", "pop r11", "pop r12", "pop r13", "pop r14", "pop r15",
-
-//                 "iretq",
-//                 h = sym $handler,
-//             );
-//         }
-//         x86_64::VirtAddr::from_ptr(stub as extern "C" fn() as *const ())
-//     }};
-// }
 
 pub fn get_idt() -> &'static InterruptDescriptorTable {
     IDT.call_once(|| {
@@ -60,7 +40,9 @@ pub fn get_idt() -> &'static InterruptDescriptorTable {
         // 2 = Non-Maskable Interrupt (NMI):
         // A high-priority hardware interrupt that cannot be disabled or ignored by the CPU;
         // used for critical hardware errors (e.g. memory corruption or watchdog events).
-        unsafe { idt.non_maskable_interrupt.set_handler_fn(nmi_handler).set_stack_index(ist::NMI as u16) };
+        // SAFETY: `ist::NMI` is a valid IST slot that `Gdt::new` fills with a dedicated stack in every core's TSS, and no
+        // other vector uses it, so a nested exception never reuses a stack still in use.
+        unsafe { idt.non_maskable_interrupt.set_handler_fn(nmi_handler).set_stack_index(ist::NMI) };
         // 3 = Breakpoint
         idt.breakpoint.set_handler_fn(breakpoint_handler);
         // 4 = Overflow:
@@ -82,10 +64,10 @@ pub fn get_idt() -> &'static InterruptDescriptorTable {
         // loaded floating-point state (used for lazy FPU context switching).
         idt.device_not_available.set_handler_fn(device_not_available_handler);
         // 8 = Double Fault
-        // SAFETY: DOUBLE_FAULT_IST_INDEX (0) is a valid IST index pointing to
-        // the dedicated stack allocated in gdt.rs. Using IST prevents triple
-        // faults when the double fault occurs due to kernel stack overflow.
-        unsafe { idt.double_fault.set_handler_fn(double_fault_handler).set_stack_index(ist::DOUBLE_FAULT as u16) };
+        // SAFETY: `ist::DOUBLE_FAULT` is a valid IST slot that `Gdt::new` fills with a dedicated stack in every core's
+        // TSS, and no other vector uses it. Using IST prevents triple faults when the double fault occurs due to kernel
+        // stack overflow.
+        unsafe { idt.double_fault.set_handler_fn(double_fault_handler).set_stack_index(ist::DOUBLE_FAULT) };
         // 9 = Coprocessor Segment Overrun (legacy, rarely used), ignored in rust-x86_64 crate
 
         // 10 = Invalid TSS
@@ -127,7 +109,9 @@ pub fn get_idt() -> &'static InterruptDescriptorTable {
         // one of the most serious CPU exceptions
         // triggered when the CPU detects a fatal or serious hardware error
         // (CPU, cache, memory, or bus corruption) reported via Machine Check Architecture.
-        unsafe { idt.machine_check.set_handler_fn(machine_check_handler).set_stack_index(ist::MACHINE_CHECK as u16) };
+        // SAFETY: `ist::MACHINE_CHECK` is a valid IST slot that `Gdt::new` fills with a dedicated stack in every core's
+        // TSS, and no other vector uses it.
+        unsafe { idt.machine_check.set_handler_fn(machine_check_handler).set_stack_index(ist::MACHINE_CHECK) };
         // 19 = SIMD Floating-Point Exception (SSE/AVX)
         // triggered when SSE/AVX vector floating-point operations produce errors such as
         // divide-by-zero, overflow, or invalid arithmetic under enabled exception masks.
@@ -150,13 +134,7 @@ pub fn get_idt() -> &'static InterruptDescriptorTable {
 
         // APIC / IRQs start at vector 32.
 
-        // The timer and yield handlers are special cases because we need to save the cpu context of the current task,
-        // so using x86-interrupt ABI is not suitable. Instead, we manually save/restore registers.
-
-        // 32 Lapic timer
-        // unsafe { idt[TIMER_VECTOR].set_handler_addr(context_stub!(timer_interrupt_handler)) };
-        // // 33 Yield interrupt vector, when a task voluntarily yields the CPU to allow other tasks to run, sleep or block waiting for events etc..
-        // unsafe { idt[YILED_VECTOR].set_handler_addr(context_stub!(yield_interrupt_handler)) };
+        // 32 LAPIC timer: configured in `lapic::new_lapic` but disabled; no handler until the clock (roadmap 1.1).
         // 34 APIC Error vector
         idt[APIC_ERROR_VECTOR].set_handler_fn(apic_error_interrupt_handler);
 
@@ -283,18 +261,6 @@ extern "x86-interrupt" fn apic_error_interrupt_handler(_stack_frame: InterruptSt
 extern "x86-interrupt" fn spurious_interrupt_handler(_stack_frame: InterruptStackFrame) {
     info!("[lapic] spurious interrupt");
 }
-
-// extern "C" fn timer_interrupt_handler(task_context: &mut TaskContext) {
-//     // Acknowledge the interrupt first so the LAPIC can deliver the next one.
-//     eoi();
-//     get_cpu_info().scheduler.on_timer_interrupt(task_context);
-// }
-
-// extern "C" fn yield_interrupt_handler(task_context: &mut TaskContext) {
-//     // yield interrupt is not LAPIC interrupt so no need for end of interrupt
-//     // Also we need to disable interrupts to prevent timer interrupts during yiled processing
-//     without_interrupts(|| get_cpu_info().scheduler.on_yield_interrupt(task_context));
-// }
 
 #[cfg(test)]
 mod tests {

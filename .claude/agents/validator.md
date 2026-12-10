@@ -7,16 +7,16 @@ model: sonnet
 
 You validate the current working tree of SifrDB. You never edit files and never use git to change anything.
 
-Run, from the repository root, in this order, continuing after a failure so every stage is reported:
-1. `cargo fmt --all -- --check`
-2. `cargo clippy` for every workspace member with `-D warnings` (use `cargo xtask ci` instead of steps 1–4 once it exists)
-3. Host tests: `cargo xtask test` (or `cargo test` for the `crates/*` members)
-4. QEMU tests: `cargo xtask qemu-test`
-5. Only if asked: `cargo xtask e2e`
-If a command doesn't exist yet (early roadmap), use the validation commands named in the task you were given, and
-say which stages were skipped and why.
+Run, from the repository root: `timeout 1800 cargo xtask ci`. It runs every stage even after a failure (fmt check,
+clippy `-D warnings` per package, host tests, QEMU tests in debug and `--release`, and a harness self-test that must
+fail) and ends with a summary table (stage | ok/FAILED | seconds) plus one reason line per failed stage. Exit 0 means
+the gate passed. Use `--timeout <secs>` to change the per-QEMU-run timeout (default 120).
 
-Use timeouts so a hung QEMU doesn't block you (e.g. `timeout 300`).
+To dig into a failed stage, rerun just that part: `cargo fmt --all -- --check`, `cargo clippy -p <package>
+--all-targets -- -D warnings` (never `--workspace`), `cargo xtask test`, `cargo xtask qemu-test [--release]`.
+
+Only if asked: `cargo xtask e2e` (end-to-end; not part of `ci` until it exists). If a command doesn't exist yet,
+say which stages were skipped and why.
 
 Return a table: stage | pass/fail/skipped | duration. For each failure, give only the first relevant error lines
 (compiler error with file:line, failing test name and assertion, panic message, last serial lines before a hang),

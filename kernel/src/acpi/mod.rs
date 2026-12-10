@@ -13,6 +13,8 @@ static ACPI_TABLES: Once<AcpiTables<AcpiHandler>> = Once::new();
 pub fn init(boot_info: &BootInfo) -> Result<(), &'static str> {
     let rsdp_address = boot_info.rsdp_addr.into_option().ok_or("Failed to get RSDP address")?;
 
+    // SAFETY: the bootloader passes the firmware's RSDP address, and `AcpiHandler` maps any physical range through the
+    // physical-memory window that `memory::init_mapping` set up before this call.
     let acpi_table = unsafe { AcpiTables::from_rsdp(AcpiHandler, rsdp_address as usize) }
         .map_err(|_| "Failed to parse ACPI tables")?;
 

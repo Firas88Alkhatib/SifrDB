@@ -1,16 +1,12 @@
 //! Host-side build driver for SifrDB (ADR 0008). Invoked as `cargo xtask <command>`.
 
+mod ci;
 mod image;
 mod qemu;
+mod qemu_test;
+mod workspace;
 
-use std::{
-    env,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    time::Duration,
-};
-
-use qemu::{Outcome, TestRun};
+use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -20,30 +16,50 @@ usage: cargo xtask <command> [options]
 commands:
   build       build the kernel and its UEFI disk image
   run         build, then boot the image headless in QEMU (serial on stdio; Ctrl-A X quits)
+  test        host unit tests: `cargo test` for every workspace member except the kernel
   qemu-test   build every kernel test executable, boot each headless in QEMU, report pass/fail
+  ci          the local gate: fmt check, clippy (-D warnings, per package), host tests, QEMU tests (debug and
+              release), and a harness self-test that must fail; runs every stage, then prints a summary
 
 options:
-  --release           optimized build
-  --features <list>   kernel cargo features (comma-separated), passed to the kernel build
-  --timeout <secs>    qemu-test only: kill a test run after this many seconds (default 120)";
+  --release           build, run, qemu-test: optimized build
+  --features <list>   build, run, qemu-test: kernel cargo features (comma-separated)
+  --timeout <secs>    qemu-test, ci: kill a QEMU test run after this many seconds (default 120)";
 
 const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
     Debug,
     Release,
 }
 
 /// How to build the kernel.
+#[derive(Debug, PartialEq, Eq)]
 pub struct BuildOptions {
     pub profile: Profile,
     /// Passed to the kernel build as `--features <list>`.
     pub features: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Build(BuildOptions),
+    Run(BuildOptions),
+    Test,
+    QemuTest(BuildOptions, Duration),
+    Ci(Duration),
+    Help,
+}
+
 fn main() -> ExitCode {
-    match run_cli() {
+    let mut args = env::args().skip(1).peekable();
+    if args.peek().is_none() {
+        // No command is a usage error (failure); an explicit `help` succeeds.
+        eprintln!("{USAGE}");
+        return ExitCode::FAILURE;
+    }
+    match parse_args(args).and_then(execute) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("xtask: {e}");
@@ -52,16 +68,38 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_cli() -> Result<ExitCode> {
-    let mut args = env::args().skip(1);
-    let Some(command) = args.next() else {
-        // No command is a usage error (failure); an explicit `help` succeeds.
-        eprintln!("{USAGE}");
-        return Ok(ExitCode::FAILURE);
-    };
+fn execute(command: Command) -> Result<ExitCode> {
+    match command {
+        Command::Build(opts) => {
+            let image = image::build(&opts)?;
+            println!("UEFI image: {}", image.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Run(opts) => {
+            let image = image::build(&opts)?;
+            qemu::run(&image)
+        }
+        Command::Test => Ok(exit_code(ci::host_tests(&workspace::members()?)?)),
+        Command::QemuTest(opts, timeout) => Ok(exit_code(qemu_test::run(&opts, timeout)?.passed())),
+        Command::Ci(timeout) => Ok(exit_code(ci::run(timeout))),
+        Command::Help => {
+            println!("{USAGE}");
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn exit_code(success: bool) -> ExitCode {
+    if success { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// Parses `<command> [options]` and rejects options the command does not take.
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
+    let command = args.next().ok_or_else(|| format!("missing command\n\n{USAGE}"))?;
 
     let mut opts = BuildOptions { profile: Profile::Debug, features: None };
     let mut timeout = None;
+    let mut given = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--release" => opts.profile = Profile::Release,
@@ -79,64 +117,25 @@ fn run_cli() -> Result<ExitCode> {
             }
             other => return Err(format!("unknown argument `{other}`\n\n{USAGE}").into()),
         }
-    }
-    if timeout.is_some() && command != "qemu-test" {
-        return Err(format!("`--timeout` only applies to qemu-test\n\n{USAGE}").into());
+        given.push(arg);
     }
 
-    match command.as_str() {
-        "build" => {
-            let image = image::build(&opts)?;
-            println!("UEFI image: {}", image.display());
-            Ok(ExitCode::SUCCESS)
-        }
-        "run" => {
-            let image = image::build(&opts)?;
-            qemu::run(&image)
-        }
-        "qemu-test" => qemu_test(&opts, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)),
-        "help" | "-h" | "--help" => {
-            println!("{USAGE}");
-            Ok(ExitCode::SUCCESS)
-        }
-        other => Err(format!("unknown command `{other}`\n\n{USAGE}").into()),
+    let (parsed, accepted): (Command, &[&str]) = match command.as_str() {
+        "build" => (Command::Build(opts), &["--release", "--features"]),
+        "run" => (Command::Run(opts), &["--release", "--features"]),
+        "test" => (Command::Test, &[]),
+        "qemu-test" => (
+            Command::QemuTest(opts, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)),
+            &["--release", "--features", "--timeout"],
+        ),
+        "ci" => (Command::Ci(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout"]),
+        "help" | "-h" | "--help" => (Command::Help, &[]),
+        other => return Err(format!("unknown command `{other}`\n\n{USAGE}").into()),
+    };
+    if let Some(option) = given.iter().find(|o| !accepted.contains(&o.as_str())) {
+        return Err(format!("`{option}` does not apply to `{command}`\n\n{USAGE}").into());
     }
-}
-
-/// Builds every kernel test executable, runs each in QEMU, prints one summary line per executable, and fails if any
-/// test executable did not report success.
-fn qemu_test(opts: &BuildOptions, timeout: Duration) -> Result<ExitCode> {
-    let tests = image::build_tests(opts)?;
-    let mut results = Vec::with_capacity(tests.len());
-    for (executable, image) in &tests {
-        println!("\nxtask: running {}", display_name(executable));
-        let run = qemu::run_test(image, timeout)?;
-        results.push((executable, run));
-    }
-
-    println!("\nqemu-test summary:");
-    let mut failed = 0;
-    for (executable, run) in &results {
-        let verdict = match run {
-            TestRun::Finished(Outcome::Success) => "ok".to_owned(),
-            TestRun::Finished(Outcome::Failed) => "FAILED (a test failed)".to_owned(),
-            TestRun::Finished(Outcome::NoReport(code)) => match code {
-                Some(code) => format!("FAILED (exited without reporting, status {code})"),
-                None => "FAILED (exited without reporting, killed by a signal)".to_owned(),
-            },
-            TestRun::TimedOut => format!("FAILED (timed out after {} s)", timeout.as_secs()),
-        };
-        if !matches!(run, TestRun::Finished(Outcome::Success)) {
-            failed += 1;
-        }
-        println!("  {}: {verdict}", display_name(executable));
-    }
-    println!("{} passed, {failed} failed", results.len() - failed);
-    Ok(if failed == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
-}
-
-fn display_name(executable: &Path) -> String {
-    executable.file_name().map_or_else(|| executable.display().to_string(), |n| n.to_string_lossy().into_owned())
+    Ok(parsed)
 }
 
 /// Root of the Cargo workspace (the parent of this crate's directory).
@@ -149,4 +148,53 @@ pub fn workspace_root() -> PathBuf {
 pub fn target_dir() -> PathBuf {
     let root = workspace_root();
     env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), |dir| root.join(dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &str) -> std::result::Result<Command, String> {
+        parse_args(args.split_whitespace().map(str::to_owned)).map_err(|e| e.to_string())
+    }
+
+    const DEBUG: BuildOptions = BuildOptions { profile: Profile::Debug, features: None };
+
+    #[test]
+    fn parses_commands_with_defaults() {
+        assert_eq!(parse("build").unwrap(), Command::Build(DEBUG));
+        assert_eq!(parse("run").unwrap(), Command::Run(DEBUG));
+        assert_eq!(parse("test").unwrap(), Command::Test);
+        assert_eq!(parse("qemu-test").unwrap(), Command::QemuTest(DEBUG, DEFAULT_TEST_TIMEOUT));
+        assert_eq!(parse("ci").unwrap(), Command::Ci(DEFAULT_TEST_TIMEOUT));
+        assert_eq!(parse("--help").unwrap(), Command::Help);
+    }
+
+    #[test]
+    fn parses_options() {
+        let opts = BuildOptions { profile: Profile::Release, features: Some("a,b".to_owned()) };
+        assert_eq!(
+            parse("qemu-test --release --features a,b --timeout 30").unwrap(),
+            Command::QemuTest(opts, Duration::from_secs(30))
+        );
+        assert_eq!(parse("ci --timeout 9").unwrap(), Command::Ci(Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn rejects_options_a_command_does_not_take() {
+        assert!(parse("build --timeout 5").unwrap_err().contains("`--timeout` does not apply to `build`"));
+        assert!(parse("ci --release").unwrap_err().contains("`--release` does not apply to `ci`"));
+        assert!(parse("ci --features x").unwrap_err().contains("`--features` does not apply to `ci`"));
+        assert!(parse("test --release").is_err());
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(parse("").unwrap_err().contains("missing command"));
+        assert!(parse("frobnicate").unwrap_err().contains("unknown command"));
+        assert!(parse("build --verbose").unwrap_err().contains("unknown argument"));
+        assert!(parse("qemu-test --timeout 0").unwrap_err().contains("positive"));
+        assert!(parse("qemu-test --timeout").unwrap_err().contains("needs a value"));
+        assert!(parse("build --features").unwrap_err().contains("needs a value"));
+    }
 }
