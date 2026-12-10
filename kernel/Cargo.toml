@@ -21,3 +21,7 @@ llfree = { git = "https://github.com/luhsra/llfree-rs.git", features = [
 ] }
 raw-cpuid = "11.6.0"
 x2apic = "0.5.1"
+
+[features]
+# Adds a deliberately failing in-QEMU test, only to prove the harness reports failure (roadmap 0.2).
+harness-selftest-fail = []

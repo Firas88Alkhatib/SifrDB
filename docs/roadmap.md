@@ -20,7 +20,9 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
     (`cargo clippy -p xtask`, `cargo clippy -p SifrDB-kernel`): a `--workspace` build merges host features (e.g.
     `bitflags/std`) into the kernel and fails.
   - Tests: none beyond the boot smoke check (the harness arrives in 0.2).
-- [ ] **0.2 In-QEMU test harness**
+- [x] **0.2 In-QEMU test harness**
+  - Done: `kernel/src/testing.rs` runner + isa-debug-exit; `cargo xtask qemu-test` finds test binaries from cargo JSON,
+    times out, and decodes exits in `qemu::Outcome`.
   - `#[test_case]` runner prints each test name and its result over serial; exits through `isa-debug-exit` (success/failure
     codes); panic in a test exits with failure; a QEMU timeout in xtask.
   - `cargo xtask qemu-test` builds the kernel test binary, wraps it in an image, runs it, and maps the exit code.
@@ -29,11 +31,17 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
     binaries land in `deps/<name>-<hash>`; decode the isa-debug-exit code (`(value << 1) | 1`) in one place shared by
     `run` and `qemu-test`.
 - [ ] **0.3 First kernel tests**
+  - Harness work first (from the 0.2 review): make the panic path never deadlock on the serial lock (try-lock, then
+    fall back to a raw COM1 writer); make the page-fault and double-fault handlers panic instead of `halt_loop()` so
+    tests report instead of timing out; add expected-panic support (a separate `harness = false` test binary needs a
+    `lib.rs` split; check cargo still reports `profile.test: true` for it).
   - Heap Box/Vec allocation, frame allocation (4 KiB and 2 MiB alignment, free and reuse), CPU map contents, GS
     `get_cpu_id`, breakpoint exception returns, page-fault handler reached (expected-panic test).
 - [ ] **0.4 `cargo xtask ci` and cleanup**
   - `ci` = fmt check, clippy (`-D warnings`, one invocation per package), host tests, QEMU tests.
-  - Make the kernel clippy-clean (10 existing warnings: unused vectors, `GDT` acronym, needless casts, ...), fix
+    `ci` also runs `qemu-test --features harness-selftest-fail` and requires it to fail, so a harness that always
+    reports success is caught.
+  - Make the kernel clippy-clean (11 existing warnings: unused vectors, `GDT` acronym, needless casts, ...), fix
     `kernal_start` and other small issues found in M0 (each listed in the commit).
 
 ## M1 Time and SMP

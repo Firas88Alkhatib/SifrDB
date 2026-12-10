@@ -46,15 +46,16 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
 
 ## Commands
 
-`cargo xtask` ([ADR 0008](docs/decisions/0008-build-tooling-xtask.md)); `build` and `run` exist, the rest arrive in M0.
-Add `--release` for an optimized build.
+`cargo xtask` ([ADR 0008](docs/decisions/0008-build-tooling-xtask.md)); `build`, `run` and `qemu-test` exist, the rest
+arrive in M0. Options: `--release` (optimized build), `--features <list>` (kernel cargo features), `--timeout <secs>`
+(`qemu-test` only, per test binary, default 120).
 
 | Command | What |
 |---|---|
 | `cargo xtask build` | build the kernel and the UEFI image |
 | `cargo xtask run` | boot headless in QEMU (serial on stdio) |
 | `cargo xtask test` | host unit tests for `crates/*` |
-| `cargo xtask qemu-test` | in-QEMU kernel tests |
+| `cargo xtask qemu-test` | in-QEMU kernel tests (`#[test_case]`; exit via isa-debug-exit; `--features harness-selftest-fail` must fail) |
 | `cargo xtask e2e` | end-to-end tests (redis-cli, crash/restart) |
 | `cargo xtask bench` | benchmarks against `bench/baseline.json` |
 | `cargo xtask fuzz` | cargo-fuzz targets |
