@@ -30,7 +30,12 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
   - From the 0.1 review: find kernel binaries from cargo's JSON output (`executable` of `compiler-artifact`), since test
     binaries land in `deps/<name>-<hash>`; decode the isa-debug-exit code (`(value << 1) | 1`) in one place shared by
     `run` and `qemu-test`.
-- [ ] **0.3 First kernel tests**
+- [x] **0.3 First kernel tests**
+  - Done: the kernel is a lib (`sifrdb_kernel`: modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
+    (`test = false`). Unit tests are `#[test_case]` in the module they test (lib test binary); expected-panic tests are
+    `kernel/tests/*.rs` with `harness = false` (cargo reports them with `kind: ["test"]`, `profile.test: true`, so
+    xtask needed no change). Panic handlers print through `s_panic_println!` (raw COM1 writes with bounded waits, no lock); fatal
+    exception handlers `panic!` with CPU, error code, CR2 and stack frame instead of halting.
   - Harness work first (from the 0.2 review): make the panic path never deadlock on the serial lock (try-lock, then
     fall back to a raw COM1 writer); make the page-fault and double-fault handlers panic instead of `halt_loop()` so
     tests report instead of timing out; add expected-panic support (a separate `harness = false` test binary needs a
@@ -41,14 +46,16 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
   - `ci` = fmt check, clippy (`-D warnings`, one invocation per package), host tests, QEMU tests.
     `ci` also runs `qemu-test --features harness-selftest-fail` and requires it to fail, so a harness that always
     reports success is caught.
-  - Make the kernel clippy-clean (11 existing warnings: unused vectors, `GDT` acronym, needless casts, ...), fix
-    `kernal_start` and other small issues found in M0 (each listed in the commit).
+  - Make the kernel clippy-clean (10 existing warnings: unused vectors, `GDT` acronym, needless casts, ...), and fix
+    the other small issues found in M0 (each listed in the commit). (`kernal_start` was renamed in 0.3.)
 
 ## M1 Time and SMP
 
 - [ ] **1.1 Clock**: TSC frequency from CPUID 0x15/0x16, or calibrated against the ACPI PM timer/HPET; monotonic
   `now()`; LAPIC timer calibration. Tests: monotonicity, a 10 ms busy-wait measured within tolerance.
 - [ ] **1.2 AP trampoline**: INIT-SIPI-SIPI, real mode → long mode trampoline below 1 MiB, a stack per AP (guard page).
+  Also give the IST stacks (double fault etc., `cpu/gdt.rs`) guard pages: today they come from the heap, so an overflow
+  during panic formatting silently corrupts the heap (0.3 review).
   Tests: every AP reaches Rust code and reports its APIC ID.
 - [ ] **1.3 Per-core init on APs**: GDT/TSS/IDT/LAPIC/GS on every AP, a "core ready" barrier. Tests: every core's
   `get_cpu_id` is unique and matches the CPU map; heap and frame allocation work concurrently on all cores.

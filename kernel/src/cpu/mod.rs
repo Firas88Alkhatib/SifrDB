@@ -139,3 +139,59 @@ pub fn set_cpu_id(cpu_id: CpuID) -> Result<(), &'static str> {
 pub fn get_cpu_id_by_lapic_id(apic_id: u32) -> Option<CpuID> {
     CPU_MAP.get()?.iter().find(|e| e.apic_id == apic_id).map(|e| e.cpu_id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CPU_MAP, CpuID, current_apic_id, get_cpu_id, get_cpu_id_by_lapic_id,
+        per_cpu::{PerCPU, get_cpu_info},
+    };
+
+    #[test_case]
+    fn cpu_map_entry_zero_is_the_bsp() {
+        let map = CPU_MAP.get().expect("CPU map not initialized");
+        let bsp = current_apic_id().expect("CPUID reports no APIC ID");
+        assert_eq!(map[0].cpu_id, CpuID::new(0));
+        assert_eq!(map[0].apic_id, bsp);
+        assert_eq!(get_cpu_id_by_lapic_id(bsp), Some(CpuID::new(0)));
+    }
+
+    #[test_case]
+    fn cpu_map_ids_are_dense_and_apic_ids_unique() {
+        let map = CPU_MAP.get().expect("CPU map not initialized");
+        for (i, entry) in map.iter().enumerate() {
+            assert_eq!(entry.cpu_id, CpuID::new(i), "CPU IDs must be 0..n in order");
+            assert!(map[..i].iter().all(|e| e.apic_id != entry.apic_id), "APIC ID {} appears twice", entry.apic_id);
+            assert_eq!(get_cpu_id_by_lapic_id(entry.apic_id), Some(entry.cpu_id));
+        }
+    }
+
+    /// Counts the enabled LAPICs straight from the MADT (not through `for_each_lapic_id` / `get_cpu_count`, which
+    /// built the map) and checks the map has one entry for each.
+    #[test_case]
+    fn cpu_map_covers_every_enabled_madt_lapic() {
+        use acpi_crate::sdt::madt::{Madt, MadtEntry};
+
+        let binding = crate::acpi::get_acpi().find_table::<Madt>().expect("Cannot read MADT table");
+        let enabled = binding
+            .get()
+            .entries()
+            .filter(|e| match e {
+                MadtEntry::LocalApic(a) => a.flags & 1 != 0,
+                MadtEntry::LocalX2Apic(a) => a.flags & 1 != 0,
+                _ => false,
+            })
+            .count();
+        let map = CPU_MAP.get().expect("CPU map not initialized");
+        assert!(!map.is_empty());
+        assert_eq!(map.len(), enabled);
+    }
+
+    #[test_case]
+    fn gs_cpu_id_is_zero_on_the_bsp() {
+        assert_eq!(get_cpu_id(), 0);
+        // After `per_cpu_init`, GS points at this core's `PerCPU`, not at its CPU map entry.
+        assert_eq!(get_cpu_info().id, CpuID::new(0));
+        assert_eq!(super::get_gs_base().as_u64(), get_cpu_info() as *const PerCPU as u64);
+    }
+}

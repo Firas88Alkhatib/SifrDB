@@ -8,6 +8,28 @@ authors.workspace = true
 license.workspace = true
 # Always built for bare metal, even from a workspace-wide command.
 forced-target = "x86_64-unknown-none"
+# Test targets are listed explicitly: every new `tests/*.rs` file needs its own `[[test]]` entry below.
+autotests = false
+
+# Library with every module, the boot config and `init`; its unit tests run in QEMU (`cargo xtask qemu-test`).
+[lib]
+name = "sifrdb_kernel"
+path = "src/lib.rs"
+# Doctests need a host std; the kernel has none.
+doctest = false
+
+# The bootable kernel. A thin entry point with no tests of its own.
+[[bin]]
+name = "SifrDB-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+# Integration tests (`autotests = false`: add a `[[test]]` entry for each file in `tests/`).
+# Expected-panic test: its own entry point and panic handler, so no libtest/custom harness.
+[[test]]
+name = "page_fault"
+harness = false
 
 [dependencies]
 bootloader_api = "0.11.17"

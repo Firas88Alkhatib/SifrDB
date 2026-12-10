@@ -71,3 +71,74 @@ pub fn init() -> Result<(), &'static str> {
     unsafe { ALLOCATOR.init(heap) }.map_err(|_| "Failed to initialize heap allocator")?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{boxed::Box, vec::Vec};
+
+    use super::PAGE_SIZE;
+
+    #[test_case]
+    fn box_holds_its_value() {
+        let a = Box::new(41u64);
+        let b = Box::new(1u64);
+        assert_ne!(&*a as *const u64, &*b as *const u64);
+        assert_eq!(*a + *b, 42);
+    }
+
+    #[test_case]
+    fn vec_grows_past_several_pages() {
+        // 8 pages of u64s, pushed one by one so the buffer is reallocated several times.
+        let n = 8 * PAGE_SIZE / size_of::<u64>();
+        let mut v = Vec::new();
+        let mut moves = 0;
+        let mut buffer = v.as_ptr();
+        for i in 0..n as u64 {
+            v.push(i);
+            if v.as_ptr() != buffer {
+                moves += 1;
+                buffer = v.as_ptr();
+            }
+        }
+        assert_eq!(v.len(), n);
+        // The first push allocates; any further move is a reallocation that had to copy the elements.
+        assert!(moves > 1, "the buffer was never reallocated");
+        assert!(v.iter().enumerate().all(|(i, &x)| x == i as u64), "elements were lost while growing");
+    }
+
+    #[test_case]
+    fn many_small_allocations_are_freed_and_reused() {
+        const N: usize = 2048;
+        let mut previous: Vec<usize> = Vec::with_capacity(N);
+        for round in 0..3u64 {
+            let boxes: Vec<Box<u64>> = (0..N as u64).map(|i| Box::new(i ^ round)).collect();
+            // Every allocation is distinct and still holds its own value.
+            assert!(boxes.iter().enumerate().all(|(i, b)| **b == i as u64 ^ round));
+            let mut addrs: Vec<usize> = boxes.iter().map(|b| &**b as *const u64 as usize).collect();
+            addrs.sort_unstable();
+            addrs.dedup();
+            assert_eq!(addrs.len(), N, "two live boxes share an address");
+            // The previous round's boxes were freed, so the allocator hands (some of) their memory out again.
+            if round > 0 {
+                assert!(addrs.iter().any(|a| previous.binary_search(a).is_ok()), "freed memory was never reused");
+            }
+            previous.clear();
+            previous.extend_from_slice(&addrs);
+            // `boxes` and `addrs` are freed here.
+        }
+    }
+
+    #[test_case]
+    fn large_allocation_of_one_mib() {
+        const SIZE: usize = 1 << 20;
+        let mut v = alloc::vec![0u8; SIZE];
+        for (i, b) in v.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        assert!(v.iter().enumerate().all(|(i, &b)| b == i as u8));
+        // Freed and allocated again.
+        drop(v);
+        let v = alloc::vec![0xA5u8; SIZE];
+        assert!(v.iter().all(|&b| b == 0xA5));
+    }
+}

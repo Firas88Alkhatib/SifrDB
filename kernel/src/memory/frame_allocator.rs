@@ -66,12 +66,24 @@ impl LLFreeFrameAllocator {
         Request::new(order, Class((order >= HUGE_ORDER) as u8), Some(get_cpu_id() % self.num_cpus))
     }
 
+    /// A `PS`-sized frame, aligned to `PS`.
+    ///
+    /// LLFree aligns an order-n frame index to 2^n and `base_addr` is 2 MiB-aligned, so the address is always aligned.
+    /// If that invariant ever breaks, the frame goes back to LLFree and the call returns `None` (debug builds assert):
+    /// rounding the address would hand out memory this frame doesn't own, and a panic on a runtime path would take the
+    /// whole kernel down for what the caller can handle as an allocation failure.
     pub fn allocate<PS: PageSize>(&self) -> Option<PhysFrame<PS>> {
-        let (frame, _) = self.inner.get(None, self.request(order_of::<PS>())).ok()?;
-        let phys = self.base_addr + frame.0 as u64 * Size4KiB::SIZE;
-        // LLFree aligns an order-n frame index to 2^n, and `base_addr` is 2 MiB-aligned.
-        debug_assert!(phys.is_multiple_of(PS::SIZE), "LLFree returned a misaligned frame");
-        Some(PhysFrame::containing_address(PhysAddr::new(phys)))
+        let request = self.request(order_of::<PS>());
+        let (frame, _) = self.inner.get(None, request).ok()?;
+        let phys = PhysAddr::new(self.base_addr + frame.0 as u64 * Size4KiB::SIZE);
+        match PhysFrame::from_start_address(phys) {
+            Ok(frame) => Some(frame),
+            Err(_) => {
+                debug_assert!(false, "LLFree returned a misaligned frame at {phys:?}");
+                self.inner.put(frame, request).expect("LLFree rejected a frame it just handed out");
+                None
+            }
+        }
     }
 
     pub fn allocate_order(&self, order: usize) -> Option<PhysAddr> {
@@ -139,5 +151,124 @@ fn alloc_meta_data(bfa: &mut BootFrameAllocator, sizes: MetaSize) -> Result<Meta
             trees: from_raw_parts_mut(base.add(trees_offset), sizes.trees),
             lower: from_raw_parts_mut(base.add(lower_offset), sizes.lower),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::ptr::{read_volatile, write_volatile};
+
+    use llfree::{Alloc, FrameId};
+    use x86_64::structures::paging::{PageSize, PhysFrame, Size2MiB, Size4KiB};
+
+    use super::{frame_index, get_frame_allocator, order_of};
+    use crate::memory::mapping::phys_to_virt_mut;
+
+    /// Physical byte range `[start, end)` of a frame.
+    fn range<PS: PageSize>(frame: PhysFrame<PS>) -> (u64, u64) {
+        let start = frame.start_address().as_u64();
+        (start, start + PS::SIZE)
+    }
+
+    fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
+        a.0 < b.1 && b.0 < a.1
+    }
+
+    /// Allocates raw order-`PS` blocks with `allocate_order` (no `PhysFrame` rounding or checks in between), so a
+    /// misaligned address from LLFree fails here.
+    fn check_raw_alignment<PS: PageSize>(count: usize) {
+        let alloc = get_frame_allocator();
+        let order = order_of::<PS>();
+        for _ in 0..count {
+            let phys = alloc.allocate_order(order).expect("out of frames");
+            let aligned = phys.is_aligned(PS::SIZE);
+            // Freed before asserting, so a failure doesn't leak; frees by index, which needs no alignment.
+            let id = FrameId(frame_index(phys.as_u64(), alloc.base_addr));
+            alloc.inner.put(id, alloc.request(order)).expect("LLFree rejected a frame free");
+            assert!(aligned, "order-{order} frame at {phys:?} is not {:#x}-aligned", PS::SIZE);
+        }
+    }
+
+    #[test_case]
+    fn small_frames_are_4k_aligned() {
+        check_raw_alignment::<Size4KiB>(8);
+    }
+
+    #[test_case]
+    fn huge_frames_are_2m_aligned() {
+        check_raw_alignment::<Size2MiB>(4);
+    }
+
+    #[test_case]
+    fn live_allocations_never_overlap() {
+        let alloc = get_frame_allocator();
+        let small: [PhysFrame<Size4KiB>; 16] = core::array::from_fn(|_| alloc.allocate().expect("out of 4 KiB frames"));
+        let huge: [PhysFrame<Size2MiB>; 4] = core::array::from_fn(|_| alloc.allocate().expect("out of 2 MiB frames"));
+
+        let ranges = small.iter().map(|&f| range(f)).chain(huge.iter().map(|&f| range(f)));
+        for (i, a) in ranges.clone().enumerate() {
+            for b in ranges.clone().skip(i + 1) {
+                assert!(!overlaps(a, b), "frames {a:x?} and {b:x?} overlap");
+            }
+        }
+
+        for frame in small {
+            // SAFETY: allocated above and never used.
+            unsafe { alloc.deallocate(frame) };
+        }
+        for frame in huge {
+            // SAFETY: allocated above and never used.
+            unsafe { alloc.deallocate(frame) };
+        }
+    }
+
+    /// LLFree's `get(Some(frame), ..)` asks for one specific frame: it must fail while the frame is live and succeed
+    /// once it was freed.
+    fn check_freed_frame_is_allocatable_again<PS: PageSize>() {
+        let alloc = get_frame_allocator();
+        let frame: PhysFrame<PS> = alloc.allocate().expect("out of frames");
+        let id = FrameId(frame_index(frame.start_address().as_u64(), alloc.base_addr));
+        let request = alloc.request(order_of::<PS>());
+
+        assert!(
+            matches!(alloc.inner.get(Some(id), request), Err(llfree::Error::Memory)),
+            "a live frame was handed out twice"
+        );
+        // SAFETY: allocated above and never used.
+        unsafe { alloc.deallocate(frame) };
+        let (again, _) = alloc.inner.get(Some(id), request).expect("a freed frame could not be allocated again");
+        assert_eq!(again.0, id.0);
+        // SAFETY: `again` is `frame`, allocated again just above and never used.
+        unsafe { alloc.deallocate(frame) };
+    }
+
+    #[test_case]
+    fn freed_small_frame_can_be_allocated_again() {
+        check_freed_frame_is_allocatable_again::<Size4KiB>();
+    }
+
+    #[test_case]
+    fn freed_huge_frame_can_be_allocated_again() {
+        check_freed_frame_is_allocatable_again::<Size2MiB>();
+    }
+
+    #[test_case]
+    fn frame_memory_reads_back_through_phys_to_virt() {
+        let alloc = get_frame_allocator();
+        let frame: PhysFrame<Size4KiB> = alloc.allocate().expect("out of 4 KiB frames");
+        let words = (Size4KiB::SIZE / 8) as usize;
+        let base = phys_to_virt_mut::<u64>(frame.start_address());
+        // SAFETY: the frame is ours until it is freed below, it is mapped at `base` through the physical-memory offset
+        // mapping, and `words` u64s fill exactly one 4 KiB frame.
+        unsafe {
+            for i in 0..words {
+                write_volatile(base.add(i), 0x5eed_0000_0000_0000 | i as u64);
+            }
+            for i in 0..words {
+                assert_eq!(read_volatile(base.add(i)), 0x5eed_0000_0000_0000 | i as u64);
+            }
+        }
+        // SAFETY: allocated above; no references into it remain.
+        unsafe { alloc.deallocate(frame) };
     }
 }

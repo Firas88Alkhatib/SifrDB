@@ -38,7 +38,11 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
 
 - `rust-toolchain.toml` pins `nightly-2026-11-28` with `rust-src`, `llvm-tools-preview`, `rustfmt`, `clippy`.
   Kernel target: `x86_64-unknown-none`. Edition 2024.
-- Workspace: `kernel` (has `forced-target = "x86_64-unknown-none"`), `xtask` (host). Root `cargo build/test` only
+- Workspace: `kernel` (has `forced-target = "x86_64-unknown-none"`), `xtask` (host). The kernel is a library
+  (`kernel/src/lib.rs`, crate `sifrdb_kernel`: all modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
+  (`kernel/src/main.rs`). Kernel tests: `#[test_case]` unit tests inside the module they test (run by the lib's test
+  binary); expected-panic and other own-entry-point tests in `kernel/tests/*.rs` with `harness = false`. Panic
+  handlers print with `s_panic_println!`, which never waits on the serial lock. Root `cargo build/test` only
   touch host crates. **Never** build the kernel and host crates in one command (`--workspace`): Cargo merges their
   features (e.g. `bitflags/std`) and the kernel fails to build. Use `-p <package>` per package.
 - Dev machine: Linux under WSL2, with `/dev/kvm` and `qemu-system-x86_64`.

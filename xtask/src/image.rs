@@ -149,6 +149,36 @@ mod tests {
         assert_eq!(a.kinds, ["bin"]);
     }
 
+    /// Shapes cargo reports for `cargo test --no-run` since the lib/bin split (checked against real output): the lib's
+    /// unit-test binary (`kind: ["lib"]`) and a `harness = false` integration test (`kind: ["test"]`) both have
+    /// `profile.test: true`; the bin built alongside for integration tests has `profile.test: false`.
+    #[test]
+    fn takes_lib_unit_tests_and_harness_false_integration_tests() {
+        let lib = artifact(
+            r#"{"reason":"compiler-artifact","manifest_path":"/w/kernel/Cargo.toml",
+                "target":{"kind":["lib"]},"profile":{"test":true},"executable":"/t/out/sifrdb_kernel-1a2b"}"#,
+        )
+        .unwrap();
+        assert!(lib.test);
+        assert_eq!(lib.kinds, ["lib"]);
+
+        let integration = artifact(
+            r#"{"reason":"compiler-artifact","manifest_path":"/w/kernel/Cargo.toml",
+                "target":{"kind":["test"]},"profile":{"test":true},"executable":"/t/out/page_fault-3c4d"}"#,
+        )
+        .unwrap();
+        assert!(integration.test);
+        assert_eq!(integration.kinds, ["test"]);
+        assert_eq!(integration.executable, Path::new("/t/out/page_fault-3c4d"));
+
+        let bin = artifact(
+            r#"{"reason":"compiler-artifact","manifest_path":"/w/kernel/Cargo.toml",
+                "target":{"kind":["bin"]},"profile":{"test":false},"executable":"/t/SifrDB-kernel"}"#,
+        )
+        .unwrap();
+        assert!(!bin.test, "the plain bin must not be run as a test binary");
+    }
+
     #[test]
     fn skips_other_packages_libraries_and_messages() {
         // Another package.

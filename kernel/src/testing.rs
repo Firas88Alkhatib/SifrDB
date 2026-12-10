@@ -1,5 +1,9 @@
 //! In-QEMU test harness (ADR 0006, roadmap 0.2): runs `#[test_case]` functions, reports over serial, and ends the run
 //! through QEMU's `isa-debug-exit` device.
+//!
+//! Always compiled (not only under `cfg(test)`): integration tests in `kernel/tests/` link against the normal library
+//! build, and need `exit_qemu` and `QemuExitCode` from it. It is a few small functions; the `#[test_case]` items below
+//! only exist in test builds.
 
 use core::any::type_name;
 
@@ -49,10 +53,11 @@ pub fn test_runner(tests: &[&dyn Testable]) {
     exit_qemu(QemuExitCode::Success);
 }
 
-/// Panic path while testing: report the failure and exit with `QemuExitCode::Failed`.
+/// Panic path while testing: report the failure and exit with `QemuExitCode::Failed`. Prints through the panic-safe
+/// path, so a panic while the serial lock is held still reports.
 pub fn test_panic(info: &core::panic::PanicInfo) -> ! {
-    s_println!("[failed]");
-    s_println!("Error: {}", info);
+    s_panic_println!("[failed]");
+    s_panic_println!("Error: {}", info);
     exit_qemu(QemuExitCode::Failed)
 }
 

@@ -1,10 +1,13 @@
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use spin::Once;
 use x86_64::{
     instructions::interrupts::without_interrupts,
+    registers::control::Cr2,
     structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode},
 };
 
-use super::{gdt::ist, get_cpu_id, halt_loop, lapic::read_lapic_error_status_register, per_cpu::get_cpu_info};
+use super::{gdt::ist, get_cpu_id, lapic::read_lapic_error_status_register, per_cpu::get_cpu_info};
 
 pub const TIMER_VECTOR: u8 = 32;
 pub const YILED_VECTOR: u8 = 33;
@@ -163,170 +166,105 @@ pub fn get_idt() -> &'static InterruptDescriptorTable {
     })
 }
 
-extern "x86-interrupt" fn divide_error_handler(stack_frame: InterruptStackFrame) {
-    error!("EXCEPTION: DIVIDE ERROR");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("{:#?}", stack_frame);
+// Fatal exceptions panic with what they know (CPU, error code, CR2, stack frame) instead of halting: the normal kernel
+// prints the panic and halts, and a test binary reports a failure and exits QEMU instead of timing out.
 
-    halt_loop();
+extern "x86-interrupt" fn divide_error_handler(stack_frame: InterruptStackFrame) {
+    panic!("EXCEPTION: DIVIDE ERROR on CPU {}\n{:#?}", get_cpu_id(), stack_frame);
 }
 
 extern "x86-interrupt" fn debug_handler(stack_frame: InterruptStackFrame) {
-    error!("EXCEPTION: DEBUG");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: DEBUG on CPU {}\n{:#?}", get_cpu_id(), stack_frame);
 }
 
 extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
-    error!("EXCEPTION: NON-MASKABLE INTERRUPT");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: NON-MASKABLE INTERRUPT on CPU {}\n{:#?}", get_cpu_id(), stack_frame);
 }
 
+/// Number of `#BP` exceptions handled since boot (all cores). Lets tests check the handler really ran.
+pub static BREAKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// `int3` is not fatal: count it, log it and return to the instruction after it.
 extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
+    BREAKPOINT_COUNT.fetch_add(1, Ordering::Relaxed);
     error!("EXCEPTION: BREAKPOINT");
     error!("CPU ID: {}", get_cpu_id());
     error!("{:#?}", stack_frame);
 }
 
 extern "x86-interrupt" fn overflow_handler(stack_frame: InterruptStackFrame) {
-    error!("EXCEPTION: OVERFLOW");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: OVERFLOW on CPU {}\n{:#?}", get_cpu_id(), stack_frame);
 }
 
 extern "x86-interrupt" fn bound_range_handler(stack_frame: InterruptStackFrame) {
-    error!("EXCEPTION: BOUND RANGE EXCEEDED");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: BOUND RANGE EXCEEDED on CPU {}\n{:#?}", get_cpu_id(), stack_frame);
 }
 
 extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFrame) {
-    error!("EXCEPTION: INVALID OPCODE");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: INVALID OPCODE on CPU {}\n{:#?}", get_cpu_id(), stack_frame);
 }
 
 extern "x86-interrupt" fn device_not_available_handler(stack_frame: InterruptStackFrame) {
-    error!("EXCEPTION: DEVICE NOT AVAILABLE (FPU/SIMD)");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: DEVICE NOT AVAILABLE (FPU/SIMD) on CPU {}\n{:#?}", get_cpu_id(), stack_frame);
 }
 
 extern "x86-interrupt" fn double_fault_handler(stack_frame: InterruptStackFrame, error_code: u64) -> ! {
-    error!("EXCEPTION: DOUBLE FAULT");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("Error code: {:#x}", error_code);
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: DOUBLE FAULT on CPU {}\nError code: {:#x}\n{:#?}", get_cpu_id(), error_code, stack_frame);
 }
 
 extern "x86-interrupt" fn invalid_tss_handler(stack_frame: InterruptStackFrame, error_code: u64) {
-    error!("EXCEPTION: INVALID TSS");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("Error code: {:#x}", error_code);
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: INVALID TSS on CPU {}\nError code: {:#x}\n{:#?}", get_cpu_id(), error_code, stack_frame);
 }
 
 extern "x86-interrupt" fn segment_not_present_handler(stack_frame: InterruptStackFrame, error_code: u64) {
-    error!("EXCEPTION: SEGMENT NOT PRESENT");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("Error code: {:#x}", error_code);
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: SEGMENT NOT PRESENT on CPU {}\nError code: {:#x}\n{:#?}", get_cpu_id(), error_code, stack_frame);
 }
 
 extern "x86-interrupt" fn stack_segment_fault_handler(stack_frame: InterruptStackFrame, error_code: u64) {
-    error!("EXCEPTION: STACK SEGMENT FAULT");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("Error code: {:#x}", error_code);
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: STACK SEGMENT FAULT on CPU {}\nError code: {:#x}\n{:#?}", get_cpu_id(), error_code, stack_frame);
 }
 
 extern "x86-interrupt" fn general_protection_fault_handler(stack_frame: InterruptStackFrame, error_code: u64) {
-    error!("EXCEPTION: GENERAL PROTECTION FAULT");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("Error Code: {:#x}", error_code);
-    error!("{:#?}", stack_frame);
-    halt_loop();
+    panic!(
+        "EXCEPTION: GENERAL PROTECTION FAULT on CPU {}\nError code: {:#x}\n{:#?}",
+        get_cpu_id(),
+        error_code,
+        stack_frame
+    );
 }
 
 extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, error_code: PageFaultErrorCode) {
-    error!("EXCEPTION: PAGE FAULT");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("Accessed Address: {:?}", x86_64::registers::control::Cr2::read());
-    error!("Error Code: {:?}", error_code);
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!(
+        "EXCEPTION: PAGE FAULT on CPU {}\nAccessed address (CR2): {:?}\nError code: {:?}\n{:#?}",
+        get_cpu_id(),
+        Cr2::read(),
+        error_code,
+        stack_frame
+    );
 }
 
 extern "x86-interrupt" fn x87_floating_point_handler(stack_frame: InterruptStackFrame) {
-    error!("EXCEPTION: x87 FLOATING POINT ERROR");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: x87 FLOATING POINT ERROR on CPU {}\n{:#?}", get_cpu_id(), stack_frame);
 }
 
 extern "x86-interrupt" fn alignment_check_handler(stack_frame: InterruptStackFrame, error_code: u64) {
-    error!("EXCEPTION: ALIGNMENT CHECK");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("Error code: {:#x}", error_code);
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: ALIGNMENT CHECK on CPU {}\nError code: {:#x}\n{:#?}", get_cpu_id(), error_code, stack_frame);
 }
 
 extern "x86-interrupt" fn machine_check_handler(stack_frame: InterruptStackFrame) -> ! {
-    error!("EXCEPTION: MACHINE CHECK (HARDWARE FAILURE)");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: MACHINE CHECK (HARDWARE FAILURE) on CPU {}\n{:#?}", get_cpu_id(), stack_frame);
 }
 
 extern "x86-interrupt" fn simd_floating_point_handler(stack_frame: InterruptStackFrame) {
-    error!("EXCEPTION: SIMD FLOATING POINT ERROR");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: SIMD FLOATING POINT ERROR on CPU {}\n{:#?}", get_cpu_id(), stack_frame);
 }
 
 extern "x86-interrupt" fn virtualization_handler(stack_frame: InterruptStackFrame) {
-    error!("EXCEPTION: VIRTUALIZATION");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: VIRTUALIZATION on CPU {}\n{:#?}", get_cpu_id(), stack_frame);
 }
 
 extern "x86-interrupt" fn security_exception_handler(stack_frame: InterruptStackFrame, error_code: u64) {
-    error!("EXCEPTION: SECURITY EXCEPTION");
-    error!("CPU ID: {}", get_cpu_id());
-    error!("Error code: {:#x}", error_code);
-    error!("{:#?}", stack_frame);
-
-    halt_loop();
+    panic!("EXCEPTION: SECURITY EXCEPTION on CPU {}\nError code: {:#x}\n{:#?}", get_cpu_id(), error_code, stack_frame);
 }
 
 extern "x86-interrupt" fn apic_error_interrupt_handler(_stack_frame: InterruptStackFrame) {
@@ -357,3 +295,25 @@ extern "x86-interrupt" fn spurious_interrupt_handler(_stack_frame: InterruptStac
 //     // Also we need to disable interrupts to prevent timer interrupts during yiled processing
 //     without_interrupts(|| get_cpu_info().scheduler.on_yield_interrupt(task_context));
 // }
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{Ordering, compiler_fence};
+
+    use super::BREAKPOINT_COUNT;
+
+    #[test_case]
+    fn breakpoint_returns_and_execution_continues() {
+        // `int3()` is declared `nomem`, so without a fence the compiler could merge the counter loads across it.
+        let before = BREAKPOINT_COUNT.load(Ordering::Relaxed);
+        compiler_fence(Ordering::SeqCst);
+        x86_64::instructions::interrupts::int3();
+        compiler_fence(Ordering::SeqCst);
+        // Reaching this line means the handler returned to the instruction after `int3`.
+        assert_eq!(BREAKPOINT_COUNT.load(Ordering::Relaxed), before + 1, "the breakpoint handler did not run once");
+        compiler_fence(Ordering::SeqCst);
+        x86_64::instructions::interrupts::int3();
+        compiler_fence(Ordering::SeqCst);
+        assert_eq!(BREAKPOINT_COUNT.load(Ordering::Relaxed), before + 2);
+    }
+}
