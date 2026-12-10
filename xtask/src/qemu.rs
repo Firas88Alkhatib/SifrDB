@@ -1,6 +1,7 @@
 //! Boots a UEFI image in QEMU, headless, with OVMF firmware, and decodes how the run ended.
 
 use std::{
+    env,
     ffi::OsString,
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
@@ -99,12 +100,12 @@ fn command(image: &Path) -> Result<Command> {
 
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.args(["-machine", "q35", "-m", "4G", "-smp", "4", "-nographic", "-no-reboot"]);
-    if kvm_available() {
-        cmd.args(["-accel", "kvm", "-cpu", "host"]);
-    } else {
+    let forced = env::var(ACCEL_ENV).ok();
+    let accel = choose_accel(forced.as_deref(), kvm_available())?;
+    if accel == Accel::Tcg && forced.is_none() {
         eprintln!("xtask: /dev/kvm is not usable, falling back to TCG (slow)");
-        cmd.args(["-accel", "tcg", "-cpu", "max"]);
     }
+    cmd.args(accel.qemu_args());
     cmd.arg("-drive").arg(format!("if=pflash,format=raw,readonly=on,file={}", code.display()));
     cmd.arg("-drive").arg(format!("if=pflash,format=raw,file={}", vars.display()));
     cmd.arg("-drive").arg(format!("format=raw,file={}", image.display()));
@@ -118,6 +119,38 @@ fn vars_path(image: &Path) -> PathBuf {
     let mut name = OsString::from(image.as_os_str());
     name.push(".vars.fd");
     PathBuf::from(name)
+}
+
+/// Environment variable that forces the accelerator: `kvm` or `tcg` (e.g. to check the kernel's TCG fallbacks on a
+/// machine with KVM). Unset or empty: KVM when `/dev/kvm` is usable, else TCG.
+pub const ACCEL_ENV: &str = "SIFRDB_ACCEL";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Accel {
+    Kvm,
+    Tcg,
+}
+
+impl Accel {
+    fn qemu_args(self) -> [&'static str; 4] {
+        match self {
+            // `+invtsc` exposes the invariant-TSC bit (CPUID 0x80000007 EDX[8]); it blocks live migration, which we
+            // don't use. With it, QEMU also fills the hypervisor timing leaf 0x40000010 (TSC and LAPIC kHz).
+            Accel::Kvm => ["-accel", "kvm", "-cpu", "host,+invtsc"],
+            // TCG can't provide invtsc (QEMU warns and drops it), so it is not requested.
+            Accel::Tcg => ["-accel", "tcg", "-cpu", "max"],
+        }
+    }
+}
+
+fn choose_accel(forced: Option<&str>, kvm_available: bool) -> Result<Accel> {
+    match forced.map(str::trim) {
+        None | Some("") => Ok(if kvm_available { Accel::Kvm } else { Accel::Tcg }),
+        Some("tcg") => Ok(Accel::Tcg),
+        Some("kvm") if kvm_available => Ok(Accel::Kvm),
+        Some("kvm") => Err(format!("{ACCEL_ENV}=kvm but /dev/kvm is not usable").into()),
+        Some(other) => Err(format!("{ACCEL_ENV} must be `kvm` or `tcg`, got `{other}`").into()),
+    }
 }
 
 fn kvm_available() -> bool {
@@ -147,6 +180,27 @@ mod tests {
         assert_eq!(Outcome::from_status(exited(1)), Outcome::NoReport(Some(1)));
         // Killed by SIGKILL: no exit code.
         assert_eq!(Outcome::from_status(ExitStatus::from_raw(9)), Outcome::NoReport(None));
+    }
+
+    #[test]
+    fn accel_defaults_to_kvm_when_available() {
+        assert_eq!(choose_accel(None, true).unwrap(), Accel::Kvm);
+        assert_eq!(choose_accel(Some(""), true).unwrap(), Accel::Kvm);
+        assert_eq!(choose_accel(None, false).unwrap(), Accel::Tcg);
+    }
+
+    #[test]
+    fn accel_can_be_forced() {
+        assert_eq!(choose_accel(Some("tcg"), true).unwrap(), Accel::Tcg);
+        assert_eq!(choose_accel(Some("kvm"), true).unwrap(), Accel::Kvm);
+        assert!(choose_accel(Some("kvm"), false).unwrap_err().to_string().contains("not usable"));
+        assert!(choose_accel(Some("hvf"), true).unwrap_err().to_string().contains("must be `kvm` or `tcg`"));
+    }
+
+    #[test]
+    fn kvm_requests_invariant_tsc() {
+        assert_eq!(Accel::Kvm.qemu_args(), ["-accel", "kvm", "-cpu", "host,+invtsc"]);
+        assert_eq!(Accel::Tcg.qemu_args(), ["-accel", "tcg", "-cpu", "max"]);
     }
 
     #[test]

@@ -35,6 +35,12 @@ macro_rules! info {
     };
 }
 
+macro_rules! warn {
+    ($($arg:tt)*) => {
+        s_println!("[WARN] {}", format_args!($($arg)*));
+    };
+}
+
 #[allow(unused_macros)]
 macro_rules! error {
     () => (s_print!("\n"));

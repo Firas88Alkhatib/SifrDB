@@ -33,8 +33,17 @@ and there are no syscalls. Phase 1 is a Redis-compatible key-value store; Phase 
 
 ### Boot and arch
 UEFI boot through `bootloader` 0.11 (OVMF in QEMU). Target `x86_64-unknown-none`. Built today: serial logging, ACPI
-(MADT) parsing, CPU map, GDT/TSS, IDT, LAPIC, and GS-based per-CPU data on the boot CPU. Planned: TSC clock, SMP
-bring-up (roadmap M1).
+(MADT, FADT) parsing, CPU map, GDT/TSS, IDT, LAPIC, GS-based per-CPU data and the clock on the boot CPU. Planned: SMP
+bring-up (roadmap 1.2, 1.3).
+
+The clock (`kernel/src/time/`, arithmetic in `crates/timeconv`): the TSC is the time base. Its frequency comes from the
+hypervisor leaf 0x40000010 (only for KVM, VMware and QEMU/TCG signatures), else CPUID 0x15, else a calibration against
+the ACPI PM timer, and is turned into precomputed mul/shift scales, so `now()` (nanoseconds since `time::init`) is
+`lfence; rdtsc`, a 128-bit multiply and a shift, with no division or lock. The LAPIC timer frequency is calibrated
+against the TSC once (it is platform-wide). Each core's LAPIC mode (x2APIC MSRs or xAPIC MMIO) is decided once in
+`per_cpu_init` and stored in `PerCPU`, so EOI is one GS load plus one WRMSR or MMIO write; the mutable LAPIC state
+(one-shot arming: TSC-deadline when available, else a count; self-IPIs; ICR writes) sits in an `UnsafeCell` reached only
+through the `unsafe` `per_cpu::with_local_apic`, which runs a closure with interrupts off on the current core.
 
 ### Memory
 Built today: a physical-memory offset mapping, LLFree frame allocator (4 KiB and 2 MiB frames, a reservation per core),
@@ -62,7 +71,7 @@ compaction ([ADR 0002](decisions/0002-storage-per-core-wal-and-lsm.md)). No file
 |---|---|
 | `kernel/` | the bootable kernel (`x86_64-unknown-none`): lib `sifrdb_kernel` (`src/lib.rs`) + thin bin (`src/main.rs`); in-QEMU tests as `#[test_case]` in modules and `tests/*.rs` (`harness = false`) |
 | `xtask/` | host build, run, test, E2E and benchmark driver ([ADR 0008](decisions/0008-build-tooling-xtask.md)) |
-| `crates/*` | no_std logic crates tested on the host: `ring`, `resp`, `wal`, `lsm`, `shard` |
+| `crates/*` | host-tested no_std logic crates: `timeconv` today; later `ring`, `resp`, `wal`, `lsm`, `shard` |
 | `bench/` | benchmark baseline ([ADR 0007](decisions/0007-performance-target.md)) |
 
 ## Decisions index

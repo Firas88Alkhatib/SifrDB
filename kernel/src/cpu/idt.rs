@@ -1,4 +1,8 @@
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::{
+    arch::asm,
+    mem::offset_of,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use spin::Once;
 use x86_64::{
@@ -10,6 +14,7 @@ use super::{
     gdt::ist,
     get_cpu_id,
     lapic::{end_of_interrupt, read_lapic_error_status_register},
+    per_cpu::PerCPU,
 };
 
 // Vector 33 (formerly a scheduler yield vector) and 35 (formerly an xHCI MSI-X vector) are free: no scheduler or USB
@@ -19,11 +24,26 @@ pub const APIC_ERROR_VECTOR: u8 = 34;
 
 pub const SPURIOUS_VECTOR: u8 = 255;
 
+/// Test-only vectors (lib unit-test binary): self-IPI with and without EOI, and a one-shot timer. Priority class 4,
+/// above the timer (2) and APIC error (2) vectors.
+#[cfg(test)]
+pub const TEST_IPI_VECTOR: u8 = 0x40;
+#[cfg(test)]
+pub const TEST_IPI_NO_EOI_VECTOR: u8 = 0x41;
+#[cfg(test)]
+pub const TEST_TIMER_VECTOR: u8 = 0x42;
+
 static IDT: Once<InterruptDescriptorTable> = Once::new();
 
 /// Signals end-of-interrupt to this core's LAPIC. Call it once, at the end of a LAPIC-delivered interrupt handler.
-pub fn eoi() {
-    end_of_interrupt();
+///
+/// # Safety
+///
+/// `per_cpu_init` has run on this core; true in any LAPIC interrupt handler (see `lapic::end_of_interrupt`).
+#[inline(always)]
+pub unsafe fn eoi() {
+    // SAFETY: forwarded from the caller.
+    unsafe { end_of_interrupt() }
 }
 
 pub fn get_idt() -> &'static InterruptDescriptorTable {
@@ -134,9 +154,17 @@ pub fn get_idt() -> &'static InterruptDescriptorTable {
 
         // APIC / IRQs start at vector 32.
 
-        // 32 LAPIC timer: configured in `lapic::new_lapic` but disabled; no handler until the clock (roadmap 1.1).
+        // 32 LAPIC timer: masked until `LapicState::arm_oneshot` arms it.
+        idt[TIMER_VECTOR].set_handler_fn(timer_interrupt_handler);
         // 34 APIC Error vector
         idt[APIC_ERROR_VECTOR].set_handler_fn(apic_error_interrupt_handler);
+
+        #[cfg(test)]
+        {
+            idt[TEST_IPI_VECTOR].set_handler_fn(test_ipi_handler);
+            idt[TEST_IPI_NO_EOI_VECTOR].set_handler_fn(test_ipi_no_eoi_handler);
+            idt[TEST_TIMER_VECTOR].set_handler_fn(test_timer_handler);
+        }
 
         // 255 spurious vector
         idt[SPURIOUS_VECTOR].set_handler_fn(spurious_interrupt_handler);
@@ -245,11 +273,77 @@ extern "x86-interrupt" fn security_exception_handler(stack_frame: InterruptStack
     panic!("EXCEPTION: SECURITY EXCEPTION on CPU {}\nError code: {:#x}\n{:#?}", get_cpu_id(), error_code, stack_frame);
 }
 
+/// Counts the interrupt on this core and retires it. Whoever armed the timer polls the count (or the clock); there is
+/// no callback yet (the reactor arrives in roadmap 2.3).
+extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFrame) {
+    // SAFETY: LAPIC interrupts are delivered only after `per_cpu_init` (it enables interrupts last), so GS points at
+    // this core's `PerCPU`, and EOI is valid.
+    unsafe {
+        // One unlocked GS-relative add: only this core writes the counter (see `PerCPU::timer_interrupts`).
+        asm!(
+            "add qword ptr gs:[{offset}], 1",
+            offset = const offset_of!(PerCPU, timer_interrupts),
+            options(nostack),
+        );
+        eoi();
+    }
+}
+
 extern "x86-interrupt" fn apic_error_interrupt_handler(_stack_frame: InterruptStackFrame) {
-    let esr = read_lapic_error_status_register();
+    // SAFETY: LAPIC interrupts are delivered only after `per_cpu_init` ran on this core.
+    let esr = unsafe { read_lapic_error_status_register() };
     error!("APIC error: ESR = {:#x}", esr);
     error!("CPU ID: {}", get_cpu_id());
-    eoi();
+    // SAFETY: as above.
+    unsafe { eoi() };
+}
+
+#[cfg(test)]
+static TEST_IPI_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_IPI_NO_EOI_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_TIMER_COUNT: AtomicU64 = AtomicU64::new(0);
+/// `time::now()` in nanoseconds when `test_timer_handler` last ran.
+#[cfg(test)]
+static TEST_TIMER_FIRED_AT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub fn test_ipi_count() -> u64 {
+    TEST_IPI_COUNT.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub fn test_ipi_no_eoi_count() -> u64 {
+    TEST_IPI_NO_EOI_COUNT.load(Ordering::SeqCst)
+}
+
+/// (times `test_timer_handler` ran, `time::now()` at the last run).
+#[cfg(test)]
+pub fn test_timer_fired() -> (u64, crate::time::Instant) {
+    let count = TEST_TIMER_COUNT.load(Ordering::SeqCst);
+    (count, crate::time::Instant::from_nanos(TEST_TIMER_FIRED_AT.load(Ordering::SeqCst)))
+}
+
+#[cfg(test)]
+extern "x86-interrupt" fn test_ipi_handler(_stack_frame: InterruptStackFrame) {
+    TEST_IPI_COUNT.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: tests run after `per_cpu_init`.
+    unsafe { eoi() };
+}
+
+/// Deliberately leaves the vector in service (no EOI); the test retires it with `end_of_interrupt`.
+#[cfg(test)]
+extern "x86-interrupt" fn test_ipi_no_eoi_handler(_stack_frame: InterruptStackFrame) {
+    TEST_IPI_NO_EOI_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+extern "x86-interrupt" fn test_timer_handler(_stack_frame: InterruptStackFrame) {
+    TEST_TIMER_FIRED_AT.store(crate::time::now().as_nanos(), Ordering::SeqCst);
+    TEST_TIMER_COUNT.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: tests run after `per_cpu_init`.
+    unsafe { eoi() };
 }
 
 // A spurious interrupt is an interrupt that gets signaled even though no real

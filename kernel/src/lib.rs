@@ -20,6 +20,7 @@ mod acpi;
 mod cpu;
 mod memory;
 pub mod testing;
+pub mod time;
 
 pub use cpu::halt_loop;
 
@@ -29,17 +30,21 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     config
 };
 
-/// Brings up the boot CPU: serial, memory mapping, ACPI, CPU map, frame allocator and heap, then per-CPU state
-/// (GDT/TSS, IDT, LAPIC, GS). Interrupts are enabled when it returns.
+/// Brings up the boot CPU: serial, memory mapping, ACPI, the TSC clock, CPU map, frame allocator and heap, per-CPU
+/// state (GDT/TSS, IDT, LAPIC, GS), then the LAPIC timer calibration. Interrupts are enabled when it returns.
 pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     drivers::serial::init();
     info!("SifrDB Kernel starting...");
     memory::init_mapping(boot_info)?;
     acpi::init(boot_info)?;
+    // Needs ACPI (FADT: PM timer); runs before anything that wants `now()` or `busy_wait`.
+    time::init()?;
     let mut bfa = memory::boot_frame_allocator::BootFrameAllocator::new(&mut boot_info.memory_regions);
     cpu::init_cpu_map(&mut bfa)?;
     memory::init(bfa)?;
     cpu::per_cpu::per_cpu_init()?;
+    // Needs this core's LAPIC (`per_cpu_init`) and the TSC frequency.
+    time::init_lapic_timer()?;
 
     Ok(())
 }

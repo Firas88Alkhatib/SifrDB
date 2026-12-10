@@ -24,7 +24,10 @@ commands:
 options:
   --release           build, run, qemu-test: optimized build
   --features <list>   build, run, qemu-test: kernel cargo features (comma-separated)
-  --timeout <secs>    qemu-test, ci: kill a QEMU test run after this many seconds (default 120)";
+  --timeout <secs>    qemu-test, ci: kill a QEMU test run after this many seconds (default 120)
+
+environment:
+  SIFRDB_ACCEL=kvm|tcg  force the QEMU accelerator (default: KVM if /dev/kvm is usable, else TCG)";
 
 const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["kernel", "xtask"]
+members = ["kernel", "xtask", "crates/*"]
 # `cargo build/test` at the root only touch host crates; the kernel is built through `cargo xtask`.
 default-members = ["xtask"]
 

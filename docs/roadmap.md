@@ -56,11 +56,28 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
 
 ## M1 Time and SMP
 
-- [ ] **1.1 Clock**: TSC frequency from CPUID 0x15/0x16, or calibrated against the ACPI PM timer/HPET; monotonic
+- [x] **1.1 Clock**: TSC frequency from CPUID 0x15/0x16, or calibrated against the ACPI PM timer/HPET; monotonic
   `now()`; LAPIC timer calibration. Tests: monotonicity, a 10 ms busy-wait measured within tolerance.
   Follow-ups from 0.4: decide x2APIC vs xAPIC once per core so EOI is a single WRMSR on the hot path; keep per-core
   timer state in an `UnsafeCell` behind an `unsafe fn` (interrupts disabled, current core only) to reach the x2apic
   crate's `&mut self` operations; strengthen the EOI test with a self-IPI once IPIs exist.
+  - Done: `kernel/src/time/` (`tsc::read` = `lfence; rdtsc`, `pm_timer`, `now()`, `busy_wait`, `Instant`) and the host
+    crate `crates/timeconv` (division-free `Scale` mul/shift, `Instant`, PM-timer wrap, median). TSC Hz source order:
+    hypervisor leaf 0x40000010 (trusted only for the `KVMKVMKVM`, `VMwareVMware` and `TCGTCGTCGTCG` signatures, as in
+    Linux), CPUID 0x15, PM-timer calibration (median of 5 × 50 ms; rejected on HW_REDUCED_ACPI); `init` fails if none
+    works. CPUID 0x16 is only logged (it is the nominal base frequency, not the TSC frequency).
+    KVM runs with `-cpu host,+invtsc` (QEMU then also provides 0x40000010: TSC 1996206 kHz, LAPIC 1 GHz); TCG falls
+    back to the PM timer. LAPIC timer Hz is measured once on the BSP (median of 3 × 10 ms, divide 16) and stored
+    globally; the leaf value is used only if it agrees within 2%. `PerCPU` stores the APIC mode (`LapicRegs`, read from
+    IA32_APIC_BASE) and EOI reads it with one GS-relative load; `LapicState` (crate `LocalApic`, LVT cache) is behind
+    `unsafe per_cpu::with_local_apic(closure)` (interrupts off; a debug-build flag catches re-entry). One-shot arming
+    uses TSC-deadline when supported, else a count; the timer vector's handler counts with one GS-relative `add`.
+    `LapicState::write_icr(dest, low)` writes the ICR correctly in both modes (ready for 1.2). `SIFRDB_ACCEL=kvm|tcg`
+    forces the accelerator.
+  - Follow-ups: HPET as another calibration source (hardware-reduced ACPI has no PM timer); per-core TSC offset check
+    once APs run (1.3; all vCPUs share one TSC under KVM); a callback/reactor hook for timer interrupts (2.3); the
+    `x2apic` crate's `send_ipi_self` writes to MMIO offset 0xFFFF in xAPIC mode and `send_ipi` puts the xAPIC
+    destination in the wrong ICR bits, so IPIs (1.2) must use `LapicState::write_icr`, not the crate.
 - [ ] **1.2 AP trampoline**: INIT-SIPI-SIPI, real mode → long mode trampoline below 1 MiB, a stack per AP (guard page).
   Also give the IST stacks (double fault etc., `cpu/gdt.rs`) guard pages: today they come from the heap, so an overflow
   during panic formatting silently corrupts the heap (0.3 review).

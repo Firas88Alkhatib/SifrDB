@@ -4,11 +4,13 @@ SifrDB is a database unikernel written in Rust. The database **is** the OS: a si
 no syscalls, and one address space, running directly in a VM (QEMU/KVM). It is influenced by the author's earlier OS
 project HexSifr (https://github.com/Firas88Alkhatib/Hexsifr).
 
-Phase 1 is a Redis-compatible key-value store; Phase 2 is relational SQL. Architecture: [docs/architecture.md](docs/architecture.md).
+Phase 1 is a Redis-compatible key-value store; Phase 2 is relational SQL. Architecture:
+[docs/architecture.md](docs/architecture.md).
 Decisions: [docs/decisions/](docs/decisions/). Progress and next task: [docs/roadmap.md](docs/roadmap.md).
 
 Status: the boot CPU comes up (UEFI, serial, ACPI/MADT, CPU map, LLFree frames, per-CPU slab heap, GDT/IDT/LAPIC, GS
-per-CPU data). M0 (workspace, xtask, test harness, `cargo xtask ci`) is done; next: roadmap M1.
+per-CPU data, TSC clock and LAPIC timer). M0 (workspace, xtask, test harness, `cargo xtask ci`) and 1.1 are done; next:
+roadmap 1.2.
 
 ## How we work
 
@@ -38,7 +40,8 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
 
 - `rust-toolchain.toml` pins `nightly-2026-11-28` with `rust-src`, `llvm-tools-preview`, `rustfmt`, `clippy`.
   Kernel target: `x86_64-unknown-none`. Edition 2024.
-- Workspace: `kernel` (has `forced-target = "x86_64-unknown-none"`), `xtask` (host). The kernel is a library
+- Workspace: `kernel` (has `forced-target = "x86_64-unknown-none"`), `xtask` (host), `crates/*` (no_std logic crates,
+  host-tested; today `timeconv`). The kernel is a library
   (`kernel/src/lib.rs`, crate `sifrdb_kernel`: all modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
   (`kernel/src/main.rs`). Kernel tests: `#[test_case]` unit tests inside the module they test (run by the lib's test
   binary); expected-panic and other own-entry-point tests in `kernel/tests/*.rs` with `harness = false`. Panic
@@ -53,8 +56,10 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
 `cargo xtask` ([ADR 0008](docs/decisions/0008-build-tooling-xtask.md)); `build`, `run`, `test`, `qemu-test` and `ci`
 exist, `e2e`, `bench` and `fuzz` arrive with their milestones. Options: `--release` (optimized build) and
 `--features <list>` (kernel cargo features) for `build`/`run`/`qemu-test`; `--timeout <secs>` for `qemu-test` and `ci`
-(per QEMU test run, default 120). **`cargo xtask ci` is the gate**: the validator runs it, and a task is done only
-when it exits 0.
+(per QEMU test run, default 120). QEMU uses KVM (`-cpu host,+invtsc`) when `/dev/kvm` works, else TCG (`-cpu max`);
+`SIFRDB_ACCEL=tcg` (or `kvm`) forces one, e.g. `SIFRDB_ACCEL=tcg cargo xtask qemu-test --timeout 600` to check the
+TCG fallbacks (no invariant TSC, no TSC-deadline, PM-timer calibration). **`cargo xtask ci` is the gate**: the
+validator runs it, and a task is done only when it exits 0.
 
 | Command | What |
 |---|---|

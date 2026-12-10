@@ -12,6 +12,7 @@ dependencies = [
  "llfree",
  "raw-cpuid 11.6.0",
  "spin",
+ "timeconv",
  "uart_16550",
  "x2apic",
  "x86_64",
@@ -836,6 +837,10 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "timeconv"
+version = "0.1.0"
 
 [[package]]
 name = "typenum"

@@ -1,0 +1,9 @@
+[package]
+name = "timeconv"
+description = "Clock arithmetic for the SifrDB kernel: division-free tick/nanosecond scaling, ACPI PM-timer wrap, medians"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
