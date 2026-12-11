@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 29970208a2e7afaccd01080c725baf9693daead78f52fe07bfb9532f2261f319 # shrinks to start = 0, ops = [PushSlice(4), PopSlice(1), PushSlice(5)]
+cc 6fab69b4dd600f020e050aab8dfff28165906a84d493598e7517b5677cdb96f3 # shrinks to start = 0, ops = [Push, PopSlice(1), Push, PushSlice(1), PopSlice(2), PushSlice(2)]
+cc 280ec75bcf3db1ce4f776167640b0650a340bb80eb51351a0c6ff6a94b83f659 # shrinks to start = 18446744073709551615, ops = [PushIter(2)]
+cc 5cfc088003afb989bdd4cdcddf813a8ba3ca3dbadf040c09df824789169099c2 # shrinks to start = 18446744073709551601, ops = [PushIter(1), Push, Push, PopBatch(3), Push, Pop, Push, PushIter(3), PopBatch(4), PushIter(4), PopBatch(4), PushIter(4)]
+cc 8222f7ec7136b093ab305d8d4311f8a084f8e5ff88a61bc4448b816ed21b9f7b # shrinks to start = 18446744073709551608, ops = [PushSlice(2), Pop, PushIter(7)]
+cc 725102ed6e3b5da18d60e1a47a265729a548d0ec51e0a90787a3fe22861d6be2 # shrinks to start = 0, ops = [PushIterPanic(2, 1)]

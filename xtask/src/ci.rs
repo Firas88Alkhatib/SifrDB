@@ -2,18 +2,74 @@
 
 use std::{
     fmt::Write as _,
+    path::Path,
     time::{Duration, Instant},
 };
 
 use crate::{
     BuildOptions, Profile, Result,
     qemu::QemuOptions,
-    qemu_test,
+    qemu_test, target_dir,
     workspace::{self, Members, cargo, run_status},
 };
 
 /// Kernel feature that adds a deliberately failing in-QEMU test (see `kernel/Cargo.toml`).
 const HARNESS_SELFTEST_FEATURE: &str = "harness-selftest-fail";
+
+/// Host crates with lock-free code: model-checked with loom (they support `cfg(loom)`) and run under miri. Each has a
+/// `tests/stress.rs`, which miri also runs with several scheduler seeds.
+const CONCURRENT_CRATES: &[&str] = &["spsc-ring"];
+
+/// `no_std` crates the kernel uses (or will): built for the kernel's target, so a `std` use fails CI before the kernel
+/// depends on them.
+const NO_STD_CRATES: &[&str] = &["spsc-ring", "timeconv"];
+
+/// The kernel's target triple.
+const KERNEL_TARGET: &str = "x86_64-unknown-none";
+
+/// A cargo command: its arguments and the environment variables it sets.
+#[derive(Debug, PartialEq, Eq)]
+struct CargoRun {
+    args: Vec<String>,
+    env: Vec<(&'static str, String)>,
+}
+
+impl CargoRun {
+    fn run(&self) -> Result<bool> {
+        let env: String = self.env.iter().map(|(k, v)| format!("{k}={v:?} ")).collect();
+        println!("xtask: {env}cargo {}", self.args.join(" "));
+        let mut cmd = cargo();
+        cmd.args(&self.args).envs(self.env.iter().map(|(k, v)| (k, v)));
+        run_status(&mut cmd)
+    }
+}
+
+/// Runs every command, also after a failure; `Ok(true)` if all succeeded.
+fn run_all(runs: &[CargoRun]) -> Result<bool> {
+    let mut ok = true;
+    for run in runs {
+        ok &= run.run()?;
+    }
+    Ok(ok)
+}
+
+/// `-p <crate>` for each crate.
+fn package_args(crates: &[&str]) -> impl Iterator<Item = String> {
+    crates.iter().flat_map(|c| ["-p".to_owned(), (*c).to_owned()])
+}
+
+/// `added` appended to the flags already in `existing` (e.g. the user's `RUSTFLAGS`), so they are not lost.
+fn append_flags(existing: Option<&str>, added: &str) -> String {
+    match existing.map(str::trim) {
+        Some(flags) if !flags.is_empty() => format!("{flags} {added}"),
+        _ => added.to_owned(),
+    }
+}
+
+/// An environment variable as a `String`, or `None` if unset or not UTF-8.
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
 
 /// `Err` carries a short reason shown under the summary table.
 type StageResult = std::result::Result<(), String>;
@@ -36,10 +92,21 @@ pub fn run(timeout: Duration) -> bool {
     let xapic = QemuOptions { no_x2apic: true };
 
     type Stage<'a> = (&'static str, Box<dyn Fn() -> StageResult + 'a>);
-    let stages: [Stage; 7] = [
+    let stages: [Stage; 10] = [
         ("fmt", Box::new(fmt_check)),
         ("clippy", Box::new(|| clippy(members.as_ref()?))),
         ("host-tests", Box::new(|| check(host_tests(members.as_ref()?), "a host test failed"))),
+        ("no-std-build", Box::new(|| check(no_std_build(NO_STD_CRATES).run(), "a no_std crate failed to build"))),
+        ("loom", Box::new(loom_stage)),
+        (
+            "miri",
+            Box::new(|| {
+                check(
+                    run_all(&miri_runs(CONCURRENT_CRATES, env_var("MIRIFLAGS").as_deref())),
+                    "a test failed under miri",
+                )
+            }),
+        ),
         ("qemu-tests", Box::new(|| qemu_tests(&debug, x2apic, timeout))),
         ("qemu-tests-release", Box::new(|| qemu_tests(&release, x2apic, timeout))),
         // The same debug tests with x2APIC hidden, so the xAPIC (MMIO) LAPIC and IPI paths run too.
@@ -70,6 +137,54 @@ pub fn host_tests(members: &Members) -> Result<bool> {
         cmd.args(["-p", &package.name]);
     }
     run_status(&mut cmd)
+}
+
+/// `cargo build --target x86_64-unknown-none -p <crate>...`: the crates build without `std`. Only `no_std` crates
+/// without dependencies are listed, so building them in one command unifies no features with the host's.
+fn no_std_build(crates: &[&str]) -> CargoRun {
+    let mut args: Vec<String> = ["build", "--target", KERNEL_TARGET].map(str::to_owned).to_vec();
+    args.extend(package_args(crates));
+    CargoRun { args, env: Vec::new() }
+}
+
+fn loom_stage() -> StageResult {
+    let run = loom_run(CONCURRENT_CRATES, &target_dir().join("loom"), env_var("RUSTFLAGS").as_deref());
+    check(run.run(), "a loom test failed")
+}
+
+/// The loom model checks: `RUSTFLAGS="<existing> --cfg loom" cargo test --release --tests -p <crate>...`. `--tests`
+/// skips the doctests, which are not loom models. The changed `RUSTFLAGS` would make Cargo rebuild everything, so the
+/// run gets its own target directory and leaves the normal builds' artifacts alone.
+fn loom_run(crates: &[&str], target_dir: &Path, rustflags: Option<&str>) -> CargoRun {
+    let mut args: Vec<String> = ["test", "--release", "--tests"].map(str::to_owned).to_vec();
+    args.extend(package_args(crates));
+    let env = vec![
+        ("RUSTFLAGS", append_flags(rustflags, "--cfg loom")),
+        ("CARGO_TARGET_DIR", target_dir.display().to_string()),
+    ];
+    CargoRun { args, env }
+}
+
+/// The crates' tests under miri (undefined behaviour, data races, leaks), three times: all tests with the default
+/// Stacked Borrows model, all tests again with Tree Borrows, and the two-thread stress tests with 4 scheduler seeds
+/// (`-Zmiri-many-seeds=0..4`, different interleavings). Flags are appended to the user's `MIRIFLAGS`. Miri keeps its
+/// artifacts in its own subdirectory of the target directory.
+fn miri_runs(crates: &[&str], miriflags: Option<&str>) -> Vec<CargoRun> {
+    let run = |extra_args: &[&str], flags: Option<&str>| {
+        let mut args: Vec<String> = ["miri", "test"].map(str::to_owned).to_vec();
+        args.extend(package_args(crates));
+        args.extend(extra_args.iter().map(|a| (*a).to_owned()));
+        let flags = match flags {
+            Some(added) => Some(append_flags(miriflags, added)),
+            None => miriflags.map(str::to_owned),
+        };
+        CargoRun { args, env: flags.map(|f| ("MIRIFLAGS", f)).into_iter().collect() }
+    };
+    vec![
+        run(&[], None),
+        run(&[], Some("-Zmiri-tree-borrows")),
+        run(&["--test", "stress"], Some("-Zmiri-many-seeds=0..4")),
+    ]
 }
 
 fn fmt_check() -> StageResult {
@@ -195,6 +310,64 @@ mod tests {
             ]
         );
         assert!(lines.iter().all(|l| !l.contains("--workspace")));
+    }
+
+    #[test]
+    fn loom_runs_release_tests_with_the_cfg_in_its_own_target_dir() {
+        let run = loom_run(&["spsc-ring", "shard"], Path::new("/w/target/loom"), None);
+        assert_eq!(run.args.join(" "), "test --release --tests -p spsc-ring -p shard");
+        assert_eq!(
+            run.env,
+            [("RUSTFLAGS", "--cfg loom".to_owned()), ("CARGO_TARGET_DIR", "/w/target/loom".to_owned())]
+        );
+        assert!(!run.args.iter().any(|a| a == "--workspace"));
+    }
+
+    #[test]
+    fn loom_keeps_existing_rustflags() {
+        let run = loom_run(&["spsc-ring"], Path::new("/t"), Some("-C target-cpu=native "));
+        assert_eq!(run.env[0], ("RUSTFLAGS", "-C target-cpu=native --cfg loom".to_owned()));
+        assert_eq!(loom_run(&["spsc-ring"], Path::new("/t"), Some("  ")).env[0].1, "--cfg loom");
+    }
+
+    #[test]
+    fn append_flags_handles_unset_empty_and_set() {
+        assert_eq!(append_flags(None, "--x"), "--x");
+        assert_eq!(append_flags(Some(""), "--x"), "--x");
+        assert_eq!(append_flags(Some("-a -b"), "--x"), "-a -b --x");
+    }
+
+    #[test]
+    fn miri_runs_stacked_then_tree_borrows_then_seeded_stress() {
+        let runs = miri_runs(&["spsc-ring", "shard"], None);
+        let lines: Vec<String> = runs.iter().map(|r| r.args.join(" ")).collect();
+        assert_eq!(
+            lines,
+            [
+                "miri test -p spsc-ring -p shard",
+                "miri test -p spsc-ring -p shard",
+                "miri test -p spsc-ring -p shard --test stress",
+            ]
+        );
+        assert!(runs[0].env.is_empty());
+        assert_eq!(runs[1].env, [("MIRIFLAGS", "-Zmiri-tree-borrows".to_owned())]);
+        assert_eq!(runs[2].env, [("MIRIFLAGS", "-Zmiri-many-seeds=0..4".to_owned())]);
+    }
+
+    #[test]
+    fn miri_keeps_existing_miriflags() {
+        let runs = miri_runs(&["spsc-ring"], Some("-Zmiri-strict-provenance"));
+        assert_eq!(runs[0].env, [("MIRIFLAGS", "-Zmiri-strict-provenance".to_owned())]);
+        assert_eq!(runs[1].env, [("MIRIFLAGS", "-Zmiri-strict-provenance -Zmiri-tree-borrows".to_owned())]);
+        assert_eq!(runs[2].env, [("MIRIFLAGS", "-Zmiri-strict-provenance -Zmiri-many-seeds=0..4".to_owned())]);
+    }
+
+    #[test]
+    fn no_std_crates_build_for_the_kernel_target() {
+        let run = no_std_build(&["spsc-ring", "timeconv"]);
+        assert_eq!(run.args.join(" "), "build --target x86_64-unknown-none -p spsc-ring -p timeconv");
+        assert!(run.env.is_empty());
+        assert!(NO_STD_CRATES.contains(&"spsc-ring"));
     }
 
     #[test]

@@ -137,10 +137,45 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
 
 ## M2 Per-core runtime
 
-- [ ] **2.1 `crates/ring`**: bounded lock-free SPSC with cache-line padding and batch push/pop. Tests: host unit,
+- [x] **2.1 `crates/ring`**: bounded lock-free SPSC with cache-line padding and batch push/pop. Tests: host unit,
   proptest, loom, miri.
+  - Done: `Ring<T, N>` (no_std, no alloc): `N` slots inline as `UnsafeCell<MaybeUninit<T>>`, `N` a power of two
+    (compile-time assert, so the mask is a constant), all `N` slots usable. Free-running `usize` `tail`/`head` (wrap at
+    `usize::MAX`), each alone on a 128-byte-aligned block (x86's spatial prefetcher pulls 128-byte line pairs, so 64
+    would still couple them); the split flag sits in the producer's block, so the slots start at offset 256 and a
+    64-byte message fills exactly one line. `split(&self)` (an atomic flag, once) returns the only `Producer` and
+    `Consumer`: `Send` (if `T` is), not `Clone`, not `Sync` (compile-fail doctests). Each handle keeps its own index and
+    a cached copy of the other side's (Rigtorp-style, but in the handle, so in the owning core's memory, not in the
+    ring). An operation for `k` items loads the other side's index (Acquire) only if the cache shows fewer than
+    `min(k, N)` (so `consume(usize::MAX, ..)` does not reload when the cache covers the ring), at most once per call;
+    publishing is one Release store per call. Batch counts are clamped to `N`, so the slot-range bounds checks fold
+    away. API: `try_push`/`try_pop`, `push_slice` (`T: Copy`, `copy_nonoverlapping` in up to two runs), `push_iter`
+    (takes an item only when it has a slot), `pop_batch(&mut [MaybeUninit<T>])`, `pop_slice` (`T: Copy`),
+    `consume(max, FnMut(T))`. `consume` and `push_iter` publish through a drop guard, so a panicking callback/iterator
+    causes no double drop or loss. `len`/`is_empty`/`is_full`/`capacity` on the ring and on both handles. `const fn
+    new()` (statics) and `init_in_place(&mut MaybeUninit<Self>)` (writes only the indices: no stack copy of the slots).
+    `Drop` drops `head..tail`. Loom: `cfg(loom)` swaps atomics and `UnsafeCell` in `src/sync.rs` (`with`/`with_mut`
+    API on both). Tests: 26 unit tests and 4 proptests (op sequences vs a bounded `VecDeque` at N = 1, 2, 8 and with
+    owned items counting drops; random start index incl. near the wrap), 8 doctests (7 compile-fail), 3 + 9 loom
+    models (exhaustive; external API in `tests/loom.rs`, wrap starts, `pop_batch`, split races, `len` bounds in
+    `src/loom_tests.rs`; ~11 s), 3 two-thread stress tests (2 M items debug, 20 M release, 2 000 under miri), all but
+    proptest under miri with Stacked and Tree Borrows, and the stress tests with 4 scheduler seeds. Mutation check
+    (test-engineer): weakening every Acquire/Release, a second `split`, `len` load order and clamp, off-by-ones, wrap
+    arithmetic, refresh logic and the drop guards are each caught. New `ci` stages: `no-std-build` (`cargo build
+    --target x86_64-unknown-none` for `ci::NO_STD_CRATES`: `spsc-ring`, `timeconv`), `loom` (`--cfg loom` appended to
+    `RUSTFLAGS`, `cargo test --release --tests`, own `target/loom`) and `miri` (three runs, flags appended to
+    `MIRIFLAGS`) for `ci::CONCURRENT_CRATES` (`spsc-ring`). Loom is a `[target.'cfg(loom)'.dependencies]` entry (the
+    library's `sync` module needs it; a dev-dependency is invisible to the library), proptest a dev-dependency (`std`
+    feature only). The package is `spsc-ring` (directory `crates/ring`): the crypto `ring` is in `Cargo.lock` (through
+    xtask's dependencies) and `cargo test -p xtask -p ring` fails as ambiguous.
+  - Follow-ups: 2.2 decides where the N×N rings live (one heap block per receiving core keeps a core's inbound rings
+    together) and the message type; no codegen/throughput benchmark yet (perf-analyst from M4). Carried from 1.3: the
+    `run_on` request line also holds the caller-only `busy`/`poisoned` flags, which the target's scans read along with
+    `seq`; split them off, or drop `run_on` from the hot paths once the rings carry the messages (2.2).
 - [ ] **2.2 Ring mesh**: a ring for every ordered pair of cores (N×N), set up in the kernel. Tests: cross-core
   ping-pong, all-to-all message count.
+  - Note from 2.1: each core keeps its `Producer`/`Consumer` handles in its own memory (they write their index and
+    cached index on every operation), never in an array shared between cores.
 - [ ] **2.3 Reactor**: a polling run loop per core and a minimal async executor (no hot-path allocation). Tests: task
   wake/poll order, cross-core request/response future.
 

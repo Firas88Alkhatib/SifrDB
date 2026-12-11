@@ -20,8 +20,9 @@ commands:
   run         build, then boot the image headless in QEMU (serial on stdio; Ctrl-C or Ctrl-A X quits)
   test        host unit tests: `cargo test` for every workspace member except the kernel
   qemu-test   build every kernel test executable, boot each headless in QEMU, report pass/fail
-  ci          the local gate: fmt check, clippy (-D warnings, per package), host tests, QEMU tests (debug, release,
-              and debug with x2APIC hidden), and a harness self-test that must fail; runs every stage, then prints a
+  ci          the local gate: fmt check, clippy (-D warnings, per package), host tests, a bare-metal build of
+              the no_std crates, loom model checks and miri for the lock-free crates, QEMU tests (debug, release, and
+              debug with x2APIC hidden), and a harness self-test that must fail; runs every stage, then prints a
               summary
 
 options:

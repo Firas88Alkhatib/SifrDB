@@ -11,7 +11,7 @@ Decisions: [docs/decisions/](docs/decisions/). Progress and next task: [docs/roa
 Status: the boot CPU comes up (UEFI, serial, ACPI/MADT, CPU map, LLFree frames, per-CPU slab heap, GDT/IDT/LAPIC, GS
 per-CPU data, TSC clock and LAPIC timer), then starts every AP (INIT-SIPI-SIPI trampoline, guarded stacks) and runs the same
 per-core init on each (core-ready barrier, `smp::run_on` cross-core calls, TSC warp check). M0 (workspace, xtask,
-test harness, `cargo xtask ci`) and M1 (1.1–1.3) are done; next: roadmap 2.1.
+test harness, `cargo xtask ci`), M1 (1.1–1.3) and 2.1 (`crates/ring`) are done; next: roadmap 2.2.
 
 ## How we work
 
@@ -41,10 +41,11 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
 
 ## Environment and toolchain
 
-- `rust-toolchain.toml` pins `nightly-2026-11-28` with `rust-src`, `llvm-tools-preview`, `rustfmt`, `clippy`.
+- `rust-toolchain.toml` pins `nightly-2026-11-28` with `rust-src`, `llvm-tools-preview`, `rustfmt`, `clippy`, `miri`.
   Kernel target: `x86_64-unknown-none`. Edition 2024.
 - Workspace: `kernel` (has `forced-target = "x86_64-unknown-none"`), `xtask` (host), `crates/*` (no_std logic crates,
-  host-tested; today `timeconv`). The kernel is a library
+  host-tested; today `timeconv` and `ring` (package `spsc-ring`: the bounded lock-free SPSC ring for cross-core
+  messages; loom models under `--cfg loom`). The kernel is a library
   (`kernel/src/lib.rs`, crate `sifrdb_kernel`: all modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
   (`kernel/src/main.rs`). Kernel tests: `#[test_case]` unit tests inside the module they test (run by the lib's test
   binary); expected-panic and other own-entry-point tests in `kernel/tests/*.rs` with `harness = false`. Panic
@@ -73,7 +74,7 @@ validator runs it, and a task is done only when it exits 0.
 | `cargo xtask e2e` | end-to-end tests (redis-cli, crash/restart) |
 | `cargo xtask bench` | benchmarks against `bench/baseline.json` |
 | `cargo xtask fuzz` | cargo-fuzz targets |
-| `cargo xtask ci` | the gate: fmt check, clippy `-D warnings` (one run per package), host tests, QEMU tests (debug, `--release`, and debug with `--no-x2apic`), harness self-test (must fail); every stage runs, then a summary table; exit 1 if any failed |
+| `cargo xtask ci` | the gate: fmt check, clippy `-D warnings` (one run per package), host tests, `x86_64-unknown-none` build of the no_std crates, loom and miri (Stacked + Tree Borrows, many seeds) for the lock-free crates, QEMU tests (debug, `--release`, and debug with `--no-x2apic`), harness self-test (must fail); every stage runs, then a summary table; exit 1 if any failed |
 
 ## Code style
 
