@@ -19,6 +19,7 @@ pub mod drivers;
 mod acpi;
 mod cpu;
 mod memory;
+pub mod mesh;
 pub mod testing;
 pub mod time;
 
@@ -35,8 +36,9 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
 
 /// Brings up the boot CPU: serial, memory mapping, ACPI, the TSC clock, CPU map, frame allocator, heap and kernel stacks,
 /// per-CPU state (GDT/TSS, IDT, LAPIC, GS), the LAPIC timer calibration, then brings up every AP (the same per-core
-/// init, a "core ready" barrier and a TSC warp check). When it returns, every AP idles in `hlt` with interrupts on and
-/// serves cross-core calls (`run_on`), and interrupts are enabled on the boot CPU.
+/// init, a "core ready" barrier and a TSC warp check) and builds the ring mesh (`mesh`). When it returns, every AP idles
+/// in `hlt` with interrupts on and serves cross-core calls (`run_on`), every core can `mesh::send`/`poll`, and
+/// interrupts are enabled on the boot CPU.
 pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     drivers::serial::init();
     info!("SifrDB Kernel starting...");
@@ -55,6 +57,8 @@ pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     // Needs this core's LAPIC (IPIs), `busy_wait`, the stack allocator (`memory::init`) and the LAPIC timer frequency
     // (the APs use it and never recalibrate).
     cpu::smp::init()?;
+    // Needs every AP online (`run_on_all`): each core allocates its own inbound rings and handle set.
+    mesh::init()?;
 
     Ok(())
 }

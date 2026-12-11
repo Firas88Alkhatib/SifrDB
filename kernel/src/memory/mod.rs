@@ -4,6 +4,8 @@ use crate::memory::boot_frame_allocator::BootFrameAllocator;
 pub mod boot_frame_allocator;
 pub mod frame_allocator;
 mod heap_allocator;
+#[cfg(test)]
+pub(crate) use heap_allocator::phys_range as heap_phys_range;
 pub mod mapping;
 pub mod vmm;
 

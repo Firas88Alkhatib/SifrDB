@@ -91,6 +91,16 @@ impl LLFreeFrameAllocator {
         Some(PhysAddr::new(self.base_addr + frame.0 as u64 * Size4KiB::SIZE))
     }
 
+    /// Frees an order-`order` block from `allocate_order`.
+    ///
+    /// # Safety
+    /// `phys` must have been returned by `allocate_order(order)` and must no longer be in use.
+    #[cfg(test)]
+    pub unsafe fn deallocate_order(&self, phys: PhysAddr, order: usize) {
+        let index = frame_index(phys.as_u64(), self.base_addr);
+        self.inner.put(FrameId(index), self.request(order)).expect("LLFree rejected a frame free");
+    }
+
     /// Test helper: whether LLFree could hand out the 4 KiB frame at `phys` right now (it owns it and it is free).
     /// Frames outside LLFree's range or never handed to it (boot allocations) report `false`.
     ///

@@ -172,10 +172,50 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
     together) and the message type; no codegen/throughput benchmark yet (perf-analyst from M4). Carried from 1.3: the
     `run_on` request line also holds the caller-only `busy`/`poisoned` flags, which the target's scans read along with
     `seq`; split them off, or drop `run_on` from the hot paths once the rings carry the messages (2.2).
-- [ ] **2.2 Ring mesh**: a ring for every ordered pair of cores (N×N), set up in the kernel. Tests: cross-core
+- [x] **2.2 Ring mesh**: a ring for every ordered pair of cores (N×N), set up in the kernel. Tests: cross-core
   ping-pong, all-to-all message count.
   - Note from 2.1: each core keeps its `Producer`/`Consumer` handles in its own memory (they write their index and
     cached index on every operation), never in an array shared between cores.
+  - Done: `kernel/src/mesh/` (`spsc-ring` is now a kernel path dependency). `Message` is `repr(C, align(64))`, 64 bytes
+    (`kind: u32`, `flags: u32`, `tag: u64`, `payload: [u64; 6]`; the source is implied by the ring), `Copy`;
+    `RING_CAPACITY` 256, so a ring is 16 640 B and the mesh `N·(N−1)·(256 + 64·256)` B (195 KiB at 4 cores, 64 MiB at
+    64). `mesh::init` runs after `smp::init` in two `run_on_all` steps: (1) each core allocates its own handle set (one
+    128-byte-aligned heap allocation: header, `N−1` producers, `N−1` consumers, `N−1` staged producers) and its
+    inbound block (one LLFree `allocate_order` block on that core, so from its reservation; power-of-two: 64 KiB at
+    4 cores, 1 MiB at 64, 4 MiB for 128–253 cores, 8 MiB up to 256 (`MAX_CPUS`)), builds the rings with
+    `init_in_place`, splits them, keeps the consumers and stages the producers; (2) each core moves the producer for
+    each destination from that destination's staging area into its own set (every set is written only by its owner)
+    and stores the set's address in `PerCPU.mesh`. The hot path reads a never-rewritten `READY` flag (own 128-byte
+    line) and `PerCPU.mesh` with one GS-relative `mov`. `send(dst, msg) -> Result<(), SendError>` (`Full`,
+    `NoSuchCore` for self or ≥ N, `NotReady` before `init`; each hands the message back, `into_inner`);
+    `send_batch(dst, &[Message]) -> Result<usize, BatchError>` (`Ok(0)` for a full ring, `NoSuchCore`/`NotReady`);
+    never a panic. `poll(max, f)` starts at the ring after the last one it took messages from and takes one `consume`
+    batch per ring (one `head` publish), so every non-empty ring is served within `N−1` calls. Producers and consumers
+    are borrowed separately, so a `poll` callback may `send` (replies). `poll` marks its consumers busy in every
+    build: a nested `poll` panics in debug builds and returns 0 in release builds; and while a core is inside `poll`,
+    its `run_on` waits do not serve incoming calls (`mesh::polling_here`, checked in `call::Calls::wait`), so a call
+    can never nest a `poll` (a call chain back to the polling core waits until `poll` returns, i.e. times out). A
+    debug flag (`sending`) catches a `send` from a handler that interrupted a `send`. Tests: 22 `#[test_case]` in
+    `mesh/tests.rs` (layout and block order; topology: one distinct ring per ordered pair, consecutive in the
+    receiver's block, block LLFree-allocated and outside the heap, GS reaches each core's own set, sets share no
+    128-byte block with each other or a ring, each producer feeds exactly its pair's ring; error variants on the BSP
+    and every AP; ping-pong BSP↔AP and AP↔AP; all-to-all with per-pair sequence numbers; backpressure and
+    `send_batch` partial counts; round-robin order, one batch per ring and fairness on every core; replies and
+    forwards from `poll` callbacks, also through full rings; a 130-core-sized order-10 block; a call to a polling core
+    deferred until `poll` returns; two measurements) and `kernel/tests/mesh_reentry.rs` (before `init` every call is
+    refused with `NotReady`; a nested `poll` panics in debug builds and returns 0 in release builds).
+    Measured, CPU 1 ↔ CPU 2 (receiver checks every message): KVM release ping-pong median 90 ns, p99 130 ns, ~208 M
+    msgs/s one-way in batches of 32; KVM debug ~270 ns median, ~76 M msgs/s; TCG ~3.5 µs, ~4 M msgs/s (vCPUs are not
+    pinned under WSL2, so these vary).
+  - Follow-ups: the APs' idle loop (`call::serve`) does not poll the mesh and nothing wakes a sleeping receiver: the
+    reactor (2.3) polls and decides on a wakeup IPI; the power-of-two inbound block wastes up to half (16 KiB of
+    64 KiB at 4 cores, ~2 MiB of 4 MiB from 128 cores): free the tail frames or split into 2 MiB chunks; handle sets
+    come from the shared heap (core-local only by slab, not NUMA): move to per-core arenas (3.2/7.1); an idle `poll`
+    loads every inbound `tail` (`N−1` lines, shared while idle; a summary bitmap could cut that at high core counts);
+    a `run_on` chain from a `poll` callback back to the polling core now times out (and poisons that slot) instead of
+    running: the reactor (2.3) should make cross-core requests asynchronous over the mesh rather than `run_on`; still
+    open from 1.3/2.1: the `run_on` request line holds the caller-only `busy`/`poisoned` flags next to `seq` (`run_on`
+    is now off the message path, so this only costs control calls).
 - [ ] **2.3 Reactor**: a polling run loop per core and a minimal async executor (no hot-path allocation). Tests: task
   wake/poll order, cross-core request/response future.
 

@@ -13,6 +13,7 @@ dependencies = [
  "llfree",
  "raw-cpuid 11.6.0",
  "spin",
+ "spsc-ring",
  "timeconv",
  "uart_16550",
  "x2apic",

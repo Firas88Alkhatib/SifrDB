@@ -41,7 +41,7 @@ identity map of the trampoline page) and calls Rust on the AP's own guarded stac
 "core ready" barrier over per-AP status words (`Ready` / `Failed(message)`), and a TSC warp check across all cores.
 Ready APs sleep in `hlt` with interrupts on and run cross-core calls (`smp::call::run_on` / `run_on_all`: a
 two-cache-line slot per (target, caller) pair, no lock or allocation, a wakeup IPI on `CALL_VECTOR`; a waiting AP
-keeps serving, so mutual calls complete), used by bring-up and tests until the SPSC rings (M2) exist.
+keeps serving, so mutual calls complete), for bring-up, control and tests; messages go over the ring mesh (below).
 
 The clock (`kernel/src/time/`, arithmetic in `crates/timeconv`): the TSC is the time base. Its frequency comes from the
 hypervisor leaf 0x40000010 (only for KVM, VMware and QEMU/TCG signatures), else CPUID 0x15, else a calibration against
@@ -72,6 +72,22 @@ operation for `k` items reads the other side's line only when the cache shows fe
 (`push_slice`, `push_iter`, `pop_slice`, `pop_batch`, `consume`) reload at most once and publish the index once. Each
 core keeps its handles in its own memory. Release stores of an index pair with the other side's Acquire loads (crate docs). Checked with unit tests,
 proptest against a `VecDeque`, loom (exhaustive) and miri.
+
+The ring mesh (`kernel/src/mesh/`, roadmap 2.2): one `Ring<Message, 256>` for every ordered pair of cores, built by
+`mesh::init` after `smp::init`. `Message` is one 64-byte line (`kind`, `flags`, `tag`, six `u64` of payload; the
+source is the ring it came on). A receiving core's `N − 1` inbound rings are one power-of-two block from LLFree (64 KiB at 4 cores, 1 MiB at 64, 4 MiB for 128–253 cores, 8 MiB up to 256; not the
+heap), allocated by that core (its LLFree reservation, so core-local memory); total `N · (N − 1) · (256 + 64 · 256)`
+bytes (≈ 195 KiB at 4 cores, ≈ 64 MiB at 64). Each core's `N − 1` producers and `N − 1` consumers live in a
+128-byte-aligned handle set it allocated itself and reaches through `PerCPU.mesh` (one GS-relative load); producers are
+staged by the receiver at setup and moved into the sender's own set, so each set is only written by its owner.
+`mesh::send(dst, msg) -> Result<(), SendError>` (`Full` / `NoSuchCore` / `NotReady`, message handed back),
+`send_batch(dst, &[Message]) -> Result<usize, BatchError>` and `poll(max, |src, msg|)` (round-robin over the inbound
+rings from the one after the last served, one index publish per ring batch, so a flooding source can't starve another)
+take no lock and allocate nothing; they are not reentrant and not for interrupt handlers, but a `poll` callback may
+`send`. A nested `poll` panics in debug builds and returns 0 in release, and a core inside `poll` does not serve
+`run_on` calls while it waits, so no call can nest a `poll`. `run_on` stays for boot and control. Measured (KVM,
+4 vCPUs, two APs, release): round trip median 90 ns / p99 130 ns and ~208 M msgs/s one-way in batches of 32 (debug
+~270 ns, ~76 M msgs/s).
 
 ### Drivers
 PCIe through ECAM (ACPI MCFG). NVMe with an I/O queue pair per core, and modern virtio-net with a queue pair per core.

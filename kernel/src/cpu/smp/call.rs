@@ -206,9 +206,12 @@ impl Calls {
     }
 
     /// Spins until call `seq` in `slot` is done or `timeout_ticks` after `start`. A serving caller (`me` online) keeps
-    /// running calls to itself meanwhile, so mutual and nested calls between APs complete.
+    /// running calls to itself meanwhile, so mutual and nested calls between APs complete; except inside a mesh `poll`
+    /// callback, where calls to this core wait until `poll` returns.
     fn wait(&self, slot: &Slot, seq: u64, me: usize, start: u64, timeout_ticks: u64) -> Option<u64> {
-        let serving = self.cores[me].online.load(Ordering::Relaxed);
+        // Inside a mesh `poll` callback this core must not run calls: one could `poll` again (mesh module docs). They
+        // stay pending and run once `poll` has returned.
+        let serving = self.cores[me].online.load(Ordering::Relaxed) && !crate::mesh::polling_here();
         // Calls served here run with the caller's interrupt flag; `serve` runs calls with interrupts on, and a call
         // that turned them off must not wait on another core (nested calls would run without interrupts).
         debug_assert!(!serving || interrupts::are_enabled(), "a serving core waits on a call with interrupts off");

@@ -72,8 +72,21 @@ pub fn init_slap_bool(bfa: &mut BootFrameAllocator) -> Result<(), &'static str> 
     Ok(())
 }
 
+/// Start of the heap's physical range (`HEAP_SIZE` bytes; tests check other allocations stay out of it).
+#[cfg(test)]
+static HEAP_PHYS: Once<u64> = Once::new();
+
+/// The heap's physical byte range `[start, end)`.
+#[cfg(test)]
+pub fn phys_range() -> (u64, u64) {
+    let start = *HEAP_PHYS.get().expect("heap not initialized");
+    (start, start + HEAP_SIZE as u64)
+}
+
 pub fn init() -> Result<(), &'static str> {
     let heap_phys = get_frame_allocator().allocate_order(HEAP_ORDER).ok_or("Failed to allocate heap memory")?;
+    #[cfg(test)]
+    HEAP_PHYS.call_once(|| heap_phys.as_u64());
 
     // SAFETY: the range was removed from a Usable region, so the heap owns it exclusively and forever,
     // and it is mapped through the physical-memory offset mapping.

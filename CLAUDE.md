@@ -11,7 +11,8 @@ Decisions: [docs/decisions/](docs/decisions/). Progress and next task: [docs/roa
 Status: the boot CPU comes up (UEFI, serial, ACPI/MADT, CPU map, LLFree frames, per-CPU slab heap, GDT/IDT/LAPIC, GS
 per-CPU data, TSC clock and LAPIC timer), then starts every AP (INIT-SIPI-SIPI trampoline, guarded stacks) and runs the same
 per-core init on each (core-ready barrier, `smp::run_on` cross-core calls, TSC warp check). M0 (workspace, xtask,
-test harness, `cargo xtask ci`), M1 (1.1–1.3) and 2.1 (`crates/ring`) are done; next: roadmap 2.2.
+test harness, `cargo xtask ci`), M1 (1.1–1.3), 2.1 (`crates/ring`) and 2.2 (ring mesh, `kernel/src/mesh/`: `send`/`send_batch`/`poll` between cores) are
+done; next: roadmap 2.3.
 
 ## How we work
 

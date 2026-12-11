@@ -1,7 +1,9 @@
 use alloc::boxed::Box;
-#[cfg(debug_assertions)]
-use core::cell::Cell;
-use core::{cell::UnsafeCell, mem::offset_of, sync::atomic::AtomicU64};
+use core::{
+    cell::{Cell, UnsafeCell},
+    mem::offset_of,
+    sync::atomic::AtomicU64,
+};
 
 use x86_64::{
     VirtAddr,
@@ -38,6 +40,9 @@ pub struct PerCPU {
     /// Debug builds: set while `with_local_apic` lends out `lapic`, to catch re-entry.
     #[cfg(debug_assertions)]
     lapic_borrowed: Cell<bool>,
+    /// This core's ring-mesh handle set (`mesh`), null until `mesh::init` hands it over. Set once, by this core, during
+    /// `mesh::init`; read by `mesh::send`/`poll` with one GS-relative load (`offset_of!`).
+    pub(crate) mesh: Cell<*const crate::mesh::LocalMesh>,
 }
 
 // The GS-relative accesses (`get_cpu_id`, `lapic::current_regs`, the timer handler) hard-code these layouts.
@@ -45,6 +50,7 @@ const _: () = assert!(offset_of!(PerCPU, id) == 0);
 const _: () = assert!(offset_of!(PerCPU, lapic_regs) == 8);
 const _: () = assert!(offset_of!(PerCPU, timer_interrupts) % 8 == 0);
 const _: () = assert!(offset_of!(PerCPU, call_ipis) % 8 == 0);
+const _: () = assert!(offset_of!(PerCPU, mesh) % 8 == 0 && size_of::<Cell<*const crate::mesh::LocalMesh>>() == 8);
 
 /// Brings up this core's per-CPU state: IDT, LAPIC (mode decided here, once), GDT/TSS, GS; enables interrupts.
 ///
@@ -78,6 +84,7 @@ pub fn per_cpu_init() -> Result<(), &'static str> {
         lapic: UnsafeCell::new(lapic),
         #[cfg(debug_assertions)]
         lapic_borrowed: Cell::new(false),
+        mesh: Cell::new(core::ptr::null()),
     }));
     set_gs_base(VirtAddr::from_ptr(static_per_cpu));
 
