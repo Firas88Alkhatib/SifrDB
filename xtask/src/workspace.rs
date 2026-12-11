@@ -8,18 +8,37 @@ use std::{
 
 use serde_json::Value;
 
-use crate::{Result, workspace_root};
+use crate::{Result, output::Log, workspace_root};
 
 /// A `cargo` command run from the workspace root. Uses `CARGO` (set under `cargo xtask`, it points at the toolchain's
 /// cargo) and falls back to `cargo` on `PATH`.
+///
+/// Drops the per-package variables `cargo run` set for xtask itself (`CARGO_PKG_NAME=xtask`, `CARGO_MANIFEST_DIR`, ...):
+/// build scripts such as `ring`'s declare `rerun-if-env-changed` on them, so inheriting xtask's values made every
+/// `cargo xtask ...` rebuild `ring` and `rustls` (and xtask) after `ci` had built them without them.
 pub fn cargo() -> Command {
     let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cmd.current_dir(workspace_root());
+    for (key, _) in env::vars_os() {
+        if key.to_str().is_some_and(is_package_var) {
+            cmd.env_remove(key);
+        }
+    }
     cmd
 }
 
-/// Runs `cmd` with inherited stdio. `Ok(false)` if it ran and failed; `Err` if it could not be started.
-pub fn run_status(cmd: &mut Command) -> Result<bool> {
+/// Whether `name` is one of the variables Cargo sets for the package it runs (not configuration such as `CARGO`,
+/// `CARGO_HOME` or `CARGO_TARGET_DIR`).
+fn is_package_var(name: &str) -> bool {
+    name.starts_with("CARGO_PKG_")
+        || name.starts_with("CARGO_MANIFEST_")
+        || matches!(name, "CARGO_CRATE_NAME" | "CARGO_BIN_NAME" | "CARGO_PRIMARY_PACKAGE")
+}
+
+/// Runs `cmd` with its stdout and stderr going to `log`. `Ok(false)` if it ran and failed; `Err` if it could not be
+/// started.
+pub fn run_status(cmd: &mut Command, log: &Log) -> Result<bool> {
+    cmd.stdout(log.stdio()?).stderr(log.stdio()?);
     let status = cmd.status().map_err(|e| format!("running {:?}: {e}", cmd.get_program()))?;
     Ok(status.success())
 }
@@ -118,6 +137,22 @@ mod tests {
         "workspace_root": "/w",
         "version": 1
     }"#;
+
+    #[test]
+    fn package_vars_from_cargo_run_are_not_passed_on() {
+        for var in [
+            "CARGO_PKG_NAME",
+            "CARGO_PKG_VERSION_MAJOR",
+            "CARGO_MANIFEST_DIR",
+            "CARGO_MANIFEST_PATH",
+            "CARGO_CRATE_NAME",
+        ] {
+            assert!(is_package_var(var), "{var}");
+        }
+        for var in ["CARGO", "CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS", "RUSTFLAGS", "PATH"] {
+            assert!(!is_package_var(var), "{var}");
+        }
+    }
 
     #[test]
     fn splits_kernel_from_host_members() {

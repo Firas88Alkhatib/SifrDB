@@ -1,0 +1,55 @@
+# Review checklist
+
+What code reviews of SifrDB keep finding. `kernel-implementer` and `test-engineer` read this before starting a task, so
+these issues are fixed before review instead of after it. Add an item when a review finds a new kind of issue twice.
+
+## Soundness
+- No `&mut` that can alias: interrupt handlers on the same core, a callback that re-enters, a core that serves
+  `smp::run_on` calls while it waits. List every path back into the function and block or test each one.
+- Every `unsafe` block has a `// SAFETY:` comment whose invariant actually holds on every path, including error and
+  timeout paths (freed memory another core may still read after a timeout: leak it instead).
+- Cross-core data: say which `Release` pairs with which `Acquire`, and test it (loom for `crates/*`, mutation checks in
+  the kernel). x2APIC WRMSR needs `mfence; lfence` before it.
+- Readiness flags: publish everything a flag promises (e.g. "online for calls") before the flag that others wait on.
+- Partial failure in a multi-step operation releases what it already took (slots, frames, claims).
+- Code that only works on one core, or by coincidence (a selector value that happens to match, a dependency feature
+  that is off), gets a compile-time or runtime assertion.
+
+## API
+- Errors that need different handling get different variants: "retry later" (full, busy) is not "caller bug" (no such
+  core, not ready). No overloaded `0` or `None`.
+- Bounds and limits (`MAX_CPUS`, capacities) are checked once at init with an error, not reported as a misleading
+  runtime error later.
+
+## Hot path
+- No allocation, no locks, no false sharing: check the actual layout (offsets, alignment) with a test, not only the
+  intent. A 64-byte item must start on a 64-byte boundary.
+- No needless reads of another core's cache line (e.g. refresh a cached index only when the cache can't satisfy the
+  request, clamped to capacity).
+- Make bounds visible to LLVM (`min(N)`, masks) so the hot path has no panic branch.
+
+## Tests
+- Non-vacuous: assert loops ran, that ≥ 2 cores took part (QEMU runs `-smp 4`), and that a fault fired at the expected
+  address.
+- Concurrency tests make cores collide on purpose (barrier before each phase) and are heavy enough to fail without the
+  lock or ordering they test; prove it once by removing it.
+- Error, timeout and "not ready / before init" paths have tests. Permanent state in a shared test binary (poisoned
+  slots) is isolated and documented.
+- Timing bounds come from measurement under KVM and TCG; measurements are logged, not asserted tightly.
+
+## Gates and tooling
+- A gate stage positively confirms the work was done (test counts, "N passed, 0 filtered"), not only an exit status:
+  a skipped or filtered-out run must not pass silently.
+- Cached build outputs are reused only on an exact identity match with their inputs (stamp or hash), never on mtime
+  ordering: concurrent runs rewrite inputs while others read them.
+- Concurrent runs (two agents, parallel stages) never share writable files: per-run names for logs, OVMF vars, temp
+  images.
+
+## Docs and hygiene
+- Roadmap "Done" notes: test counts and measured numbers match the code at commit time; no stale follow-ups (remove
+  ones the task finished).
+- Comments match the code (wording like "higher-half", preemption bounds, which side writes what).
+- Lines ≤ 120 columns in code and docs.
+- Test-only hooks are `#[cfg(test)]` and listed in the report; don't widen module visibility for a test (re-export the
+  hook under `cfg(test)` instead).
+- New dependency or feature flag: named in the task plan and approved by the author; say why in `Cargo.toml`.

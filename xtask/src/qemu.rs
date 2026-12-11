@@ -4,8 +4,13 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, OpenOptions},
+    io::Read,
     path::{Path, PathBuf},
     process::{self, Command, ExitCode, ExitStatus, Stdio},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -54,7 +59,7 @@ pub struct QemuOptions {
 /// Boots `image` with serial (and the QEMU monitor, multiplexed) on stdio. Success when the user quits (exit 0) or the
 /// kernel reports success.
 pub fn run(image: &Path, opts: QemuOptions) -> Result<ExitCode> {
-    let mut vm = Vm::new(image, opts)?;
+    let mut vm = Vm::new(image, opts, None)?;
     let status = vm.command.status().map_err(|e| format!("running qemu-system-x86_64: {e}"))?;
     Ok(match Outcome::from_status(status) {
         Outcome::Success | Outcome::NoReport(Some(0)) => ExitCode::SUCCESS,
@@ -69,14 +74,54 @@ pub fn run(image: &Path, opts: QemuOptions) -> Result<ExitCode> {
     })
 }
 
-/// Boots `image` headless with no stdin, killing QEMU if it runs longer than `timeout`.
-pub fn run_test(image: &Path, opts: QemuOptions, timeout: Duration) -> Result<TestRun> {
-    let mut vm = Vm::new(image, opts)?;
-    let mut child = vm.command.stdin(Stdio::null()).spawn().map_err(|e| format!("running qemu-system-x86_64: {e}"))?;
+/// fw_cfg file that carries `qemu-test --filter` to the kernel (`kernel/src/testing.rs`, `TEST_FILTER_FILE`).
+pub const TEST_FILTER_FW_CFG: &str = "opt/sifrdb/test-filter";
+
+/// fw_cfg file passed to every test run, telling the kernel whether a filter was passed (`TEST_PROBE_FILE`).
+pub const TEST_PROBE_FW_CFG: &str = "opt/sifrdb/test-probe";
+
+/// The probe's contents; the comma checks QEMU's `,,` escaping end to end.
+fn probe_value(filtered: bool) -> &'static str {
+    if filtered { "sifrdb,probe;filter=1" } else { "sifrdb,probe;filter=0" }
+}
+
+/// A finished (or killed) headless test run and everything QEMU printed: the guest's serial output, then QEMU's own
+/// stderr (warnings, errors).
+pub struct TestOutput {
+    pub run: TestRun,
+    pub output: Vec<u8>,
+}
+
+/// Boots `image` headless with no stdin, killing QEMU if it runs longer than `timeout`. `filter`, if any, is passed to
+/// the kernel's test runner through fw_cfg. QEMU's stdout and stderr are captured (not printed), so concurrent runs
+/// don't interleave their output.
+pub fn run_test(image: &Path, opts: QemuOptions, filter: Option<&str>, timeout: Duration) -> Result<TestOutput> {
+    let mut vm = Vm::new(image, opts, Some(TestArgs { filter }))?;
+    let mut child = vm
+        .command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("running qemu-system-x86_64: {e}"))?;
+    // Drained by threads while QEMU runs, so a full pipe never blocks the guest's serial output. They end when QEMU
+    // exits (or is killed) and the pipes close.
+    let stdout = child.stdout.take().map(drain);
+    let stderr = child.stderr.take().map(drain);
+    let collect = |stdout: Option<thread::JoinHandle<Vec<u8>>>, stderr: Option<thread::JoinHandle<Vec<u8>>>| {
+        let mut output = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
+        output.extend(stderr.and_then(|h| h.join().ok()).unwrap_or_default());
+        output
+    };
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(TestRun::Finished(Outcome::from_status(status))),
+            Ok(Some(status)) => {
+                return Ok(TestOutput {
+                    run: TestRun::Finished(Outcome::from_status(status)),
+                    output: collect(stdout, stderr),
+                });
+            }
             Ok(None) => {}
             Err(e) => {
                 // Don't leave an unsupervised QEMU behind.
@@ -89,10 +134,38 @@ pub fn run_test(image: &Path, opts: QemuOptions, timeout: Duration) -> Result<Te
             // QEMU may exit on its own between `try_wait` and `kill`; then `kill` fails harmlessly.
             let _ = child.kill();
             child.wait().map_err(|e| format!("waiting for killed QEMU: {e}"))?;
-            return Ok(TestRun::TimedOut);
+            return Ok(TestOutput { run: TestRun::TimedOut, output: collect(stdout, stderr) });
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Reads `pipe` to its end on a new thread.
+fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        // A read error ends the capture early; what was read so far is kept.
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })
+}
+
+/// OVMF's code and variable-store templates, fetched once per xtask process: the first call downloads OVMF if it is not
+/// cached (needs network). Concurrent runs wait for that one fetch instead of each unpacking into the same directory.
+fn ovmf() -> Result<&'static (PathBuf, PathBuf)> {
+    static OVMF: OnceLock<std::result::Result<(PathBuf, PathBuf), String>> = OnceLock::new();
+    let fetched = OVMF.get_or_init(|| {
+        let ovmf =
+            Prebuilt::fetch(Source::LATEST, target_dir().join("ovmf")).map_err(|e| format!("fetching OVMF: {e}"))?;
+        Ok((ovmf.get_file(Arch::X64, FileType::Code), ovmf.get_file(Arch::X64, FileType::Vars)))
+    });
+    fetched.as_ref().map_err(|e| e.clone().into())
+}
+
+/// What a test run passes to the kernel through fw_cfg.
+#[derive(Clone, Copy)]
+struct TestArgs<'a> {
+    filter: Option<&'a str>,
 }
 
 /// A QEMU command line plus this run's private OVMF variable store, deleted when the run is over (drop).
@@ -102,16 +175,14 @@ struct Vm {
 }
 
 impl Vm {
-    fn new(image: &Path, opts: QemuOptions) -> Result<Vm> {
-        // The first run downloads OVMF (needs network); later runs use the cached copy.
-        let ovmf =
-            Prebuilt::fetch(Source::LATEST, target_dir().join("ovmf")).map_err(|e| format!("fetching OVMF: {e}"))?;
-        let code = ovmf.get_file(Arch::X64, FileType::Code);
+    /// `test`: a test run (gets the probe and, if any, the filter through fw_cfg); `None` for `run`.
+    fn new(image: &Path, opts: QemuOptions, test: Option<TestArgs>) -> Result<Vm> {
+        let (code, vars_template) = ovmf()?;
         // OVMF writes to its variable store, so each run gets a fresh, writable copy of its own (see `vars_path`).
         remove_stale_vars(image);
-        let vars = vars_path(image, process::id());
-        fs::copy(ovmf.get_file(Arch::X64, FileType::Vars), &vars)
-            .map_err(|e| format!("copying OVMF vars to {}: {e}", vars.display()))?;
+        static RUNS: AtomicU32 = AtomicU32::new(0);
+        let vars = vars_path(image, process::id(), RUNS.fetch_add(1, Ordering::Relaxed));
+        fs::copy(vars_template, &vars).map_err(|e| format!("copying OVMF vars to {}: {e}", vars.display()))?;
         // Owns `vars` from here on, so an early return below still deletes it.
         let mut vm = Vm { command: Command::new("qemu-system-x86_64"), vars };
 
@@ -120,7 +191,13 @@ impl Vm {
         if accel == Accel::Tcg && forced.is_none() {
             eprintln!("xtask: /dev/kvm is not usable, falling back to TCG (slow)");
         }
-        vm.command.args(qemu_args(accel, opts, &code, &vm.vars, image));
+        vm.command.args(qemu_args(accel, opts, code, &vm.vars, image));
+        if let Some(test) = test {
+            vm.command.args(fw_cfg_string_args(TEST_PROBE_FW_CFG, probe_value(test.filter.is_some())));
+            if let Some(filter) = test.filter {
+                vm.command.args(fw_cfg_string_args(TEST_FILTER_FW_CFG, filter));
+            }
+        }
         Ok(vm)
     }
 }
@@ -155,15 +232,22 @@ fn qemu_args(accel: Accel, opts: QemuOptions, ovmf_code: &Path, vars: &Path, ima
     args
 }
 
-/// `<image>.vars.<pid>.fd`: per image, so images in the same directory don't share one, and per xtask process, so two
-/// concurrent runs of the same image don't either (QEMU write-locks it). Deleted after the run.
-fn vars_path(image: &Path, pid: u32) -> PathBuf {
+/// `-fw_cfg name=<name>,string=<value>`: QEMU exposes `value` (no NUL added) as the fw_cfg file `name`. QEMU's option
+/// parser splits on `,`, so a comma in the value is written `,,`.
+pub fn fw_cfg_string_args(name: &str, value: &str) -> [String; 2] {
+    ["-fw_cfg".to_owned(), format!("name={name},string={}", value.replace(',', ",,"))]
+}
+
+/// `<image>.vars.<pid>-<run>.fd`: per image, so images in the same directory don't share one, per xtask process and per
+/// run within it, so concurrent runs of the same image (e.g. `ci`'s x2APIC and xAPIC runs, or two xtask processes)
+/// don't either (QEMU write-locks it). Deleted after the run.
+fn vars_path(image: &Path, pid: u32, run: u32) -> PathBuf {
     let mut name = OsString::from(image.as_os_str());
-    name.push(format!(".vars.{pid}.fd"));
+    name.push(format!(".vars.{pid}-{run}.fd"));
     PathBuf::from(name)
 }
 
-/// Deletes `<image>.vars.<pid>.fd` files whose xtask process is gone. Ctrl-C reaches xtask as well as QEMU, so xtask
+/// Deletes `<image>.vars.<pid>[-<run>].fd` files whose xtask process is gone. Ctrl-C reaches xtask as well as QEMU, so xtask
 /// can die before `Vm`'s drop deletes its file.
 fn remove_stale_vars(image: &Path) {
     let (Some(dir), Some(name)) = (image.parent(), image.file_name()) else { return };
@@ -176,10 +260,13 @@ fn remove_stale_vars(image: &Path) {
     }
 }
 
-/// The pid in `file` if it is `<image_name>.vars.<pid>.fd`.
+/// The pid in `file` if it is `<image_name>.vars.<pid>-<run>.fd` (or the older `<image_name>.vars.<pid>.fd`).
 fn stale_vars_pid(image_name: &std::ffi::OsStr, file: &std::ffi::OsStr) -> Option<u32> {
-    let rest = file.to_str()?.strip_prefix(image_name.to_str()?)?.strip_prefix(".vars.")?;
-    rest.strip_suffix(".fd")?.parse().ok()
+    let rest = file.to_str()?.strip_prefix(image_name.to_str()?)?.strip_prefix(".vars.")?.strip_suffix(".fd")?;
+    match rest.split_once('-') {
+        Some((pid, run)) => run.parse::<u32>().ok().and(pid.parse().ok()),
+        None => rest.parse().ok(),
+    }
 }
 
 /// Environment variable that forces the accelerator: `kvm` or `tcg` (e.g. to check the kernel's TCG fallbacks on a
@@ -305,6 +392,9 @@ mod tests {
         use std::ffi::OsStr;
         let img = OsStr::new("k-abc.img");
         assert_eq!(stale_vars_pid(img, OsStr::new("k-abc.img.vars.42.fd")), Some(42));
+        assert_eq!(stale_vars_pid(img, OsStr::new("k-abc.img.vars.42-3.fd")), Some(42));
+        assert_eq!(stale_vars_pid(img, OsStr::new("k-abc.img.vars.42-.fd")), None);
+        assert_eq!(stale_vars_pid(img, OsStr::new("k-abc.img.vars.-3.fd")), None);
         assert_eq!(stale_vars_pid(img, OsStr::new("k-abc.img")), None);
         assert_eq!(stale_vars_pid(img, OsStr::new("k-abc.img.vars.fd")), None);
         assert_eq!(stale_vars_pid(img, OsStr::new("k-abc.img.vars.x.fd")), None);
@@ -312,7 +402,42 @@ mod tests {
     }
 
     #[test]
-    fn vars_file_is_per_image_and_process() {
-        assert_eq!(vars_path(Path::new("/t/deps/k-abc.img"), 42), Path::new("/t/deps/k-abc.img.vars.42.fd"));
+    fn vars_file_is_per_image_process_and_run() {
+        assert_eq!(vars_path(Path::new("/t/deps/k-abc.img"), 42, 7), Path::new("/t/deps/k-abc.img.vars.42-7.fd"));
+        assert_ne!(vars_path(Path::new("/i"), 1, 0), vars_path(Path::new("/i"), 1, 1));
+    }
+
+    #[test]
+    fn fw_cfg_filter_is_a_string_file_with_commas_escaped() {
+        assert_eq!(
+            fw_cfg_string_args(TEST_FILTER_FW_CFG, "time::tests"),
+            ["-fw_cfg", "name=opt/sifrdb/test-filter,string=time::tests"]
+        );
+        assert_eq!(fw_cfg_string_args("opt/x", "a,b,,c")[1], "name=opt/x,string=a,,b,,,,c");
+        // QEMU warns about fw_cfg names outside `opt/`, and limits them to 55 bytes plus a NUL.
+        for name in [TEST_FILTER_FW_CFG, TEST_PROBE_FW_CFG] {
+            assert!(name.starts_with("opt/") && name.len() <= 55, "{name}");
+        }
+        assert_eq!(
+            fw_cfg_string_args(TEST_PROBE_FW_CFG, probe_value(true))[1],
+            "name=opt/sifrdb/test-probe,string=sifrdb,,probe;filter=1"
+        );
+        assert_eq!(probe_value(false), "sifrdb,probe;filter=0");
+    }
+
+    /// The kernel side (`kernel/src/testing.rs`) has its own copies of the fw_cfg names, the probe values and the
+    /// filter length limit; they must agree with xtask's.
+    #[test]
+    fn kernel_constants_match() {
+        let testing = fs::read_to_string(crate::workspace_root().join("kernel/src/testing.rs")).unwrap();
+        for line in [
+            format!("pub const TEST_FILTER_FILE: &str = \"{TEST_FILTER_FW_CFG}\";"),
+            format!("pub const TEST_PROBE_FILE: &str = \"{TEST_PROBE_FW_CFG}\";"),
+            format!("pub const MAX_FILTER_LEN: usize = {};", crate::qemu_test::MAX_FILTER_LEN),
+            format!("\"{}\" => false,", probe_value(false)),
+            format!("\"{}\" => true,", probe_value(true)),
+        ] {
+            assert!(testing.contains(&line), "kernel/src/testing.rs lacks `{line}`");
+        }
     }
 }

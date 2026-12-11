@@ -53,6 +53,20 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
     reports success is caught.
   - Make the kernel clippy-clean (10 existing warnings: unused vectors, `GDT` acronym, needless casts, ...), and fix
     the other small issues found in M0 (each listed in the commit). (`kernal_start` was renamed in 0.3.)
+- [x] **Tooling: faster validation loop** (2026-12-12, not a numbered task)
+  - `ci` runs loom and miri (its three runs at once, each with its own target dir) in the background from the start,
+    fmt/clippy/host-tests/no-std-build in order on the terminal, then a `kernel-builds` stage (debug, release,
+    self-test variants) and one pool of QEMU runs for the four QEMU stages (`SIFRDB_JOBS` CPUs, default all; 4 per VM).
+    Concurrent stages log to `target/xtask-logs/<stage>.log` and print one block each; the summary keeps a fixed order
+    and shows wall time. Warm: about 113 s before, about 21 s after.
+  - `cargo xtask check`: fmt, clippy, host tests, debug QEMU tests (about 6 s warm). `qemu-test` boots its VMs in
+    parallel and reuses up-to-date UEFI images.
+  - `qemu-test`/`check --filter <s>`: xtask passes `-fw_cfg name=opt/sifrdb/test-filter,string=<s>`; the runner
+    (`kernel/src/testing.rs`, reader in `kernel/src/drivers/fw_cfg.rs`) runs only tests whose full name contains `<s>`
+    and prints `test result: ok. N passed; M filtered out`. A `kernel/tests/*.rs` binary boots only if its name contains
+    `<s>`. A filter that matches no test anywhere fails.
+  - xtask no longer passes `cargo run`'s `CARGO_PKG_*`/`CARGO_MANIFEST_*` variables to its cargo children (they made
+    `ring`'s build script rerun, so every `cargo xtask` after a `ci` recompiled xtask's dependencies).
 
 ## M1 Time and SMP
 

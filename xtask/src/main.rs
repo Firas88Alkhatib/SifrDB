@@ -2,8 +2,10 @@
 
 mod ci;
 mod image;
+mod output;
 mod qemu;
 mod qemu_test;
+mod sched;
 mod workspace;
 
 use std::{env, path::PathBuf, process::ExitCode, time::Duration};
@@ -19,20 +21,27 @@ commands:
   build       build the kernel and its UEFI disk image
   run         build, then boot the image headless in QEMU (serial on stdio; Ctrl-C or Ctrl-A X quits)
   test        host unit tests: `cargo test` for every workspace member except the kernel
-  qemu-test   build every kernel test executable, boot each headless in QEMU, report pass/fail
+  qemu-test   build every kernel test executable, boot them headless in QEMU (several VMs at once; each run's output
+              is printed whole when it ends), report pass/fail per executable
+  check       the fast inner-loop gate: fmt check, clippy (as ci), host tests and the debug QEMU tests; prints a
+              summary
   ci          the local gate: fmt check, clippy (-D warnings, per package), host tests, a bare-metal build of
               the no_std crates, loom model checks and miri for the lock-free crates, QEMU tests (debug, release, and
-              debug with x2APIC hidden), and a harness self-test that must fail; runs every stage, then prints a
-              summary
+              debug with x2APIC hidden), and a harness self-test that must fail; runs every stage (loom, miri and the
+              QEMU stages concurrently, their logs in target/xtask-logs/), then prints a summary
 
 options:
   --release           build, run, qemu-test: optimized build
   --features <list>   build, run, qemu-test: kernel cargo features (comma-separated)
-  --timeout <secs>    qemu-test, ci: kill a QEMU test run after this many seconds (default 120)
+  --timeout <secs>    qemu-test, check, ci: kill a QEMU test run after this many seconds (default 120)
   --no-x2apic         run, qemu-test: hide x2APIC from the guest CPU (the kernel then uses xAPIC MMIO)
+  --filter <substr>   qemu-test, check: run only the kernel tests whose full name contains <substr> (e.g.
+                      `time::tests`), without rebuilding (passed through QEMU fw_cfg). A kernel/tests/*.rs executable
+                      runs only if its name (e.g. `page_fault`) contains <substr>. Fails if nothing matches.
 
 environment:
-  SIFRDB_ACCEL=kvm|tcg  force the QEMU accelerator (default: KVM if /dev/kvm is usable, else TCG)";
+  SIFRDB_ACCEL=kvm|tcg  force the QEMU accelerator (default: KVM if /dev/kvm is usable, else TCG)
+  SIFRDB_JOBS=<n>       host CPUs to plan for (default: all); test VMs at once = n / 4 (ci: (n - 4) / 4), at least 1";
 
 const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -55,7 +64,8 @@ enum Command {
     Build(BuildOptions),
     Run(BuildOptions, QemuOptions),
     Test,
-    QemuTest(BuildOptions, QemuOptions, Duration),
+    QemuTest(BuildOptions, QemuOptions, Option<String>, Duration),
+    Check(Option<String>, Duration),
     Ci(Duration),
     Help,
 }
@@ -87,11 +97,13 @@ fn execute(command: Command) -> Result<ExitCode> {
             let image = image::build(&opts)?;
             qemu::run(&image, qemu_opts)
         }
-        Command::Test => Ok(exit_code(ci::host_tests(&workspace::members()?)?)),
-        Command::QemuTest(opts, qemu_opts, timeout) => {
-            Ok(exit_code(qemu_test::run(&opts, qemu_opts, timeout)?.passed()))
+        Command::Test => Ok(exit_code(ci::host_tests(&workspace::members()?, &output::Log::Terminal)?)),
+        Command::QemuTest(opts, qemu_opts, filter, timeout) => {
+            let workers = sched::vm_slots(sched::jobs()?, 0);
+            Ok(exit_code(qemu_test::run(&opts, qemu_opts, filter.as_deref(), timeout, workers)?.passed()))
         }
-        Command::Ci(timeout) => Ok(exit_code(ci::run(timeout))),
+        Command::Check(filter, timeout) => Ok(exit_code(ci::check_gate(filter.as_deref(), timeout, sched::jobs()?))),
+        Command::Ci(timeout) => Ok(exit_code(ci::run(timeout, sched::jobs()?))),
         Command::Help => {
             println!("{USAGE}");
             Ok(ExitCode::SUCCESS)
@@ -110,6 +122,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
     let mut opts = BuildOptions { profile: Profile::Debug, features: None };
     let mut timeout = None;
     let mut qemu_opts = QemuOptions::default();
+    let mut filter = None;
     let mut given = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -127,6 +140,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
                 timeout = Some(Duration::from_secs(secs));
             }
             "--no-x2apic" => qemu_opts.no_x2apic = true,
+            "--filter" => {
+                let value = args.next().ok_or_else(|| format!("`--filter` needs a value\n\n{USAGE}"))?;
+                qemu_test::check_filter(&value)?;
+                filter = Some(value);
+            }
             other => return Err(format!("unknown argument `{other}`\n\n{USAGE}").into()),
         }
         given.push(arg);
@@ -137,9 +155,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
         "run" => (Command::Run(opts, qemu_opts), &["--release", "--features", "--no-x2apic"]),
         "test" => (Command::Test, &[]),
         "qemu-test" => (
-            Command::QemuTest(opts, qemu_opts, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)),
-            &["--release", "--features", "--timeout", "--no-x2apic"],
+            Command::QemuTest(opts, qemu_opts, filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)),
+            &["--release", "--features", "--timeout", "--no-x2apic", "--filter"],
         ),
+        "check" => (Command::Check(filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout", "--filter"]),
         "ci" => (Command::Ci(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout"]),
         "help" | "-h" | "--help" => (Command::Help, &[]),
         other => return Err(format!("unknown command `{other}`\n\n{USAGE}").into()),
@@ -177,7 +196,11 @@ mod tests {
         assert_eq!(parse("build").unwrap(), Command::Build(DEBUG));
         assert_eq!(parse("run").unwrap(), Command::Run(DEBUG, QemuOptions::default()));
         assert_eq!(parse("test").unwrap(), Command::Test);
-        assert_eq!(parse("qemu-test").unwrap(), Command::QemuTest(DEBUG, QemuOptions::default(), DEFAULT_TEST_TIMEOUT));
+        assert_eq!(
+            parse("qemu-test").unwrap(),
+            Command::QemuTest(DEBUG, QemuOptions::default(), None, DEFAULT_TEST_TIMEOUT)
+        );
+        assert_eq!(parse("check").unwrap(), Command::Check(None, DEFAULT_TEST_TIMEOUT));
         assert_eq!(parse("ci").unwrap(), Command::Ci(DEFAULT_TEST_TIMEOUT));
         assert_eq!(parse("--help").unwrap(), Command::Help);
     }
@@ -187,11 +210,14 @@ mod tests {
         let opts = BuildOptions { profile: Profile::Release, features: Some("a,b".to_owned()) };
         assert_eq!(
             parse("qemu-test --release --features a,b --timeout 30").unwrap(),
-            Command::QemuTest(opts, QemuOptions::default(), Duration::from_secs(30))
+            Command::QemuTest(opts, QemuOptions::default(), None, Duration::from_secs(30))
         );
         let no_x2apic = QemuOptions { no_x2apic: true };
         assert_eq!(parse("run --no-x2apic").unwrap(), Command::Run(DEBUG, no_x2apic));
-        assert_eq!(parse("qemu-test --no-x2apic").unwrap(), Command::QemuTest(DEBUG, no_x2apic, DEFAULT_TEST_TIMEOUT));
+        assert_eq!(
+            parse("qemu-test --no-x2apic").unwrap(),
+            Command::QemuTest(DEBUG, no_x2apic, None, DEFAULT_TEST_TIMEOUT)
+        );
         assert_eq!(parse("ci --timeout 9").unwrap(), Command::Ci(Duration::from_secs(9)));
     }
 
@@ -203,6 +229,34 @@ mod tests {
         assert!(parse("test --release").is_err());
         assert!(parse("ci --no-x2apic").unwrap_err().contains("`--no-x2apic` does not apply to `ci`"));
         assert!(parse("build --no-x2apic").is_err());
+        assert!(parse("ci --filter x").unwrap_err().contains("`--filter` does not apply to `ci`"));
+        assert!(parse("run --filter x").unwrap_err().contains("`--filter` does not apply to `run`"));
+        assert!(parse("check --release").unwrap_err().contains("`--release` does not apply to `check`"));
+        assert!(parse("check --no-x2apic").is_err());
+        assert!(parse("check --features x").is_err());
+    }
+
+    #[test]
+    fn parses_filters() {
+        assert_eq!(
+            parse("qemu-test --filter time::tests --release").unwrap(),
+            Command::QemuTest(
+                BuildOptions { profile: Profile::Release, ..DEBUG },
+                QemuOptions::default(),
+                Some("time::tests".to_owned()),
+                DEFAULT_TEST_TIMEOUT
+            )
+        );
+        assert_eq!(
+            parse("check --timeout 9 --filter mesh").unwrap(),
+            Command::Check(Some("mesh".to_owned()), Duration::from_secs(9))
+        );
+        assert!(parse("qemu-test --filter").unwrap_err().contains("`--filter` needs a value"));
+        let too_long = format!("qemu-test --filter {}", "x".repeat(qemu_test::MAX_FILTER_LEN + 1));
+        assert!(parse(&too_long).unwrap_err().contains("at most"));
+        // An empty value can't come from `split_whitespace`; check it directly.
+        let empty = parse_args(["check", "--filter", ""].map(str::to_owned).into_iter()).unwrap_err().to_string();
+        assert!(empty.contains("non-empty"));
     }
 
     #[test]

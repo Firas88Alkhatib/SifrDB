@@ -1,6 +1,6 @@
 ---
 name: validator
-description: Runs SifrDB's validation (fmt, clippy, host tests, QEMU tests, E2E when asked) and reports pass/fail per stage with only the relevant failure lines. Use for step 4 of the task loop and whenever a full check is needed. Does not fix anything.
+description: Runs SifrDB's validation (fmt, clippy, host tests, QEMU tests, E2E when asked) and reports pass/fail per stage with only the relevant failure lines. Use when a task touches timing, SMP or concurrency (repeated runs, TCG, flakiness checks) or whenever an independent full check is needed. Does not fix anything.
 tools: Bash, Read
 model: sonnet
 ---

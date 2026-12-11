@@ -1,15 +1,36 @@
-//! `ci`: the local gate (ADR 0008). Runs every stage, even after a failure, then prints a summary table.
+//! `ci` (the local gate, ADR 0008) and `check` (the fast inner-loop gate). Both run every stage, even after a failure,
+//! then print a summary table in a fixed stage order.
+//!
+//! `ci` schedule:
+//! - From the start, in the background: `loom` (own target directory) and `miri` (its three runs at once, each with its
+//!   own target directory). They never wait for the main target directory's lock.
+//! - In the foreground, in order, output straight to the terminal: fmt, clippy, host-tests, no-std-build. They share the
+//!   main target directory (Cargo would serialize them on its lock anyway).
+//! - Then `kernel-builds` builds the three kernel test variants one after another (debug, release, debug with
+//!   `harness-selftest-fail`; xAPIC reuses the debug images), and every QEMU run of the four QEMU stages boots in one
+//!   pool, `sched::vm_slots` VMs at a time (each VM gets `-smp 4` worth of host CPUs), lib unit tests first.
+//!
+//! The background and kernel stages write to `target/xtask-logs/<stage>.log` (kept after the run, replaced by the next
+//! one) and are printed as one block each when they end (loom and miri not before the terminal stages are done): a
+//! line for a passing stage (plus the per-executable summary for QEMU stages), the log's tail for a failing one, so
+//! concurrent output never interleaves. One progress line is printed per QEMU run as it ends.
+//!
+//! `check` runs fmt, clippy, host-tests and the debug QEMU tests (in parallel VMs), all to the terminal.
 
 use std::{
     fmt::Write as _,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Condvar, Mutex},
+    thread,
     time::{Duration, Instant},
 };
 
 use crate::{
-    BuildOptions, Profile, Result,
+    BuildOptions, Profile, Result, image,
+    output::{self, Log},
     qemu::QemuOptions,
-    qemu_test, target_dir,
+    qemu_test::{self, Job},
+    sched, target_dir,
     workspace::{self, Members, cargo, run_status},
 };
 
@@ -27,6 +48,129 @@ const NO_STD_CRATES: &[&str] = &["spsc-ring", "timeconv"];
 /// The kernel's target triple.
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
 
+/// Lines of a failing concurrent stage's log printed (the whole log stays in `target/xtask-logs/`).
+const FAILED_LOG_TAIL: usize = 200;
+
+/// libtest threads for the loom models (`RUST_TEST_THREADS`). The run is dominated by one long model, so 4 threads
+/// take about as long as 24 (measured: 10.5 s vs 10.2 s alone), and leave the CPUs to the test VMs.
+const LOOM_TEST_THREADS: usize = 4;
+
+/// Host CPUs left to loom and miri while `ci` boots test VMs next to them: loom's test threads, one per concurrent
+/// miri run (miri interprets on one thread), and one for xtask and Cargo. The VMs' timing tests (TSC/PM-timer/LAPIC
+/// calibrations, the TSC warp check) then never compete with loom or miri for a CPU.
+const RESERVED_FOR_LOOM_AND_MIRI: usize = LOOM_TEST_THREADS + MIRI_RUNS + 1;
+
+/// Number of `miri_runs`.
+const MIRI_RUNS: usize = 3;
+
+/// The filter of `qemu-tests-filter`: selects the harness's own tests (`sifrdb_kernel::testing::...`), including the
+/// one that checks the filter arrived through fw_cfg.
+const CI_FILTER: &str = "testing::";
+
+/// A stage of `ci` or `check`. The order of `CI_STAGES` / `CHECK_STAGES` is the summary's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Fmt,
+    Clippy,
+    HostTests,
+    NoStdBuild,
+    Loom,
+    Miri,
+    KernelBuilds,
+    QemuTests,
+    QemuTestsFilter,
+    QemuTestsRelease,
+    QemuTestsXapic,
+    HarnessSelftest,
+}
+
+const CI_STAGES: [Stage; 12] = [
+    Stage::Fmt,
+    Stage::Clippy,
+    Stage::HostTests,
+    Stage::NoStdBuild,
+    Stage::Loom,
+    Stage::Miri,
+    Stage::KernelBuilds,
+    Stage::QemuTests,
+    Stage::QemuTestsFilter,
+    Stage::QemuTestsRelease,
+    Stage::QemuTestsXapic,
+    Stage::HarnessSelftest,
+];
+
+const CHECK_STAGES: [Stage; 4] = [Stage::Fmt, Stage::Clippy, Stage::HostTests, Stage::QemuTests];
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self {
+            Stage::Fmt => "fmt",
+            Stage::Clippy => "clippy",
+            Stage::HostTests => "host-tests",
+            Stage::NoStdBuild => "no-std-build",
+            Stage::Loom => "loom",
+            Stage::Miri => "miri",
+            Stage::KernelBuilds => "kernel-builds",
+            Stage::QemuTests => "qemu-tests",
+            Stage::QemuTestsFilter => "qemu-tests-filter",
+            Stage::QemuTestsRelease => "qemu-tests-release",
+            Stage::QemuTestsXapic => "qemu-tests-xapic",
+            Stage::HarnessSelftest => "harness-selftest",
+        }
+    }
+
+    /// For a QEMU stage: which kernel build it boots, with which VM options.
+    fn qemu(self) -> Option<(Build, QemuOptions)> {
+        let x2apic = QemuOptions::default();
+        match self {
+            Stage::QemuTests => Some((Build::Debug, x2apic)),
+            // The debug lib tests again, filtered: `--filter` end to end (fw_cfg, the runner's counts).
+            Stage::QemuTestsFilter => Some((Build::Debug, x2apic)),
+            Stage::QemuTestsRelease => Some((Build::Release, x2apic)),
+            // The same debug tests with x2APIC hidden, so the xAPIC (MMIO) LAPIC and IPI paths run too.
+            Stage::QemuTestsXapic => Some((Build::Debug, QemuOptions { no_x2apic: true })),
+            Stage::HarnessSelftest => Some((Build::Selftest, x2apic)),
+            _ => None,
+        }
+    }
+
+    /// The filter a QEMU stage boots its executables with.
+    fn filter(self) -> Option<&'static str> {
+        (self == Stage::QemuTestsFilter).then_some(CI_FILTER)
+    }
+}
+
+/// A kernel test build `ci` needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Build {
+    Debug,
+    Release,
+    Selftest,
+}
+
+/// Built in this order (each QEMU stage needs exactly one).
+const BUILDS: [Build; 3] = [Build::Debug, Build::Release, Build::Selftest];
+
+impl Build {
+    fn options(self) -> BuildOptions {
+        match self {
+            Build::Debug => BuildOptions { profile: Profile::Debug, features: None },
+            Build::Release => BuildOptions { profile: Profile::Release, features: None },
+            Build::Selftest => {
+                BuildOptions { profile: Profile::Debug, features: Some(HARNESS_SELFTEST_FEATURE.to_owned()) }
+            }
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Build::Debug => "debug",
+            Build::Release => "release",
+            Build::Selftest => HARNESS_SELFTEST_FEATURE,
+        }
+    }
+}
+
 /// A cargo command: its arguments and the environment variables it sets.
 #[derive(Debug, PartialEq, Eq)]
 struct CargoRun {
@@ -35,22 +179,13 @@ struct CargoRun {
 }
 
 impl CargoRun {
-    fn run(&self) -> Result<bool> {
+    fn run(&self, log: &Log) -> Result<bool> {
         let env: String = self.env.iter().map(|(k, v)| format!("{k}={v:?} ")).collect();
-        println!("xtask: {env}cargo {}", self.args.join(" "));
+        log.line(&format!("xtask: {env}cargo {}", self.args.join(" ")));
         let mut cmd = cargo();
         cmd.args(&self.args).envs(self.env.iter().map(|(k, v)| (k, v)));
-        run_status(&mut cmd)
+        run_status(&mut cmd, log)
     }
-}
-
-/// Runs every command, also after a failure; `Ok(true)` if all succeeded.
-fn run_all(runs: &[CargoRun]) -> Result<bool> {
-    let mut ok = true;
-    for run in runs {
-        ok &= run.run()?;
-    }
-    Ok(ok)
 }
 
 /// `-p <crate>` for each crate.
@@ -74,60 +209,358 @@ fn env_var(name: &str) -> Option<String> {
 /// `Err` carries a short reason shown under the summary table.
 type StageResult = std::result::Result<(), String>;
 
+#[derive(Debug)]
 struct StageReport {
     name: &'static str,
     result: StageResult,
     elapsed: Duration,
 }
 
-/// Runs every stage in order and prints the summary. Returns whether all stages passed.
-pub fn run(timeout: Duration) -> bool {
+/// Collects stage results from any thread, and hands them back in the declared stage order.
+struct Board {
+    stages: &'static [Stage],
+    reports: Mutex<Vec<Option<StageReport>>>,
+}
+
+impl Board {
+    fn new(stages: &'static [Stage]) -> Board {
+        Board { stages, reports: Mutex::new(stages.iter().map(|_| None).collect()) }
+    }
+
+    fn record(&self, stage: Stage, result: StageResult, elapsed: Duration) {
+        let i = self.stages.iter().position(|&s| s == stage).expect("recorded a stage that is not on the board");
+        let mut reports = self.reports.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(reports[i].is_none(), "stage {} recorded twice", stage.name());
+        reports[i] = Some(StageReport { name: stage.name(), result, elapsed });
+    }
+
+    /// Every stage's report in declared order; a stage that never recorded (a bug, or a panicked thread) fails.
+    fn into_reports(self) -> Vec<StageReport> {
+        let reports = self.reports.into_inner().unwrap_or_else(|p| p.into_inner());
+        reports
+            .into_iter()
+            .zip(self.stages)
+            .map(|(report, stage)| {
+                report.unwrap_or_else(|| StageReport {
+                    name: stage.name(),
+                    result: Err("did not run".to_owned()),
+                    elapsed: Duration::ZERO,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Runs a stage with its output on the terminal, and records it.
+fn sequential(gate: &str, board: &Board, stage: Stage, f: impl FnOnce(&Log) -> StageResult) {
+    println!("\n==> {gate}: {}", stage.name());
+    let start = Instant::now();
+    let result = guarded(|| f(&Log::Terminal));
+    board.record(stage, result, start.elapsed());
+}
+
+/// This run's log directory, `target/xtask-logs/<pid>/`: per process, so concurrent `ci` runs don't overwrite each
+/// other's logs.
+fn logs_dir() -> PathBuf {
+    target_dir().join("xtask-logs").join(std::process::id().to_string())
+}
+
+/// Where a concurrent stage's log goes: `<logs_dir>/<stage>.log`.
+fn log_path(stage: Stage) -> PathBuf {
+    logs_dir().join(format!("{}.log", stage.name()))
+}
+
+/// Deletes the log directories of `ci` runs whose process is gone (so the last run's logs stay until the next run).
+fn remove_stale_logs() {
+    let Ok(entries) = std::fs::read_dir(target_dir().join("xtask-logs")) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let stale = match name.to_str().and_then(|n| n.parse::<u32>().ok()) {
+            Some(pid) => !Path::new(&format!("/proc/{pid}")).exists(),
+            // Logs from before per-run directories (`<stage>.log` directly in xtask-logs/).
+            None => name.to_str().is_some_and(|n| n.ends_with(".log")),
+        };
+        if stale {
+            let path = entry.path();
+            let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        }
+    }
+}
+
+/// Runs `f`, turning a panic into a stage failure, so one broken stage can't stop the summary from printing.
+fn guarded(f: impl FnOnce() -> StageResult) -> StageResult {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|payload| {
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "(no message)".to_owned());
+        Err(format!("xtask panicked: {message}"))
+    })
+}
+
+/// The log file of a concurrent stage, or (if it cannot be created) the reason, recorded as the stage's failure.
+fn stage_log(board: &Board, stage: Stage) -> Option<Log> {
+    match Log::file(&log_path(stage)) {
+        Ok(log) => Some(log),
+        Err(e) => {
+            board.record(stage, Err(e.to_string()), Duration::ZERO);
+            None
+        }
+    }
+}
+
+/// Prints a finished concurrent stage as one block and records it. `brief` is shown for a passing stage.
+fn finish_captured(board: &Board, stage: Stage, log: &Log, result: StageResult, elapsed: Duration, brief: &str) {
+    print!("{}", captured_block(stage.name(), &result, elapsed, log, brief));
+    board.record(stage, result, elapsed);
+}
+
+/// A concurrent stage's block: a header line; for a passing stage, `brief`; for a failing one, the reason and the
+/// log's last `FAILED_LOG_TAIL` lines.
+fn captured_block(name: &str, result: &StageResult, elapsed: Duration, log: &Log, brief: &str) -> String {
+    let secs = elapsed.as_secs_f64();
+    let mut out = String::new();
+    match result {
+        Ok(()) => {
+            let _ = writeln!(out, "\n==> ci: {name}: ok ({secs:.1} s)");
+            out.push_str(brief.trim_start_matches('\n'));
+        }
+        Err(reason) => {
+            let _ = writeln!(out, "\n==> ci: {name}: FAILED ({secs:.1} s): {reason}");
+            if let Some((path, contents)) = log.contents() {
+                let text = String::from_utf8_lossy(&contents);
+                let (tail, cut) = output::tail(&text, FAILED_LOG_TAIL);
+                if cut > 0 {
+                    let _ = writeln!(out, "... ({cut} earlier lines in {})", path.display());
+                }
+                out.push_str(tail);
+                if !tail.ends_with('\n') {
+                    out.push('\n');
+                }
+                let _ = writeln!(out, "==> ci: {name}: end of log {}", path.display());
+            }
+        }
+    }
+    out
+}
+
+/// Runs a concurrent stage into its log file, then (once `print_after` is open) prints and records it.
+fn captured(board: &Board, stage: Stage, f: impl FnOnce(&Log) -> StageResult, print_after: &Latch) {
+    let Some(log) = stage_log(board, stage) else { return };
+    let start = Instant::now();
+    let result = guarded(|| f(&log));
+    let elapsed = start.elapsed();
+    print_after.wait();
+    finish_captured(board, stage, &log, result, elapsed, "");
+}
+
+/// `cargo xtask ci`: every stage (see the module docs), then the summary. Returns whether all stages passed. `jobs` is
+/// the CPU budget (`sched::jobs`).
+pub fn run(timeout: Duration, jobs: usize) -> bool {
+    let start = Instant::now();
+    let board = Board::new(&CI_STAGES);
     // Looked up once; if it fails, the stages that need it fail with the reason.
     let members = workspace::members().map_err(|e| e.to_string());
-    let debug = BuildOptions { profile: Profile::Debug, features: None };
-    let release = BuildOptions { profile: Profile::Release, features: None };
-    let selftest = BuildOptions { profile: Profile::Debug, features: Some(HARNESS_SELFTEST_FEATURE.to_owned()) };
+    remove_stale_logs();
+    println!("xtask: loom and miri run in the background from the start (logs in {})", logs_dir().display());
 
-    let x2apic = QemuOptions::default();
-    let xapic = QemuOptions { no_x2apic: true };
+    // loom and miri have their own target directories, so they don't wait for the main one's lock; they print once
+    // the terminal stages are done.
+    let terminal_done = Latch::default();
+    thread::scope(|s| {
+        s.spawn(|| captured(&board, Stage::Loom, loom_stage, &terminal_done));
+        s.spawn(|| captured(&board, Stage::Miri, miri_stage, &terminal_done));
+        {
+            // Opens the latch even if a stage panics, so the background threads can't wait forever.
+            let _open = terminal_done.opener();
+            sequential("ci", &board, Stage::Fmt, fmt_check);
+            sequential("ci", &board, Stage::Clippy, |log| clippy(members.as_ref()?, log));
+            sequential("ci", &board, Stage::HostTests, |log| {
+                check(host_tests(members.as_ref()?, log), "a host test failed")
+            });
+            sequential("ci", &board, Stage::NoStdBuild, |log| {
+                check(no_std_build(NO_STD_CRATES).run(log), "a no_std crate failed to build")
+            });
+            println!("\n==> ci: kernel-builds, then the QEMU stages ({} VMs at once)", vm_slots(jobs));
+        }
+        // A panic here leaves the remaining kernel stages unrecorded: the board reports them as failed.
+        if let Err(e) = guarded(|| {
+            kernel_stages(&board, timeout, vm_slots(jobs));
+            Ok(())
+        }) {
+            eprintln!("xtask: the kernel stages stopped: {e}");
+        }
+    });
 
-    type Stage<'a> = (&'static str, Box<dyn Fn() -> StageResult + 'a>);
-    let stages: [Stage; 10] = [
-        ("fmt", Box::new(fmt_check)),
-        ("clippy", Box::new(|| clippy(members.as_ref()?))),
-        ("host-tests", Box::new(|| check(host_tests(members.as_ref()?), "a host test failed"))),
-        ("no-std-build", Box::new(|| check(no_std_build(NO_STD_CRATES).run(), "a no_std crate failed to build"))),
-        ("loom", Box::new(loom_stage)),
-        (
-            "miri",
-            Box::new(|| {
-                check(
-                    run_all(&miri_runs(CONCURRENT_CRATES, env_var("MIRIFLAGS").as_deref())),
-                    "a test failed under miri",
-                )
-            }),
-        ),
-        ("qemu-tests", Box::new(|| qemu_tests(&debug, x2apic, timeout))),
-        ("qemu-tests-release", Box::new(|| qemu_tests(&release, x2apic, timeout))),
-        // The same debug tests with x2APIC hidden, so the xAPIC (MMIO) LAPIC and IPI paths run too.
-        ("qemu-tests-xapic", Box::new(|| qemu_tests(&debug, xapic, timeout))),
-        ("harness-selftest", Box::new(|| selftest_verdict(qemu_test::run(&selftest, x2apic, timeout)))),
-    ];
-
-    let mut reports = Vec::with_capacity(stages.len());
-    for (name, stage) in &stages {
-        println!("\n==> ci: {name}");
-        let start = Instant::now();
-        let result = stage();
-        reports.push(StageReport { name, result, elapsed: start.elapsed() });
-    }
-    print!("\n{}", format_summary(&reports));
+    let reports = board.into_reports();
+    print!("\n{}", format_summary("ci", &reports, start.elapsed()));
     reports.iter().all(|r| r.result.is_ok())
+}
+
+fn vm_slots(jobs: usize) -> usize {
+    sched::vm_slots(jobs, RESERVED_FOR_LOOM_AND_MIRI)
+}
+
+/// A one-way gate: `wait` blocks until it is opened.
+#[derive(Default)]
+struct Latch {
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Latch {
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        while !*open {
+            open = self.opened.wait(open).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    /// Opens the latch when dropped.
+    fn opener(&self) -> impl Drop + '_ {
+        struct Opener<'a>(&'a Latch);
+        impl Drop for Opener<'_> {
+            fn drop(&mut self) {
+                *self.0.open.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                self.0.opened.notify_all();
+            }
+        }
+        Opener(self)
+    }
+}
+
+/// `cargo xtask check`: fmt, clippy, host tests and the debug QEMU tests (`filter` applies to those), then the summary.
+pub fn check_gate(filter: Option<&str>, timeout: Duration, jobs: usize) -> bool {
+    let start = Instant::now();
+    let board = Board::new(&CHECK_STAGES);
+    let members = workspace::members().map_err(|e| e.to_string());
+
+    sequential("check", &board, Stage::Fmt, fmt_check);
+    sequential("check", &board, Stage::Clippy, |log| clippy(members.as_ref()?, log));
+    sequential("check", &board, Stage::HostTests, |log| {
+        check(host_tests(members.as_ref()?, log), "a host test failed")
+    });
+    sequential("check", &board, Stage::QemuTests, |_| {
+        let (build, qemu_opts) = Stage::QemuTests.qemu().expect("qemu-tests is a QEMU stage");
+        let report = qemu_test::run(&build.options(), qemu_opts, filter, timeout, sched::vm_slots(jobs, 0))
+            .map_err(|e| e.to_string())?;
+        qemu_verdict(&report)
+    });
+
+    let reports = board.into_reports();
+    print!("\n{}", format_summary("check", &reports, start.elapsed()));
+    reports.iter().all(|r| r.result.is_ok())
+}
+
+/// `kernel-builds` (the three builds, in order), then the four QEMU stages' runs, `vm_slots` VMs at once.
+fn kernel_stages(board: &Board, timeout: Duration, vm_slots: usize) {
+    let builds_start = Instant::now();
+    let Some(log) = stage_log(board, Stage::KernelBuilds) else {
+        for stage in CI_STAGES.iter().filter(|s| s.qemu().is_some()) {
+            board.record(*stage, Err("no kernel-builds log".to_owned()), Duration::ZERO);
+        }
+        return;
+    };
+    let built: Vec<(Build, std::result::Result<Vec<image::TestExecutable>, String>)> = BUILDS
+        .iter()
+        .map(|&build| {
+            log.line(&format!("xtask: building the kernel tests ({})", build.name()));
+            (build, image::build_tests(&build.options(), &log).map_err(|e| e.to_string()))
+        })
+        .collect();
+    let failed: Vec<&str> = built.iter().filter(|(_, r)| r.is_err()).map(|(b, _)| b.name()).collect();
+    let result = if failed.is_empty() { Ok(()) } else { Err(format!("failed: {}", failed.join(", "))) };
+    finish_captured(board, Stage::KernelBuilds, &log, result, builds_start.elapsed(), "");
+
+    let tests_of = |build: Build| built.iter().find(|(b, _)| *b == build).map(|(_, r)| r);
+    let qemu_stages: Vec<(Stage, QemuOptions, &[image::TestExecutable])> = CI_STAGES
+        .iter()
+        .filter_map(|&stage| {
+            let (build, qemu) = stage.qemu()?;
+            match tests_of(build) {
+                Some(Ok(tests)) => Some((stage, qemu, tests.as_slice())),
+                _ => {
+                    board.record(stage, Err(format!("the {} kernel build failed", build.name())), Duration::ZERO);
+                    None
+                }
+            }
+        })
+        .collect();
+
+    // Every run of every stage in one pool; the lib unit-test runs (the longest) first.
+    let mut jobs: Vec<(usize, Job)> = Vec::new();
+    for (i, (stage, qemu, tests)) in qemu_stages.iter().enumerate() {
+        let (boot, _) = qemu_test::select(tests, stage.filter());
+        jobs.extend(boot.into_iter().map(|test| (i, Job { test, qemu: *qemu, filter: stage.filter() })));
+    }
+    jobs.sort_by_key(|(_, job)| !job.test.lib_unit_tests);
+    let (owners, jobs): (Vec<usize>, Vec<Job>) = jobs.into_iter().unzip();
+    let finished = qemu_test::run_jobs(&jobs, timeout, vm_slots, |i, f| {
+        // One line per run as it ends: progress without interleaving (the output goes to the stage's log later).
+        let stage = qemu_stages[owners[i]].0;
+        let verdict = match (f.run.succeeded(), stage == Stage::HarnessSelftest && f.run.lib_unit_tests) {
+            (true, _) => "ok",
+            // The judgement (did it fail the right way?) is the stage's; this is only progress.
+            (false, true) => "failed (the self-test expects a failure here)",
+            (false, false) => "FAILED",
+        };
+        let name = f.run.executable.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        println!("xtask: [{}] {name}: {verdict} ({:.1} s)", stage.name(), f.run.elapsed.as_secs_f64());
+    });
+
+    let mut per_stage: Vec<Vec<qemu_test::Finished>> = qemu_stages.iter().map(|_| Vec::new()).collect();
+    for (owner, f) in owners.into_iter().zip(finished) {
+        per_stage[owner].push(f);
+    }
+    // The unfiltered debug lib run's total, which the filtered run's counts must add up to.
+    let unfiltered_total = qemu_stages
+        .iter()
+        .zip(&per_stage)
+        .find(|((stage, ..), _)| *stage == Stage::QemuTests)
+        .and_then(|(_, finished)| finished.iter().find(|f| f.run.lib_unit_tests && f.run.succeeded()))
+        .and_then(|f| f.run.counts)
+        .map(|c| c.total);
+    for ((stage, ..), finished) in qemu_stages.iter().zip(per_stage) {
+        qemu_stage_report(board, *stage, finished, timeout, unfiltered_total);
+    }
+}
+
+/// Writes a QEMU stage's runs and summary to its log, judges it, then prints and records it.
+fn qemu_stage_report(
+    board: &Board,
+    stage: Stage,
+    finished: Vec<qemu_test::Finished>,
+    timeout: Duration,
+    unfiltered_total: Option<u32>,
+) {
+    let Some(log) = stage_log(board, stage) else { return };
+    let elapsed = match (finished.iter().map(|f| f.start).min(), finished.iter().map(|f| f.end).max()) {
+        (Some(first), Some(last)) => last - first,
+        _ => Duration::ZERO,
+    };
+    for f in &finished {
+        log.block(&f.block());
+    }
+    let report = qemu_test::Report {
+        runs: finished.into_iter().map(|f| f.run).collect(),
+        skipped: Vec::new(),
+        filter: stage.filter().map(str::to_owned),
+        timeout,
+    };
+    let summary = report.summary();
+    log.block(summary.as_bytes());
+    let result = match stage {
+        Stage::HarnessSelftest => selftest_verdict(Ok(report)),
+        Stage::QemuTestsFilter => qemu_verdict(&report).and_then(|()| filter_verdict(&report, unfiltered_total)),
+        _ => qemu_verdict(&report),
+    };
+    finish_captured(board, stage, &log, result, elapsed, &summary);
 }
 
 /// Host unit tests: `cargo test` for every workspace member except the kernel, in one Cargo command. The kernel is
 /// never included: it only builds for bare metal, and a mixed command would unify its features with host crates'.
-pub fn host_tests(members: &Members) -> Result<bool> {
+pub fn host_tests(members: &Members, log: &Log) -> Result<bool> {
     if members.host.is_empty() {
         return Err("the workspace has no host crates to test".into());
     }
@@ -136,7 +569,7 @@ pub fn host_tests(members: &Members) -> Result<bool> {
     for package in &members.host {
         cmd.args(["-p", &package.name]);
     }
-    run_status(&mut cmd)
+    run_status(&mut cmd, log)
 }
 
 /// `cargo build --target x86_64-unknown-none -p <crate>...`: the crates build without `std`. Only `no_std` crates
@@ -147,9 +580,35 @@ fn no_std_build(crates: &[&str]) -> CargoRun {
     CargoRun { args, env: Vec::new() }
 }
 
-fn loom_stage() -> StageResult {
+fn loom_stage(log: &Log) -> StageResult {
     let run = loom_run(CONCURRENT_CRATES, &target_dir().join("loom"), env_var("RUSTFLAGS").as_deref());
-    check(run.run(), "a loom test failed")
+    check(run.run(log), "a loom test failed")
+}
+
+/// The miri runs, concurrently, each into its own log (`miri-<n>.log`); then their logs go into the stage's log, in run
+/// order.
+fn miri_stage(log: &Log) -> StageResult {
+    // Builds miri's sysroot (`~/.cache/miri`) once, before the concurrent runs, so a cold cache is never built by three
+    // processes at once.
+    let setup = CargoRun { args: vec!["miri".to_owned(), "setup".to_owned()], env: Vec::new() };
+    check(setup.run(log), "`cargo miri setup` failed")?;
+    let runs = miri_runs(CONCURRENT_CRATES, env_var("MIRIFLAGS").as_deref(), &target_dir());
+    debug_assert_eq!(runs.len(), MIRI_RUNS);
+    let results = sched::parallel_map(&runs, runs.len(), |i, run| {
+        let sub =
+            Log::file(&log_path(Stage::Miri).with_file_name(format!("miri-{i}.log"))).map_err(|e| e.to_string())?;
+        let ok = run.run(&sub).map_err(|e| e.to_string());
+        Ok::<_, String>((ok, sub.contents().map(|(_, c)| c).unwrap_or_default()))
+    });
+    let mut failed = 0;
+    for result in results {
+        let (ok, contents): (std::result::Result<bool, String>, Vec<u8>) = result?;
+        log.block(&contents);
+        if !ok? {
+            failed += 1;
+        }
+    }
+    if failed == 0 { Ok(()) } else { Err(format!("{failed} of {} miri runs failed", runs.len())) }
 }
 
 /// The loom model checks: `RUSTFLAGS="<existing> --cfg loom" cargo test --release --tests -p <crate>...`. `--tests`
@@ -161,16 +620,18 @@ fn loom_run(crates: &[&str], target_dir: &Path, rustflags: Option<&str>) -> Carg
     let env = vec![
         ("RUSTFLAGS", append_flags(rustflags, "--cfg loom")),
         ("CARGO_TARGET_DIR", target_dir.display().to_string()),
+        ("RUST_TEST_THREADS", LOOM_TEST_THREADS.to_string()),
     ];
     CargoRun { args, env }
 }
 
 /// The crates' tests under miri (undefined behaviour, data races, leaks), three times: all tests with the default
 /// Stacked Borrows model, all tests again with Tree Borrows, and the two-thread stress tests with 4 scheduler seeds
-/// (`-Zmiri-many-seeds=0..4`, different interleavings). Flags are appended to the user's `MIRIFLAGS`. Miri keeps its
-/// artifacts in its own subdirectory of the target directory.
-fn miri_runs(crates: &[&str], miriflags: Option<&str>) -> Vec<CargoRun> {
-    let run = |extra_args: &[&str], flags: Option<&str>| {
+/// (`-Zmiri-many-seeds=0..4`, different interleavings). Flags are appended to the user's `MIRIFLAGS`. The three run
+/// concurrently (miri interprets on one thread), so each gets its own target directory `<target>/miri-<label>` (Cargo
+/// holds a target directory's lock while the tests run); miri adds its own `miri/` below it.
+fn miri_runs(crates: &[&str], miriflags: Option<&str>, target_dir: &Path) -> Vec<CargoRun> {
+    let run = |label: &str, extra_args: &[&str], flags: Option<&str>| {
         let mut args: Vec<String> = ["miri", "test"].map(str::to_owned).to_vec();
         args.extend(package_args(crates));
         args.extend(extra_args.iter().map(|a| (*a).to_owned()));
@@ -178,26 +639,28 @@ fn miri_runs(crates: &[&str], miriflags: Option<&str>) -> Vec<CargoRun> {
             Some(added) => Some(append_flags(miriflags, added)),
             None => miriflags.map(str::to_owned),
         };
-        CargoRun { args, env: flags.map(|f| ("MIRIFLAGS", f)).into_iter().collect() }
+        let mut env: Vec<_> = flags.map(|f| ("MIRIFLAGS", f)).into_iter().collect();
+        env.push(("CARGO_TARGET_DIR", target_dir.join(format!("miri-{label}")).display().to_string()));
+        CargoRun { args, env }
     };
     vec![
-        run(&[], None),
-        run(&[], Some("-Zmiri-tree-borrows")),
-        run(&["--test", "stress"], Some("-Zmiri-many-seeds=0..4")),
+        run("stacked", &[], None),
+        run("tree", &[], Some("-Zmiri-tree-borrows")),
+        run("seeds", &["--test", "stress"], Some("-Zmiri-many-seeds=0..4")),
     ]
 }
 
-fn fmt_check() -> StageResult {
-    check(run_status(cargo().args(["fmt", "--all", "--", "--check"])), "files need formatting (run `cargo fmt`)")
+fn fmt_check(log: &Log) -> StageResult {
+    check(run_status(cargo().args(["fmt", "--all", "--", "--check"]), log), "files need formatting (run `cargo fmt`)")
 }
 
 /// One `cargo clippy` per member (never `--workspace`, see ADR 0008), plus the kernel again with the self-test feature
 /// so that code is linted too. Continues past failures.
-fn clippy(members: &Members) -> StageResult {
+fn clippy(members: &Members, log: &Log) -> StageResult {
     let mut failed = Vec::new();
     for (label, args) in clippy_invocations(members) {
-        println!("xtask: cargo {}", args.join(" "));
-        if !run_status(cargo().args(&args)).map_err(|e| e.to_string())? {
+        log.line(&format!("xtask: cargo {}", args.join(" ")));
+        if !run_status(cargo().args(&args), log).map_err(|e| e.to_string())? {
             failed.push(label);
         }
     }
@@ -221,9 +684,32 @@ fn clippy_invocations(members: &Members) -> Vec<(String, Vec<String>)> {
     all
 }
 
-fn qemu_tests(opts: &BuildOptions, qemu_opts: QemuOptions, timeout: Duration) -> StageResult {
-    let report = qemu_test::run(opts, qemu_opts, timeout).map_err(|e| e.to_string())?;
-    if report.passed() { Ok(()) } else { Err("a kernel test executable did not report success".to_owned()) }
+/// The filtered run proves `--filter` works: its lib run ran some tests and filtered some out, and the two add up to the
+/// unfiltered run's total for the same executable.
+fn filter_verdict(report: &qemu_test::Report, unfiltered_total: Option<u32>) -> StageResult {
+    let Some(counts) = report.runs.iter().find(|r| r.lib_unit_tests).and_then(|r| r.counts) else {
+        return Err("the filtered lib run printed no counts".to_owned());
+    };
+    let Some(total) = unfiltered_total else {
+        return Err("no unfiltered total to compare with (qemu-tests' lib run failed)".to_owned());
+    };
+    let qemu_test::Counts { passed, filtered, .. } = counts;
+    if passed == 0 || filtered == 0 || passed + filtered != total {
+        return Err(format!(
+            "filter `{CI_FILTER}`: {passed} passed + {filtered} filtered out; expected both > 0 and a sum of {total}"
+        ));
+    }
+    Ok(())
+}
+
+fn qemu_verdict(report: &qemu_test::Report) -> StageResult {
+    if report.passed() {
+        Ok(())
+    } else if report.runs.iter().all(qemu_test::Run::succeeded) {
+        Err("the filter matched no test".to_owned())
+    } else {
+        Err("a kernel test executable did not report success".to_owned())
+    }
 }
 
 /// The harness self-test passes only if the lib's unit-test executable (which holds the deliberately failing test)
@@ -250,9 +736,9 @@ fn check(result: Result<bool>, failure: &str) -> StageResult {
     }
 }
 
-fn format_summary(reports: &[StageReport]) -> String {
+fn format_summary(gate: &str, reports: &[StageReport], total: Duration) -> String {
     let width = reports.iter().map(|r| r.name.len()).max().unwrap_or(0).max("stage".len());
-    let mut out = String::from("ci summary:\n");
+    let mut out = format!("{gate} summary:\n");
     // `write!` to a `String` cannot fail.
     let _ = writeln!(out, "  {:<width$}  {:<6}  {:>7}", "stage", "result", "seconds");
     for r in reports {
@@ -265,7 +751,13 @@ fn format_summary(reports: &[StageReport]) -> String {
         }
     }
     let failed = reports.iter().filter(|r| r.result.is_err()).count();
-    let _ = writeln!(out, "{} of {} stages passed", reports.len() - failed, reports.len());
+    let _ = writeln!(
+        out,
+        "{} of {} stages passed in {:.1} s wall time",
+        reports.len() - failed,
+        reports.len(),
+        total.as_secs_f64()
+    );
     out
 }
 
@@ -276,7 +768,7 @@ mod tests {
     use super::*;
     use crate::{
         qemu::{Outcome, TestRun},
-        qemu_test::tests::{FAILED, OK, report},
+        qemu_test::tests::{FAILED, OK, counts, report},
         workspace::Package,
     };
 
@@ -318,7 +810,11 @@ mod tests {
         assert_eq!(run.args.join(" "), "test --release --tests -p spsc-ring -p shard");
         assert_eq!(
             run.env,
-            [("RUSTFLAGS", "--cfg loom".to_owned()), ("CARGO_TARGET_DIR", "/w/target/loom".to_owned())]
+            [
+                ("RUSTFLAGS", "--cfg loom".to_owned()),
+                ("CARGO_TARGET_DIR", "/w/target/loom".to_owned()),
+                ("RUST_TEST_THREADS", "4".to_owned())
+            ]
         );
         assert!(!run.args.iter().any(|a| a == "--workspace"));
     }
@@ -339,7 +835,7 @@ mod tests {
 
     #[test]
     fn miri_runs_stacked_then_tree_borrows_then_seeded_stress() {
-        let runs = miri_runs(&["spsc-ring", "shard"], None);
+        let runs = miri_runs(&["spsc-ring", "shard"], None, Path::new("/t"));
         let lines: Vec<String> = runs.iter().map(|r| r.args.join(" ")).collect();
         assert_eq!(
             lines,
@@ -349,17 +845,19 @@ mod tests {
                 "miri test -p spsc-ring -p shard --test stress",
             ]
         );
-        assert!(runs[0].env.is_empty());
-        assert_eq!(runs[1].env, [("MIRIFLAGS", "-Zmiri-tree-borrows".to_owned())]);
-        assert_eq!(runs[2].env, [("MIRIFLAGS", "-Zmiri-many-seeds=0..4".to_owned())]);
+        // Each run has its own target directory, so the three can run at once.
+        let dir = |label: &str| ("CARGO_TARGET_DIR", format!("/t/miri-{label}"));
+        assert_eq!(runs[0].env, [dir("stacked")]);
+        assert_eq!(runs[1].env, [("MIRIFLAGS", "-Zmiri-tree-borrows".to_owned()), dir("tree")]);
+        assert_eq!(runs[2].env, [("MIRIFLAGS", "-Zmiri-many-seeds=0..4".to_owned()), dir("seeds")]);
     }
 
     #[test]
     fn miri_keeps_existing_miriflags() {
-        let runs = miri_runs(&["spsc-ring"], Some("-Zmiri-strict-provenance"));
-        assert_eq!(runs[0].env, [("MIRIFLAGS", "-Zmiri-strict-provenance".to_owned())]);
-        assert_eq!(runs[1].env, [("MIRIFLAGS", "-Zmiri-strict-provenance -Zmiri-tree-borrows".to_owned())]);
-        assert_eq!(runs[2].env, [("MIRIFLAGS", "-Zmiri-strict-provenance -Zmiri-many-seeds=0..4".to_owned())]);
+        let runs = miri_runs(&["spsc-ring"], Some("-Zmiri-strict-provenance"), Path::new("/t"));
+        assert_eq!(runs[0].env[0], ("MIRIFLAGS", "-Zmiri-strict-provenance".to_owned()));
+        assert_eq!(runs[1].env[0], ("MIRIFLAGS", "-Zmiri-strict-provenance -Zmiri-tree-borrows".to_owned()));
+        assert_eq!(runs[2].env[0], ("MIRIFLAGS", "-Zmiri-strict-provenance -Zmiri-many-seeds=0..4".to_owned()));
     }
 
     #[test]
@@ -388,13 +886,181 @@ mod tests {
             },
         ];
         assert_eq!(
-            format_summary(&reports),
+            format_summary("ci", &reports, Duration::from_millis(31_250)),
             "ci summary:\n\
              \x20 stage               result  seconds\n\
              \x20 fmt                 ok          0.3\n\
              \x20 qemu-tests-release  FAILED     12.0\n\
              \x20 qemu-tests-release: a kernel test executable did not report success\n\
-             1 of 2 stages passed\n"
+             1 of 2 stages passed in 31.2 s wall time\n"
         );
+        assert!(format_summary("check", &reports[..1], Duration::ZERO).starts_with("check summary:\n"));
+    }
+
+    #[test]
+    fn ci_runs_the_quick_shared_target_stages_first_then_the_concurrent_ones() {
+        let names: Vec<&str> = CI_STAGES.iter().map(|s| s.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "fmt",
+                "clippy",
+                "host-tests",
+                "no-std-build",
+                "loom",
+                "miri",
+                "kernel-builds",
+                "qemu-tests",
+                "qemu-tests-filter",
+                "qemu-tests-release",
+                "qemu-tests-xapic",
+                "harness-selftest",
+            ]
+        );
+        let check: Vec<&str> = CHECK_STAGES.iter().map(|s| s.name()).collect();
+        assert_eq!(check, ["fmt", "clippy", "host-tests", "qemu-tests"]);
+    }
+
+    #[test]
+    fn qemu_stages_boot_the_right_build_with_the_right_vm() {
+        let x2apic = QemuOptions::default();
+        let xapic = QemuOptions { no_x2apic: true };
+        let qemu: Vec<_> = CI_STAGES.iter().filter_map(|s| Some((s.name(), s.qemu()?))).collect();
+        assert_eq!(
+            qemu,
+            [
+                ("qemu-tests", (Build::Debug, x2apic)),
+                ("qemu-tests-filter", (Build::Debug, x2apic)),
+                ("qemu-tests-release", (Build::Release, x2apic)),
+                // xAPIC reuses the debug images: no build of its own.
+                ("qemu-tests-xapic", (Build::Debug, xapic)),
+                ("harness-selftest", (Build::Selftest, x2apic)),
+            ]
+        );
+        // Every build is needed by some stage, and built once.
+        for build in BUILDS {
+            assert!(CI_STAGES.iter().any(|s| s.qemu().is_some_and(|(b, _)| b == build)), "{build:?} unused");
+        }
+        assert_eq!(Build::Release.options(), BuildOptions { profile: Profile::Release, features: None });
+        assert_eq!(Build::Selftest.options().features.as_deref(), Some(HARNESS_SELFTEST_FEATURE));
+        assert_eq!(Build::Debug.options(), BuildOptions { profile: Profile::Debug, features: None });
+    }
+
+    #[test]
+    fn the_board_reports_in_declared_order_whatever_order_stages_finish_in() {
+        let board = Board::new(&CI_STAGES);
+        thread::scope(|s| {
+            // Record from several threads, in reverse order.
+            for (i, stage) in CI_STAGES.iter().enumerate().rev().filter(|(_, s)| **s != Stage::Miri) {
+                let board = &board;
+                s.spawn(move || {
+                    thread::sleep(Duration::from_millis(2 * (CI_STAGES.len() - i) as u64));
+                    board.record(*stage, Ok(()), Duration::from_secs(i as u64));
+                });
+            }
+        });
+        let reports = board.into_reports();
+        let names: Vec<&str> = reports.iter().map(|r| r.name).collect();
+        assert_eq!(names, CI_STAGES.map(Stage::name));
+        for (i, r) in reports.iter().enumerate() {
+            if r.name == "miri" {
+                // Never recorded: fails instead of vanishing from the table.
+                assert_eq!(r.result, Err("did not run".to_owned()));
+            } else {
+                assert_eq!((&r.result, r.elapsed), (&Ok(()), Duration::from_secs(i as u64)));
+            }
+        }
+    }
+
+    #[test]
+    fn the_latch_holds_waiters_until_the_opener_drops() {
+        let latch = Latch::default();
+        let passed = std::sync::atomic::AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                latch.wait();
+                passed.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let opener = latch.opener();
+            thread::sleep(Duration::from_millis(30));
+            assert!(!passed.load(std::sync::atomic::Ordering::SeqCst), "passed a closed latch");
+            drop(opener);
+        });
+        assert!(passed.into_inner());
+        // Once open, it stays open.
+        latch.wait();
+    }
+
+    #[test]
+    #[should_panic(expected = "recorded twice")]
+    fn a_stage_cannot_be_recorded_twice() {
+        let board = Board::new(&CHECK_STAGES);
+        board.record(Stage::Fmt, Ok(()), Duration::ZERO);
+        board.record(Stage::Fmt, Err("again".to_owned()), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_passing_captured_stage_is_brief_and_a_failing_one_shows_its_log_tail() {
+        let path = std::env::temp_dir().join(format!("xtask-ci-block-{}.log", std::process::id()));
+        let log = Log::file(&path).unwrap();
+        for i in 0..FAILED_LOG_TAIL + 5 {
+            log.line(&format!("line {i}"));
+        }
+        let ok = captured_block("loom", &Ok(()), Duration::from_millis(1500), &log, "\nsummary\n");
+        assert_eq!(ok, "\n==> ci: loom: ok (1.5 s)\nsummary\n");
+
+        let failed = captured_block("miri", &Err("a test failed".to_owned()), Duration::from_secs(2), &log, "x");
+        assert!(failed.starts_with("\n==> ci: miri: FAILED (2.0 s): a test failed\n... (5 earlier lines in "));
+        assert!(!failed.contains("line 4\n") && failed.contains("\nline 5\n"));
+        assert!(failed.contains(&format!("line {}\n==> ci: miri: end of log", FAILED_LOG_TAIL + 4)));
+        assert!(!failed.contains("\nx"), "a failing stage shows its log, not the brief");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn qemu_verdict_names_a_filter_that_matched_nothing() {
+        let mut unmatched = report(OK, &[OK]);
+        assert_eq!(qemu_verdict(&unmatched), Ok(()));
+        unmatched.filter = Some("nothing".to_owned());
+        unmatched.runs.truncate(1);
+        unmatched.runs[0].counts = counts(0, 9);
+        unmatched.runs[0].filtered = true;
+        assert_eq!(qemu_verdict(&unmatched), Err("the filter matched no test".to_owned()));
+        assert!(qemu_verdict(&report(FAILED, &[])).unwrap_err().contains("did not report"));
+    }
+
+    #[test]
+    fn the_filtered_run_must_split_the_unfiltered_total() {
+        let with = |c| {
+            let mut r = report(OK, &[]);
+            r.runs[0].counts = c;
+            r.runs[0].filtered = true;
+            r
+        };
+        assert_eq!(filter_verdict(&with(counts(4, 100)), Some(104)), Ok(()));
+        for (c, total) in [(counts(0, 104), Some(104)), (counts(104, 0), Some(104)), (counts(4, 99), Some(104))] {
+            assert!(filter_verdict(&with(c), total).unwrap_err().contains("expected both > 0"), "{c:?}");
+        }
+        assert!(filter_verdict(&with(counts(4, 100)), None).unwrap_err().contains("no unfiltered total"));
+        assert!(filter_verdict(&with(None), Some(104)).unwrap_err().contains("no counts"));
+        assert_eq!(Stage::QemuTestsFilter.filter(), Some(CI_FILTER));
+        assert!(CI_STAGES.iter().filter(|s| **s != Stage::QemuTestsFilter).all(|s| s.filter().is_none()));
+    }
+
+    #[test]
+    fn guarded_turns_a_panic_into_a_stage_failure() {
+        assert_eq!(guarded(|| Ok(())), Ok(()));
+        assert_eq!(guarded(|| Err("x".to_owned())), Err("x".to_owned()));
+        assert_eq!(guarded(|| panic!("boom {}", 1)), Err("xtask panicked: boom 1".to_owned()));
+        assert_eq!(guarded(|| panic!("static")), Err("xtask panicked: static".to_owned()));
+    }
+
+    #[test]
+    fn logs_are_per_process_and_loom_and_miri_leave_cpus_to_the_vms() {
+        let dir = logs_dir();
+        assert_eq!(dir.file_name().unwrap().to_str().unwrap(), std::process::id().to_string());
+        assert_eq!(log_path(Stage::Loom), dir.join("loom.log"));
+        assert_eq!(RESERVED_FOR_LOOM_AND_MIRI, LOOM_TEST_THREADS + MIRI_RUNS + 1);
+        assert_eq!(miri_runs(&["x"], None, Path::new("/t")).len(), MIRI_RUNS);
     }
 }
