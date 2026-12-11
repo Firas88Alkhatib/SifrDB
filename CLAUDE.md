@@ -21,10 +21,12 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
 1. Take the next unchecked task in [docs/roadmap.md](docs/roadmap.md). Restate its scope and acceptance criteria. Use
    `spec-researcher` first when the task touches hardware or a protocol. List any new crate and why.
 2. `kernel-implementer`: tests first, then the code.
-3. `validator`: run the full validation. On failure, back to step 2. After 3 failed attempts, stop and ask the author.
-4. `code-reviewer`: blockers go back to step 2.
-5. `perf-analyst` for tasks that touch the hot path (M4 on).
-6. One commit for the task, directly on `main`, with the roadmap box ticked. Report to the author, then **wait for
+3. `test-engineer`: tests from the acceptance criteria and the spec, edge cases and races, and a mutation check that
+   each important test can fail. Edits test code only; bugs it finds go back to step 2.
+4. `validator`: run the full validation. On failure, back to step 2. After 3 failed attempts, stop and ask the author.
+5. `code-reviewer`: blockers go back to step 2 (weak or missing tests go to step 3).
+6. `perf-analyst` for tasks that touch the hot path (M4 on).
+7. One commit for the task, directly on `main`, with the roadmap box ticked. Report to the author, then **wait for
    the go-ahead** before starting the next task.
 
 ### Rules
@@ -84,6 +86,7 @@ validator runs it, and a task is done only when it exits 0.
 | Agent | Role |
 |---|---|
 | `kernel-implementer` | implements one roadmap task, tests first |
+| `test-engineer` | hardens the task's tests: criteria coverage, edge cases, races, mutation checks; test code only |
 | `validator` | runs the validation commands, reports pass/fail per stage |
 | `code-reviewer` | read-only review of the uncommitted diff |
 | `spec-researcher` | finds the exact spec sections and register layouts |

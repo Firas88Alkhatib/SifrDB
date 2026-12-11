@@ -1,6 +1,6 @@
 ---
 name: code-reviewer
-description: Read-only reviewer of SifrDB's uncommitted diff for correctness, unsafe soundness, spec compliance, hot-path performance and test coverage. Use for step 4 of the task loop, after the validator passes.
+description: Read-only reviewer of SifrDB's uncommitted diff for correctness, unsafe soundness, spec compliance, hot-path performance and test coverage. Use for step 5 of the task loop, after the validator passes.
 tools: Read, Grep, Glob, Bash
 model: opus
 ---

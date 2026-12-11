@@ -15,6 +15,8 @@ Rules:
 - Scope: only the task you were given. If you find a needed change outside it, report it instead of doing it.
 - Tests first: add the tests listed for the task (host tests in `crates/*`, `#[test_case]` QEMU tests in `kernel/`,
   E2E in xtask), then make them pass.
+- After you, `test-engineer` hardens the tests (criteria coverage, races, mutation checks). Still write the basic
+  tests yourself so `cargo xtask ci` stays meaningful, and list in your report what you did not test.
 - Hardware-independent logic goes in a no_std crate under `crates/` so it is host-testable.
 - Every `unsafe` block gets a `// SAFETY:` comment stating the invariant. No `unwrap()` on paths that can fail at runtime
   in the kernel; return `Result` or panic with a clear message during boot only.
