@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f4d2fa927380955284c2aeb41afa358fc7159e43b454d882235fda16a88e01d8 # shrinks to ops = [Spawn { polls: 1, self_wake: false }]
+cc 7590cb56d8a8f291391c9b87ba95a439dbbb3082139584ea6e7bb8d8a1f4ea8c # shrinks to ops = [Spawn { polls: 1, self_wake: false }, Spawn { polls: 1, self_wake: false }, Spawn { polls: 2, self_wake: false }, Spawn { polls: 3, self_wake: false }, Spawn { polls: 1, self_wake: false }, Run(2), Spawn { polls: 2, self_wake: false }, Spawn { polls: 1, self_wake: false }, Spawn { polls: 1, self_wake: false }, Spawn { polls: 1, self_wake: false }, Run(1), Spawn { polls: 1, self_wake: false }, Spawn { polls: 1, self_wake: false }, Spawn { polls: 1, self_wake: false }, Run(3), Spawn { polls: 2, self_wake: false }, Run(1), Spawn { polls: 1, self_wake: false }, Spawn { polls: 1, self_wake: false }, RemoteWake(1865088287477731905), Run(1)]

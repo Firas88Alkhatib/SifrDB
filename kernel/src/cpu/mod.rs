@@ -145,6 +145,11 @@ pub fn cpu_count() -> usize {
     CPU_MAP.get().map_or(1, |map| map.len())
 }
 
+/// The APIC ID of the core with CPU index `cpu`.
+pub(crate) fn apic_id_of(cpu: usize) -> Option<u32> {
+    CPU_MAP.get()?.get(cpu).map(|entry| entry.apic_id)
+}
+
 pub fn get_cpu_id_by_lapic_id(apic_id: u32) -> Option<CpuID> {
     CPU_MAP.get()?.iter().find(|e| e.apic_id == apic_id).map(|e| e.cpu_id)
 }

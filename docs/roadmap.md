@@ -89,9 +89,10 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
     `LapicState::write_icr(dest, low)` writes the ICR correctly in both modes (ready for 1.2). `SIFRDB_ACCEL=kvm|tcg`
     forces the accelerator.
   - Follow-ups: HPET as another calibration source (hardware-reduced ACPI has no PM timer); per-core TSC offset check
-    once APs run (1.3; all vCPUs share one TSC under KVM); a callback/reactor hook for timer interrupts (2.3); the
-    `x2apic` crate's `send_ipi_self` writes to MMIO offset 0xFFFF in xAPIC mode and `send_ipi` puts the xAPIC
-    destination in the wrong ICR bits, so IPIs (1.2) must use `LapicState::write_icr`, not the crate.
+    once APs run (1.3; all vCPUs share one TSC under KVM); a callback/reactor hook for timer interrupts (2.3: done, the
+    reactor arms the one-shot and the handler only counts); the `x2apic` crate's `send_ipi_self` writes to MMIO offset
+    0xFFFF in xAPIC mode and `send_ipi` puts the xAPIC destination in the wrong ICR bits, so IPIs (1.2) must use
+    `LapicState::write_icr`, not the crate.
 - [x] **1.2 AP trampoline**: INIT-SIPI-SIPI, real mode → long mode trampoline below 1 MiB, a stack per AP (guard page).
   Also give the IST stacks (double fault etc., `cpu/gdt.rs`) guard pages: today they come from the heap, so an overflow
   during panic formatting silently corrupts the heap (0.3 review).
@@ -222,16 +223,79 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
     msgs/s one-way in batches of 32; KVM debug ~270 ns median, ~76 M msgs/s; TCG ~3.5 µs, ~4 M msgs/s (vCPUs are not
     pinned under WSL2, so these vary).
   - Follow-ups: the APs' idle loop (`call::serve`) does not poll the mesh and nothing wakes a sleeping receiver: the
-    reactor (2.3) polls and decides on a wakeup IPI; the power-of-two inbound block wastes up to half (16 KiB of
-    64 KiB at 4 cores, ~2 MiB of 4 MiB from 128 cores): free the tail frames or split into 2 MiB chunks; handle sets
-    come from the shared heap (core-local only by slab, not NUMA): move to per-core arenas (3.2/7.1); an idle `poll`
-    loads every inbound `tail` (`N−1` lines, shared while idle; a summary bitmap could cut that at high core counts);
-    a `run_on` chain from a `poll` callback back to the polling core now times out (and poisons that slot) instead of
-    running: the reactor (2.3) should make cross-core requests asynchronous over the mesh rather than `run_on`; still
-    open from 1.3/2.1: the `run_on` request line holds the caller-only `busy`/`poisoned` flags next to `seq` (`run_on`
-    is now off the message path, so this only costs control calls).
-- [ ] **2.3 Reactor**: a polling run loop per core and a minimal async executor (no hot-path allocation). Tests: task
+    reactor (2.3) polls and decides on a wakeup IPI (done in 2.3); the power-of-two inbound block wastes up to half (16
+    KiB of 64 KiB at 4 cores, ~2 MiB of 4 MiB from 128 cores): free the tail frames or split into 2 MiB chunks; handle
+    sets come from the shared heap (core-local only by slab, not NUMA): move to per-core arenas (3.2/7.1); an idle
+    `poll` loads every inbound `tail` (`N−1` lines, shared while idle; a summary bitmap could cut that at high core
+    counts); a `run_on` chain from a `poll` callback back to the polling core now times out (and poisons that slot)
+    instead of running: the reactor (2.3) should make cross-core requests asynchronous over the mesh rather than
+    `run_on` (done in 2.3: `reactor::request`); still open from 1.3/2.1: the `run_on` request line holds the caller-only
+    `busy`/`poisoned` flags next to `seq` (`run_on` is now off the message path, so this only costs control calls).
+- [x] **2.3 Reactor**: a polling run loop per core and a minimal async executor (no hot-path allocation). Tests: task
   wake/poll order, cross-core request/response future.
+  - Done: new no_std crate `crates/exec` (in the ci no-std build, loom and miri lists): `Executor<R, TASKS, SLOT>`
+    (pinned; futures stored inline in fixed slots, `spawn` refuses with `Full`/`TooBig` and hands the future back;
+    intrusive FIFO ready queue; a task woken during its own poll runs once more after the others; free list LIFO;
+    `shutdown` drops pending tasks through `&self`, so their `Drop` may wake or spawn), wakers are one `u64` word (core
+    8 bits, slot 16, generation 40; no allocation, `Send + Sync`, a stale generation is a no-op, a slot at the last
+    generation is retired), local wakes touch no atomics, remote wakes go through a lock-free two-level bitmap `Inbox`
+    with a per-slot `fetch_max` generation; `SleepFlag` is the Dekker sleep/doorbell protocol (owner: swap, full fence,
+    re-check; waker: publish, full fence, load, swap: at most one doorbell per announced sleep, none while the owner
+    runs; `publish_fence` + `needs_doorbell_fenced` batch it); `TimerHeap` is an indexed binary min-heap on `(deadline,
+    seq)` (FIFO ties, O(log n) cancel, `next_deadline`). Kernel `kernel/src/reactor/`: one `Reactor` per core (one heap
+    allocation by that core, reached through `PerCPU.reactor`, ≈ 171 KiB at 256 tasks × 512 B, 256 timers, 128 requests
+    in flight); each pass serves `run_on` calls, one mesh batch (64), due timers and at most 64 tasks, then rings the
+    doorbells it owes: sends and remote wakes inside a pass only mark the destination, and the pass ends with one fence
+    and one load of each marked core's sleep flag (`WAKE_VECTOR` 0x31 IPI only to a core that announced a sleep);
+    outside a pass (`run_on` bodies and waits, the BSP outside `block_on`, raw mesh users) each send checks at once.
+    Idle passes poll for 100 µs, then the core sleeps (flush, `cli`, announce, re-check, LAPIC one-shot for the next
+    timer, `sti; hlt`); the one-shot is re-armed unless the deadline, the timer-interrupt count and
+    `LapicState::timer_epoch` (bumped by every arm/disarm/calibration) are unchanged. A source's ring is read only while
+    no reply to it is deferred, at most as many messages as the ring back has room for (at least one) within the
+    deferred queue's room (`mesh::poll_limited`; the sleep re-check uses the same limit, `mesh::has_pending`), so a peer
+    that stops reading stalls only its own traffic and the core sleeps with a 50 µs retry timer. APs enter the loop from
+    `call::serve` after `reactor::init`; the BSP drives its executor in `block_on`. Requests: `request(dst, msg)` is a
+    future (pending table keyed by a generation-tagged `tag`, only a reply from `dst` completes it; reply or
+    `NoHandler`/`NoSuchCore`/`Busy`; every request gets exactly one answer, `FLAG_NO_REPLY` if the handler has no reply;
+    a dropped request keeps its entry, abandoned, until its answer is read, and a late reply is counted and dropped);
+    handlers are a static `kind → fn` table and run inside the mesh poll (unknown one-way kinds are counted);
+    `notify(dst, msg)` sends one-way. Reply room (pair-deadlock fix): requests and `notify` send only while the ring has
+    more than half its slots free (else `Full`), and answers are bounded by the requester's `PENDING` = half a ring of
+    entries, so an answer always fits and two cores can't each wait for the other to read (raw `mesh::send` users are
+    outside this; the deferred queue and read limit cover them). `sleep`, `sleep_until`,
+    `timeout`; `spawn`, `spawn_on` (through `run_on`). `memory::heap_allocator` counts allocations per core under
+    `cfg(test)`. `spsc-ring` gained `Producer::free` and `Consumer::available` (cache-first, like the batch operations).
+    Tests: `crates/exec` 23 unit tests + 2 proptests (executor and timer heap against models), a 4-thread lost-wakeup
+    stress test, 6 loom models (remote wake vs sleep, ≤ 1 doorbell per announce with two wakers, no doorbell while
+    running, stale vs current generation, waker clone/wake/drop across threads, Release-store publishes with one batched
+    fence; preemption bound 2; ci's loom stage 20 s; removing either fence fails them), miri (Stacked + Tree Borrows;
+    stage 23 s), 12 doctests (the `compile_fail` limits and `!Send`/`!Sync`/`!Unpin`); kernel `reactor/tests.rs` 32
+    `#[test_case]` (order, wakes and stale wakers on every core; `spawn_on`; table limits without allocation; requests,
+    errors, timeouts, late and forged replies, replies from the wrong core, a full pending table; all-to-all storms; no
+    allocation on the request path; doorbells, lost-wakeup sweeps across the sleep transition (single sends, batches,
+    remote wakes), one doorbell per batch, none to a busy core; a stalled peer stalls only its own traffic and the core
+    still halts; two cores flooding each other with `notify` still answer each other's requests (fails without the
+    reply room); a `run_on` wait and the end of a busy pass ring the doorbells the pass owes; timers: never early,
+    order, dropped timers, re-arming after an earlier deadline or after another LAPIC arming; measurements; the
+    lost-wakeup sweeps run 6000 hand-offs in release, 1500 in debug) and 3 expected-panic binaries (`block_on` nested,
+    from a task, from inside a mesh poll callback). The kernel test runner prints each test's wall time (`[ok] (x
+    ms)`).
+    Measured (KVM, 4 vCPUs, unpinned under WSL2, so noisy; release): request/response CPU 1 → CPU 2 median 160–170 ns,
+    p99 ~300 ns; 32 tasks pipelining 28.8–30.5 M req/s with per-pass doorbells (26.8–27.0 M with a check per send); raw
+    mesh ping-pong median 90 ns (unchanged from 2.2), one-way ~220 M msgs/s; debug request median ~480 ns, ~5 M req/s;
+    waking a halted AP by a message ~50–55 µs (WSL2 nested-virt IPI-to-halted-vCPU cost); sleep lateness worst ~130–240
+    µs (same cause).
+  - Follow-ups: the BSP joins the reactor for good (today only inside `block_on`); handlers are synchronous fns
+    (async handlers, or spawning per request, when the KV needs I/O); a deferred reply (and a ring skipped for it)
+    retries every 50 µs from the loop instead of on ring space; a `Request` that finds its ring full yields and
+    retries (busy, no backoff); `Sleep` cancels its timer on drop but leaves a stale LAPIC arming to fire (one
+    spurious wake); tests that use the raw mesh detach the reactors (`reactor::detach_mesh`); a remote wake touches
+    three inbox lines plus a `fetch_max` loop (fine for now); `TimerId` generations are `u32` and wrap (a stale
+    cancel after 2^32 reuses of one slot hits the new timer; untested); the `cli` before `announce` is not testable
+    by mutation (it matters only for an IPI in the ~100 ns between the re-check and `hlt`); the inbox's summary
+    ordering is only loom-checkable (x86's locked RMWs hide a weaker ordering); the three-thread loom models do not
+    finish unbounded (bound 2); `read_limit` caps one-way messages by the room back too (a source flooding one-way
+    messages while the ring back is full is read one message per pass).
 
 ## M3 PCI and memory for DMA
 

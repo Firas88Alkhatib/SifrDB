@@ -23,6 +23,9 @@ pub const TIMER_VECTOR: u8 = 32;
 pub const APIC_ERROR_VECTOR: u8 = 34;
 /// Wakeup IPI of the cross-core call mailbox (`smp::call`). Priority class 3, above the timer and APIC error vectors.
 pub const CALL_VECTOR: u8 = 0x30;
+/// Doorbell IPI of the reactor (`reactor`): wakes a core that announced it is about to sleep, when a remote wake or a
+/// mesh message arrives for it. Priority class 3, like `CALL_VECTOR`.
+pub const WAKE_VECTOR: u8 = 0x31;
 
 pub const SPURIOUS_VECTOR: u8 = 255;
 
@@ -172,6 +175,8 @@ pub fn get_idt() -> &'static InterruptDescriptorTable {
         kernel_cs(idt[APIC_ERROR_VECTOR].set_handler_fn(apic_error_interrupt_handler));
         // 48 cross-core call wakeup
         kernel_cs(idt[CALL_VECTOR].set_handler_fn(call_ipi_handler));
+        // 49 reactor doorbell
+        kernel_cs(idt[WAKE_VECTOR].set_handler_fn(wake_ipi_handler));
 
         #[cfg(test)]
         {
@@ -287,8 +292,8 @@ extern "x86-interrupt" fn security_exception_handler(stack_frame: InterruptStack
     panic!("EXCEPTION: SECURITY EXCEPTION on CPU {}\nError code: {:#x}\n{:#?}", get_cpu_id(), error_code, stack_frame);
 }
 
-/// Counts the interrupt on this core and retires it. Whoever armed the timer polls the count (or the clock); there is
-/// no callback yet (the reactor arrives in roadmap 2.3).
+/// Counts the interrupt on this core and retires it. No callback: the interrupt only ends the reactor's `hlt`, and
+/// its run loop then expires the due timers (and whoever else armed the timer polls the count or the clock).
 extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFrame) {
     // SAFETY: LAPIC interrupts are delivered only after `per_cpu_init` (it enables interrupts last), so GS points at
     // this core's `PerCPU`, and EOI is valid.
@@ -313,6 +318,22 @@ extern "x86-interrupt" fn call_ipi_handler(_stack_frame: InterruptStackFrame) {
         asm!(
             "add qword ptr gs:[{offset}], 1",
             offset = const offset_of!(PerCPU, call_ipis),
+            options(nostack),
+        );
+        eoi();
+    }
+}
+
+/// Only wakes the core from `hlt` (the reactor's run loop then finds the work), counts the IPI on this core and retires
+/// it.
+extern "x86-interrupt" fn wake_ipi_handler(_stack_frame: InterruptStackFrame) {
+    // SAFETY: LAPIC interrupts are delivered only after `per_cpu_init` (it enables interrupts last), so GS points at
+    // this core's `PerCPU`, and EOI is valid.
+    unsafe {
+        // One unlocked GS-relative add: only this core writes the counter (see `PerCPU::wake_ipis`).
+        asm!(
+            "add qword ptr gs:[{offset}], 1",
+            offset = const offset_of!(PerCPU, wake_ipis),
             options(nostack),
         );
         eoi();

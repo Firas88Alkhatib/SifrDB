@@ -1,5 +1,6 @@
 //! In-QEMU tests of the ring mesh (xtask runs QEMU with `-smp 4`). Every test leaves every ring empty, since the mesh
-//! is shared by the whole test binary.
+//! is shared by the whole test binary. Each test first detaches the reactors from the mesh (`reactor::detach_mesh`),
+//! so the APs' run loops don't take the messages these tests send and poll themselves.
 
 use alloc::vec::Vec;
 
@@ -139,6 +140,7 @@ fn ticks_to_ns(ticks: u64) -> u64 {
 
 #[test_case]
 fn message_fills_exactly_one_ring_slot_line() {
+    let _raw = crate::reactor::detach_mesh();
     assert_eq!(size_of::<Message>(), 64);
     assert_eq!(align_of::<Message>(), 64);
     assert_eq!(RING_CAPACITY, 256);
@@ -152,6 +154,7 @@ fn message_fills_exactly_one_ring_slot_line() {
 
 #[test_case]
 fn block_order_rounds_the_inbound_rings_up_to_a_power_of_two() {
+    let _raw = crate::reactor::detach_mesh();
     assert_eq!(block_order(1), 0);
     // One ring: 16640 B = 5 frames -> 8 frames.
     assert_eq!(block_order(2), 3);
@@ -173,6 +176,7 @@ fn block_order_rounds_the_inbound_rings_up_to_a_power_of_two() {
 /// block; the block comes from the frame allocator (allocated, in the physical-memory window), not from the heap.
 #[test_case]
 fn every_ordered_pair_has_one_ring_in_its_receivers_block() {
+    let _raw = crate::reactor::detach_mesh();
     let n = cores();
     let frames = get_frame_allocator();
     let (heap_start, heap_end) = heap_phys_range();
@@ -211,6 +215,7 @@ fn every_ordered_pair_has_one_ring_in_its_receivers_block() {
 /// On every core: GS reaches its own handle set, with N − 1 producers and N − 1 consumers inside that one allocation.
 #[test_case]
 fn each_core_reaches_its_own_handle_set_through_gs() {
+    let _raw = crate::reactor::detach_mesh();
     fn check(_: usize) -> u64 {
         let me = get_cpu_id();
         let mine = local().expect("mesh not up");
@@ -247,6 +252,7 @@ fn each_core_reaches_its_own_handle_set_through_gs() {
 /// and none shares a line with any ring.
 #[test_case]
 fn handle_sets_share_no_cache_line() {
+    let _raw = crate::reactor::detach_mesh();
     let n = cores();
     let mut ranges: Vec<(u64, u64)> = (0..n)
         .map(|cpu| {
@@ -279,6 +285,7 @@ fn handle_sets_share_no_cache_line() {
 /// other, and `d` receives it with the right source.
 #[test_case]
 fn each_producer_feeds_exactly_its_pairs_ring() {
+    let _raw = crate::reactor::detach_mesh();
     fn send_one(arg: usize) -> u64 {
         let (dst, _, seq) = unpack(arg);
         let me = get_cpu_id();
@@ -331,6 +338,7 @@ fn bad_destinations_fail(_: usize) -> u64 {
 
 #[test_case]
 fn send_to_self_or_to_a_missing_core_fails() {
+    let _raw = crate::reactor::detach_mesh();
     let n = cores();
     drain_everywhere();
     let mut took_part = 0;
@@ -446,6 +454,7 @@ fn ping_pong(a: usize, b: usize, rounds: usize, measure: bool) {
 
 #[test_case]
 fn ping_pong_between_the_bsp_and_an_ap() {
+    let _raw = crate::reactor::detach_mesh();
     cores();
     ping_pong(0, 1, 2000, false);
     ping_pong(1, 0, 2000, false);
@@ -453,6 +462,7 @@ fn ping_pong_between_the_bsp_and_an_ap() {
 
 #[test_case]
 fn ping_pong_between_two_aps() {
+    let _raw = crate::reactor::detach_mesh();
     if cores() < 3 {
         return;
     }
@@ -511,6 +521,7 @@ fn all_to_all(_: usize) -> u64 {
 
 #[test_case]
 fn all_to_all_delivers_every_message_once_and_in_order() {
+    let _raw = crate::reactor::detach_mesh();
     let n = cores();
     drain_everywhere();
     let mut took_part = 0;
@@ -565,6 +576,7 @@ fn take_in_order(arg: usize) -> u64 {
 
 #[test_case]
 fn a_full_ring_hands_the_message_back_and_works_again_after_draining() {
+    let _raw = crate::reactor::detach_mesh();
     cores();
     drain_everywhere();
     // AP 1 -> BSP.
@@ -587,6 +599,7 @@ fn a_full_ring_hands_the_message_back_and_works_again_after_draining() {
 
 #[test_case]
 fn send_batch_sends_what_fits_and_reports_partial_counts() {
+    let _raw = crate::reactor::detach_mesh();
     cores();
     drain_everywhere();
     let batch: Vec<Message> = (0..300).map(|i| data(0, 1, i)).collect();
@@ -612,6 +625,7 @@ fn send_single(arg: usize) -> u64 {
 /// message within `N − 1` calls (one pass over the rings), wherever the round-robin cursor starts.
 #[test_case]
 fn one_flooding_source_does_not_starve_another() {
+    let _raw = crate::reactor::detach_mesh();
     let n = cores();
     if n < 3 {
         return;
@@ -647,6 +661,7 @@ fn one_flooding_source_does_not_starve_another() {
 /// built in place, empty and usable; then freed.
 #[test_case]
 fn inbound_block_for_a_large_mesh_works() {
+    let _raw = crate::reactor::detach_mesh();
     const RINGS: usize = 129;
     let (block, order, first) = alloc_rings(RINGS).expect("could not allocate a 4 MiB block");
     assert_eq!(order, 10);
@@ -720,6 +735,7 @@ fn round_robin_here(_: usize) -> u64 {
 /// slot mapping that skips the receiver itself is exercised in the middle of the range, not only on the BSP).
 #[test_case]
 fn poll_serves_sources_in_round_robin_order_on_every_core() {
+    let _raw = crate::reactor::detach_mesh();
     let n = cores();
     let per_source = 2 * (n - 1) * (n - 1);
     assert!(per_source <= RING_CAPACITY);
@@ -789,6 +805,7 @@ fn batches_here(arg: usize) -> u64 {
 
 #[test_case]
 fn poll_takes_one_batch_per_ring_and_publishes_each_ring_once() {
+    let _raw = crate::reactor::detach_mesh();
     let n = cores();
     let m = n - 1;
     const K: usize = 10;
@@ -844,6 +861,7 @@ fn set_cursor_here(arg: usize) -> u64 {
 /// Every (receiver, flooder, single source) triple, every start cursor, `max` 1, 2, 3 and 8.
 #[test_case]
 fn a_flooding_source_starves_no_other_on_any_core() {
+    let _raw = crate::reactor::detach_mesh();
     let n = cores();
     if n < 3 {
         return;
@@ -964,6 +982,7 @@ fn send_request(arg: usize) -> u64 {
 
 #[test_case]
 fn a_poll_callback_replies_and_forwards_to_several_cores() {
+    let _raw = crate::reactor::detach_mesh();
     let n = cores();
     for relay in 0..n {
         drain_everywhere();
@@ -1139,6 +1158,7 @@ fn fanout(_: usize) -> u64 {
 
 #[test_case]
 fn all_to_all_requests_replies_and_forwards_survive_full_rings() {
+    let _raw = crate::reactor::detach_mesh();
     let n = cores();
     drain_everywhere();
     let mut took_part = 0;
@@ -1163,6 +1183,7 @@ fn all_to_all_requests_replies_and_forwards_survive_full_rings() {
 
 #[test_case]
 fn measure_ping_pong_latency() {
+    let _raw = crate::reactor::detach_mesh();
     let n = cores();
     // Two APs if there are, so the BSP's test loop is not on either side.
     let (a, b) = if n >= 3 { (1, 2) } else { (0, 1) };
@@ -1243,6 +1264,7 @@ fn throughput_roles(arg: usize) -> u64 {
 
 #[test_case]
 fn measure_one_way_throughput() {
+    let _raw = crate::reactor::detach_mesh();
     let n = cores();
     let (a, b) = if n >= 3 { (1, 2) } else { (0, 1) };
     drain_everywhere();
@@ -1301,6 +1323,7 @@ fn poll_and_call(_: usize) -> u64 {
 /// no later test calls CPU 3 from CPU 1.
 #[test_case]
 fn calls_to_a_polling_core_wait_until_poll_returns() {
+    let _raw = crate::reactor::detach_mesh();
     if cores() < 4 {
         return;
     }

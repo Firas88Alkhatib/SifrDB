@@ -12,7 +12,8 @@ Status: the boot CPU comes up (UEFI, serial, ACPI/MADT, CPU map, LLFree frames, 
 per-CPU data, TSC clock and LAPIC timer), then starts every AP (INIT-SIPI-SIPI trampoline, guarded stacks) and runs
 the same per-core init on each (core-ready barrier, `smp::run_on` cross-core calls, TSC warp check). M0 (workspace,
 xtask, test harness, `cargo xtask ci`), M1 (1.1–1.3), 2.1 (`crates/ring`) and 2.2 (ring mesh, `kernel/src/mesh/`:
-`send`/`send_batch`/`poll` between cores) are done; next: roadmap 2.3.
+`send`/`send_batch`/`poll` between cores) and 2.3 (per-core reactor, `kernel/src/reactor/`: run loop, `spawn`,
+`request`/`notify`, `sleep`/`timeout`) are done (M2 complete); next: roadmap 3.1.
 
 ## How we work
 
@@ -48,8 +49,9 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
 - `rust-toolchain.toml` pins `nightly-2026-11-28` with `rust-src`, `llvm-tools-preview`, `rustfmt`, `clippy`, `miri`.
   Kernel target: `x86_64-unknown-none`. Edition 2024.
 - Workspace: `kernel` (has `forced-target = "x86_64-unknown-none"`), `xtask` (host), `crates/*` (no_std logic crates,
-  host-tested; today `timeconv` and `ring` (package `spsc-ring`: the bounded lock-free SPSC ring for cross-core
-  messages; loom models under `--cfg loom`). The kernel is a library
+  host-tested; today `timeconv`, `ring` (package `spsc-ring`: the bounded lock-free SPSC ring for cross-core
+  messages) and `exec` (the per-core executor core: inline task slots, wakers, remote-wake inbox, sleep/doorbell
+  handshake, timer heap); loom models under `--cfg loom`). The kernel is a library
   (`kernel/src/lib.rs`, crate `sifrdb_kernel`: all modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
   (`kernel/src/main.rs`). Kernel tests: `#[test_case]` unit tests inside the module they test (run by the lib's test
   binary); expected-panic and other own-entry-point tests in `kernel/tests/*.rs` with `harness = false`. Panic

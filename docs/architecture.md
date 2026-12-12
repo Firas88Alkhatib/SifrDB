@@ -62,32 +62,47 @@ trampoline page (the lowest free page below 0xA0000, never page 0) and four tran
 free pages below 4 GiB). Planned: DMA buffer pools backed by huge pages, per-core arenas (M3, M7).
 
 ### Concurrency
-Seastar-style shared-nothing ([ADR 0005](decisions/0005-concurrency-shared-nothing-seastar-style.md)). Each core owns
-a key-hash shard and runs a polling reactor; requests are forwarded between cores over lock-free SPSC rings.
-Built today: the ring itself (`crates/ring`, package `spsc-ring`, roadmap 2.1): `Ring<T, N>` with `N` slots inline (power of two), no
-allocation or lock; `split` hands out the one `Producer` and one `Consumer` (`Send`, not `Clone`/`Sync`). The free-running
-`tail` and `head` each sit alone on a 128-byte block (the adjacent-line prefetcher's unit), and the slots start right
-after them on a 128-byte boundary; each handle keeps its own index and a cached copy of the other side's, so an
-operation for `k` items reads the other side's line only when the cache shows fewer than `min(k, N)`. Batch operations
-(`push_slice`, `push_iter`, `pop_slice`, `pop_batch`, `consume`) reload at most once and publish the index once. Each
-core keeps its handles in its own memory. Release stores of an index pair with the other side's Acquire loads (crate docs). Checked with unit tests,
-proptest against a `VecDeque`, loom (exhaustive) and miri.
+Seastar-style shared-nothing ([ADR 0005](decisions/0005-concurrency-shared-nothing-seastar-style.md)). Each core owns a
+key-hash shard and runs a polling reactor; requests are forwarded between cores over lock-free SPSC rings. Built today:
+the ring itself (`crates/ring`, package `spsc-ring`, roadmap 2.1): `Ring<T, N>` with `N` slots inline (power of two), no
+allocation or lock; `split` hands out the one `Producer` and one `Consumer` (`Send`, not `Clone`/`Sync`). The
+free-running `tail` and `head` each sit alone on a 128-byte block (the adjacent-line prefetcher's unit), and the slots
+start right after them on a 128-byte boundary; each handle keeps its own index and a cached copy of the other side's, so
+an operation for `k` items reads the other side's line only when the cache shows fewer than `min(k, N)`. Batch
+operations (`push_slice`, `push_iter`, `pop_slice`, `pop_batch`, `consume`) reload at most once and publish the index
+once. Each core keeps its handles in its own memory. Release stores of an index pair with the other side's Acquire loads
+(crate docs). Checked with unit tests, proptest against a `VecDeque`, loom (exhaustive) and miri.
 
 The ring mesh (`kernel/src/mesh/`, roadmap 2.2): one `Ring<Message, 256>` for every ordered pair of cores, built by
-`mesh::init` after `smp::init`. `Message` is one 64-byte line (`kind`, `flags`, `tag`, six `u64` of payload; the
-source is the ring it came on). A receiving core's `N − 1` inbound rings are one power-of-two block from LLFree (64 KiB at 4 cores, 1 MiB at 64, 4 MiB for 128–253 cores, 8 MiB up to 256; not the
-heap), allocated by that core (its LLFree reservation, so core-local memory); total `N · (N − 1) · (256 + 64 · 256)`
-bytes (≈ 195 KiB at 4 cores, ≈ 64 MiB at 64). Each core's `N − 1` producers and `N − 1` consumers live in a
-128-byte-aligned handle set it allocated itself and reaches through `PerCPU.mesh` (one GS-relative load); producers are
-staged by the receiver at setup and moved into the sender's own set, so each set is only written by its owner.
-`mesh::send(dst, msg) -> Result<(), SendError>` (`Full` / `NoSuchCore` / `NotReady`, message handed back),
-`send_batch(dst, &[Message]) -> Result<usize, BatchError>` and `poll(max, |src, msg|)` (round-robin over the inbound
-rings from the one after the last served, one index publish per ring batch, so a flooding source can't starve another)
-take no lock and allocate nothing; they are not reentrant and not for interrupt handlers, but a `poll` callback may
-`send`. A nested `poll` panics in debug builds and returns 0 in release, and a core inside `poll` does not serve
-`run_on` calls while it waits, so no call can nest a `poll`. `run_on` stays for boot and control. Measured (KVM,
-4 vCPUs, two APs, release): round trip median 90 ns / p99 130 ns and ~208 M msgs/s one-way in batches of 32 (debug
-~270 ns, ~76 M msgs/s).
+`mesh::init` after `smp::init`. `Message` is one 64-byte line (`kind`, `flags`, `tag`, six `u64` of payload; the source
+is the ring it came on). A receiving core's `N − 1` inbound rings are one power-of-two block from LLFree (64 KiB at 4
+cores, 1 MiB at 64, 4 MiB for 128–253 cores, 8 MiB up to 256; not the heap), allocated by that core (its LLFree
+reservation, so core-local memory); total `N · (N − 1) · (256 + 64 · 256)` bytes (≈ 195 KiB at 4 cores, ≈ 64 MiB at 64).
+Each core's `N − 1` producers and `N − 1` consumers live in a 128-byte-aligned handle set it allocated itself and
+reaches through `PerCPU.mesh` (one GS-relative load); producers are staged by the receiver at setup and moved into the
+sender's own set, so each set is only written by its owner. `mesh::send(dst, msg) -> Result<(), SendError>` (`Full` /
+`NoSuchCore` / `NotReady`, message handed back), `send_batch(dst, &[Message]) -> Result<usize, BatchError>` and
+`poll(max, |src, msg|)` (round-robin over the inbound rings from the one after the last served, one index publish per
+ring batch, so a flooding source can't starve another) take no lock and allocate nothing; they are not reentrant and not
+for interrupt handlers, but a `poll` callback may `send`. A nested `poll` panics in debug builds and returns 0 in
+release, and a core inside `poll` does not serve `run_on` calls while it waits, so no call can nest a `poll`. `run_on`
+stays for boot and control. Measured (KVM, 4 vCPUs, two APs, release): round trip median 90 ns / p99 130 ns and ~208 M
+msgs/s one-way in batches of 32 (debug ~270 ns, ~76 M msgs/s).
+
+The reactor (`kernel/src/reactor/`, executor logic in `crates/exec`, roadmap 2.3): every core has one `Reactor` in its
+own memory (reached through `PerCPU.reactor`): an allocation-free executor (futures inline in 256 fixed 512-byte
+slots, FIFO ready queue, wakers are a `(core, slot, generation)` word, so a stale waker is a no-op; local wakes use no
+atomics, remote wakes set bits in the owner's lock-free inbox), a timer heap, a pending-request table and a
+deferred-reply queue (≈ 171 KiB per core). A pass serves `run_on` calls, polls one mesh batch (messages go to a
+static `kind → fn` handler table or complete a pending request by tag), fires due timers and polls at most 64 tasks,
+then rings the doorbells it owes: sends and remote wakes inside a pass only mark the destination, and the pass ends
+with one fence and one load of each marked core's sleep flag (an IPI only to a core that announced a sleep, so a busy
+core never gets one). A source's ring is read only while the replies fit the ring back (or the deferred queue), so a
+peer that stops reading stalls only its own traffic. After 100 µs idle a core sleeps: `cli`, announce on its sleep
+flag (full fence), re-check every input it would read, arm the LAPIC one-shot for the next timer, `sti; hlt`. APs
+live in the loop; the BSP runs it inside `block_on`. API: `spawn`, `spawn_on`, `request(dst, msg).await`, `sleep`,
+`timeout`, `block_on`. Measured (KVM release): request/response median ~160 ns, ~30 M req/s with 32 tasks
+pipelining.
 
 ### Drivers
 PCIe through ECAM (ACPI MCFG). NVMe with an I/O queue pair per core, and modern virtio-net with a queue pair per core.
@@ -107,7 +122,7 @@ compaction ([ADR 0002](decisions/0002-storage-per-core-wal-and-lsm.md)). No file
 |---|---|
 | `kernel/` | the bootable kernel (`x86_64-unknown-none`): lib `sifrdb_kernel` (`src/lib.rs`) + thin bin (`src/main.rs`); in-QEMU tests as `#[test_case]` in modules and `tests/*.rs` (`harness = false`) |
 | `xtask/` | host build, run, test, E2E and benchmark driver ([ADR 0008](decisions/0008-build-tooling-xtask.md)) |
-| `crates/*` | host-tested no_std logic crates: `timeconv` and `ring` (package `spsc-ring`) today; later `resp`, `wal`, `lsm`, `shard` |
+| `crates/*` | host-tested no_std crates: `timeconv`, `ring` (`spsc-ring`), `exec`; later `resp`, `wal`, `lsm`, `shard` |
 | `bench/` | benchmark baseline ([ADR 0007](decisions/0007-performance-target.md)) |
 
 ## Decisions index

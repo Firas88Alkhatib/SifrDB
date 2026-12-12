@@ -1,0 +1,22 @@
+[package]
+name = "exec"
+description = "SifrDB's per-core async executor core: inline task table, allocation-free wakers, remote-wake inbox, sleep/doorbell protocol, timer heap"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+
+# Only built for the loom model checker: `RUSTFLAGS="--cfg loom" cargo test -p exec --release --tests` (the `loom`
+# stage of `cargo xtask ci`). Under `cfg(loom)` the crate's atomics are loom's (see `src/sync.rs`), so the library
+# itself needs it (a dev-dependency is invisible to the library); normal and kernel builds never compile it.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7.3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }

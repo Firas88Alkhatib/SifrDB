@@ -1,0 +1,886 @@
+//! The per-core reactor (roadmap 2.3, ADR 0005): one allocation-free async executor (`crates/exec`) per core, in that
+//! core's own memory, and the polling run loop around it.
+//!
+//! # Run loop
+//!
+//! Each pass ([`Reactor::turn`]): serve `run_on` control calls (APs), poll the ring mesh (one batch of at most
+//! [`POLL_BATCH`] messages, dispatched to the request/reply logic in `request`), expire due timers (waking their
+//! tasks), then poll at most [`TASK_BUDGET`] ready tasks, so a busy task set can't starve I/O polling; then ring the
+//! doorbells the pass owes (below). When passes have found nothing for [`IDLE_POLL`], the core sleeps
+//! ([`Reactor::sleep`]): with interrupts off it announces the sleep on its [`exec::SleepFlag`] (swap, full fence),
+//! re-checks every input (ready tasks and remote wakes, pending calls, the inbound rings it would read, due timers),
+//! and if all are empty arms the LAPIC one-shot for the next timer deadline (if any) and runs `sti; hlt`. STI's
+//! interrupt shadow means an IPI that arrives after the re-check still ends the `hlt`.
+//!
+//! **Doorbells per pass.** A mesh `send` or remote wake made inside a pass (by a handler or a task) only sets the
+//! destination's bit in this core's doorbell mask; the pass ends with one fence (`exec::publish_fence`) and one load
+//! of each marked core's sleep flag. Outside a pass (the BSP outside `block_on`, `run_on` bodies, a `run_on` wait, raw
+//! mesh users) every send checks at once.
+//!
+//! **Reading only what it can answer.** A reply goes back on the ring to the request's source. The loop reads a
+//! source's ring only while no reply to that source is deferred, and takes at most as many messages as the ring back
+//! has room for (at least one), within the deferred queue's free room; the sleep re-check ignores rings it would not
+//! read (a deferred reply arms a retry timer instead). So a peer that stops reading stalls only its own traffic.
+//!
+//! What wakes a sleeping core: a `run_on` call (its own IPI, `CALL_VECTOR`), a mesh message or a remote task wake
+//! (the sender sees the sleep flag and sends the doorbell IPI `WAKE_VECTOR`, at most one per announced sleep), or the
+//! LAPIC timer (`TIMER_VECTOR`). The handlers only count and EOI; the loop finds the work.
+//!
+//! # Who runs it
+//!
+//! Every AP enters the loop after per-core init and `reactor::init` (`call::serve` hands over), and never leaves it.
+//! The BSP keeps running the boot path and the tests; it drives its own executor only inside [`block_on`] (which runs
+//! the same loop, minus `run_on` serving, until its future completes). So tasks spawned on the BSP, requests to the BSP
+//! and remote wakes of BSP tasks make progress only while the BSP is in `block_on`. The BSP joins the reactor for good
+//! in a later task.
+//!
+//! # Rules
+//!
+//! Not from interrupt handlers (spawn, wakes, requests, timers all use this core's state without locks). `block_on` is
+//! not reentrant: not from inside a task, a message handler, or another `block_on` (each panics). A task may call
+//! `run_on`; while it waits, this core serves incoming calls but runs no tasks (the wait first rings the doorbells
+//! the pass owes). A task or handler must not spin waiting for another core: its pass's doorbells go out only when
+//! the pass ends.
+//!
+//! # Memory
+//!
+//! Per core, one heap allocation made by that core (`Reactor`): the executor (`TASKS` slots of `TASK_SLOT` bytes,
+//! ≈ 140 KiB), the timer heap, the pending-request table and the deferred-reply queue, ≈ 171 KiB in all (logged by
+//! `init`). Per core in statics: its sleep flag and its counters, each on its own 128-byte block.
+
+mod request;
+mod timer;
+
+#[cfg(test)]
+mod tests;
+
+use alloc::{alloc::Layout, vec::Vec};
+use core::{
+    cell::{Cell, UnsafeCell},
+    future::Future,
+    mem::{MaybeUninit, offset_of},
+    pin::{Pin, pin},
+    ptr,
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    task::{Context, Poll, Waker},
+};
+
+use exec::{Inbox, SleepFlag, TimerHeap};
+use spin::Once;
+use x86_64::instructions::interrupts;
+
+pub use exec::TaskId;
+pub use request::{
+    FLAG_NO_HANDLER, FLAG_NO_REPLY, FLAG_REPLY, FLAG_REQUEST, Handler, Request, RequestError, kinds, notify, request,
+};
+pub use timer::{Elapsed, Sleep, Timeout, sleep, sleep_until, timeout};
+
+use crate::{
+    cpu::{
+        apic_id_of, cpu_count, get_cpu_id,
+        idt::{TIMER_VECTOR, WAKE_VECTOR},
+        per_cpu::{PerCPU, get_cpu_info, with_local_apic},
+        smp::call::{self, CallError, run_on, run_on_all},
+    },
+    mesh,
+    time::{self, Duration},
+};
+
+/// Task slots per core.
+pub const TASKS: usize = 256;
+/// Bytes of one task slot: the largest future `spawn` accepts (a request with a timeout fits easily).
+pub const TASK_SLOT: usize = 512;
+/// Timers per core (one per sleeping `sleep`/`timeout`).
+pub const TIMERS: usize = 256;
+/// Requests in flight per core. At most half a ring, so the replies to them and this core's own requests to the same
+/// peer fit one ring together.
+pub const PENDING: usize = mesh::RING_CAPACITY / 2;
+/// Most messages one pass takes from the mesh.
+pub const POLL_BATCH: usize = 64;
+/// Most task polls in one pass.
+pub const TASK_BUDGET: usize = 64;
+/// How long a run loop keeps polling after its last work before it sleeps (see `Idle`).
+pub const IDLE_POLL: Duration = Duration::from_micros(100);
+/// Replies that found their ring full, kept for the next pass.
+const DEFERRED: usize = POLL_BATCH;
+/// How soon a core with deferred replies retries when it would otherwise sleep (it gets no doorbell when the peer
+/// drains its ring).
+const DEFERRED_RETRY: Duration = Duration::from_micros(50);
+
+const MAX_CPUS: usize = call::MAX_CPUS;
+const _: () = assert!(MAX_CPUS <= exec::MAX_CORES, "a waker must be able to name every core");
+
+/// The kernel's [`exec::Runtime`]: the current core from GS, this core's executor from `PerCPU`, other cores'
+/// inboxes from a table built by `init`, doorbells by IPI.
+pub struct Kernel;
+
+type Exec = exec::Executor<Kernel, TASKS, TASK_SLOT>;
+
+impl exec::Runtime for Kernel {
+    #[inline]
+    fn current_core() -> usize {
+        get_cpu_id()
+    }
+
+    #[inline]
+    fn wake_local(index: usize, generation: u64) {
+        if let Some(reactor) = local() {
+            reactor.exec.wake_local(index, generation);
+        }
+    }
+
+    #[inline]
+    fn wake_remote(core: usize, index: usize, generation: u64) {
+        let Some(inbox) = INBOXES.get().and_then(|inboxes| inboxes.get(core)) else { return };
+        // SAFETY: `init` stored the address of every core's inbox, inside its reactor, which is never freed.
+        unsafe { &*(*inbox as *const Inbox<TASKS>) }.wake(index, generation);
+        doorbell(core);
+    }
+}
+
+/// Words of the per-pass doorbell mask (one bit per core).
+const DOORBELL_WORDS: usize = MAX_CPUS.div_ceil(64);
+
+/// One core's reactor. Built in place by that core in `init` (one heap allocation, never freed or moved, so the
+/// executor in it is pinned); reached only through that core's `PerCPU` (GS), except the executor's inbox.
+pub(crate) struct Reactor {
+    exec: Exec,
+    me: usize,
+    timers: OwnerCell<TimerHeap<Waker, TIMERS>>,
+    requests: request::Pending,
+    deferred: OwnerCell<Deferred>,
+    /// The LAPIC one-shot this core armed last. Re-armed unless the deadline is the same, the timer has not fired
+    /// since, and nothing else programmed the timer since (`LapicState::timer_epoch` unchanged).
+    armed: Cell<Option<Armed>>,
+    /// Inside a pass's batched part: sends and remote wakes mark `doorbells` instead of checking at once.
+    batching: Cell<bool>,
+    /// Cores this pass published work for (bit per core); rung at the end of the pass.
+    doorbells: [Cell<u64>; DOORBELL_WORDS],
+    /// Inside `block_on`.
+    blocking: Cell<bool>,
+}
+
+/// What `arm_timer` last armed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Armed {
+    /// Deadline in ns of `time::now()`.
+    deadline: u64,
+    /// This core's timer-interrupt count when armed.
+    fired: u64,
+    /// `LapicState::timer_epoch` right after arming.
+    epoch: u64,
+}
+
+/// A `RefCell` for one core's reactor state that can be built in place (the parts are KiB large, and a debug build
+/// would copy them through the stack several times): [`with`](OwnerCell::with) lends `&mut T` for a closure and panics
+/// if that closure (or anything it calls) asks again.
+struct OwnerCell<T> {
+    lent: Cell<bool>,
+    value: UnsafeCell<T>,
+}
+
+impl<T> OwnerCell<T> {
+    #[inline]
+    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        assert!(!self.lent.replace(true), "reactor state re-entered (from a callback or an interrupt handler)");
+        // SAFETY: `lent` was false, so no other `&mut` to the value exists, and it stays true until `f` returns. The
+        // reactor is used only by its own core (it is not `Sync`, and only reached through this core's `PerCPU`).
+        let result = f(unsafe { &mut *self.value.get() });
+        self.lent.set(false);
+        result
+    }
+
+    /// Writes the flag and returns where the value goes.
+    ///
+    /// # Safety
+    ///
+    /// `p` is valid for writes of `Self`; the caller then initializes the value through the returned pointer.
+    unsafe fn init_in_place(p: *mut Self) -> *mut T {
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            ptr::addr_of_mut!((*p).lent).write(Cell::new(false));
+            UnsafeCell::raw_get(ptr::addr_of!((*p).value))
+        }
+    }
+}
+
+/// Replies that found the requester's ring full: sent first thing in the next passes, in order per destination.
+struct Deferred {
+    items: [(usize, mesh::Message); DEFERRED],
+    len: usize,
+}
+
+/// Per-core counters, written only by their core (plain load and store), readable from any core.
+#[repr(C, align(128))]
+struct Stats {
+    /// Times the run loop came back from `hlt`.
+    halts: AtomicU64,
+    /// Sleeps announced (some end at the re-check, without `hlt`).
+    announced: AtomicU64,
+    /// Mesh messages dispatched.
+    messages: AtomicU64,
+    /// Requests answered (replies sent or deferred).
+    served: AtomicU64,
+    /// Replies that matched no waiting request (it timed out or was dropped).
+    stale_replies: AtomicU64,
+    /// `sleep`s that found the timer heap full (they poll instead).
+    timer_overflows: AtomicU64,
+    /// One-way messages of a kind with no handler (dropped).
+    unknown_kinds: AtomicU64,
+}
+
+impl Stats {
+    const fn new() -> Stats {
+        Stats {
+            halts: AtomicU64::new(0),
+            announced: AtomicU64::new(0),
+            messages: AtomicU64::new(0),
+            served: AtomicU64::new(0),
+            stale_replies: AtomicU64::new(0),
+            timer_overflows: AtomicU64::new(0),
+            unknown_kinds: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Bumps an owner-written counter without a locked instruction.
+#[inline(always)]
+fn bump(counter: &AtomicU64, by: u64) {
+    counter.store(counter.load(Ordering::Relaxed) + by, Ordering::Relaxed);
+}
+
+/// Each core's sleep flag, alone on a 128-byte block: every sender to that core loads it after each send.
+static SLEEP: [SleepFlag; MAX_CPUS] = [const { SleepFlag::new() }; MAX_CPUS];
+static STATS: [Stats; MAX_CPUS] = [const { Stats::new() }; MAX_CPUS];
+
+/// Every core's inbox address, by CPU index (read-only after `init`).
+static INBOXES: Once<Vec<usize>> = Once::new();
+
+/// Global flags every pass reads, together on one 128-byte block that stays shared in every core's cache: `local()`
+/// loads `ready` on every use, and `poll_mesh` loads `detached` on the same line, so the test hook costs no extra
+/// line. Written only by `init` (once) and by [`detach_mesh`] (tests and diagnostics), never on the hot path.
+#[repr(C, align(128))]
+struct Global {
+    /// Set once every core has its reactor.
+    ready: AtomicBool,
+    /// Holders of [`detach_mesh`] guards: while nonzero no reactor polls the mesh.
+    detached: AtomicUsize,
+}
+
+static GLOBAL: Global = Global { ready: AtomicBool::new(false), detached: AtomicUsize::new(0) };
+
+#[inline(always)]
+fn detached() -> bool {
+    GLOBAL.detached.load(Ordering::Relaxed) != 0
+}
+
+/// This core's reactor, once `init` is done.
+#[inline(always)]
+fn local() -> Option<&'static Reactor> {
+    if !GLOBAL.ready.load(Ordering::Acquire) {
+        return None;
+    }
+    let reactor: *const Reactor;
+    // SAFETY: `ready` is set only after `init`, which runs after `smp::init`: every core then ran `per_cpu_init` (GS
+    // points at its `PerCPU`, `repr(C)`) and stored its reactor pointer at this offset (in `setup`, on that core).
+    unsafe {
+        core::arch::asm!(
+            "mov {p}, qword ptr gs:[{offset}]",
+            p = out(reg) reactor,
+            offset = const offset_of!(PerCPU, reactor),
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    // SAFETY: the reactor is never freed or moved; shared access is fine (its mutable parts are `Cell`s and
+    // `RefCell`s, used only by this core).
+    unsafe { reactor.as_ref() }
+}
+
+/// Whether this core's reactor is ready (`call::serve` then hands the AP to [`run_ap`]).
+pub(crate) fn ready_here() -> bool {
+    local().is_some()
+}
+
+/// Call after publishing work for core `cpu` (a mesh message, an inbox mark): rings its doorbell if it announced a
+/// sleep. Inside a pass of this core's loop it only marks `cpu` (the pass rings once at its end); otherwise a full
+/// fence and one load of `cpu`'s sleep flag, and the IPI only if it sleeps.
+#[inline]
+pub(crate) fn doorbell(cpu: usize) {
+    if let Some(reactor) = local()
+        && reactor.batching.get()
+    {
+        if let Some(word) = reactor.doorbells.get(cpu / 64) {
+            word.set(word.get() | 1 << (cpu % 64));
+        }
+        return;
+    }
+    if let Some(flag) = SLEEP.get(cpu)
+        && flag.needs_doorbell()
+    {
+        send_doorbell(cpu);
+    }
+}
+
+/// Rings the doorbells this core's current pass owes and stops batching until the guard is dropped: for code that
+/// waits inside a pass (`run_on`'s wait), so the cores it sent to don't sleep through the wait.
+pub(crate) fn unbatched() -> Unbatched {
+    let Some(reactor) = local() else { return Unbatched(false) };
+    let was = reactor.batching.replace(false);
+    if was {
+        reactor.flush_doorbells();
+    }
+    Unbatched(was)
+}
+
+/// Guard of [`unbatched`]: batching resumes when dropped.
+pub(crate) struct Unbatched(bool);
+
+impl Drop for Unbatched {
+    fn drop(&mut self) {
+        if self.0
+            && let Some(reactor) = local()
+        {
+            reactor.batching.set(true);
+        }
+    }
+}
+
+#[cold]
+fn send_doorbell(cpu: usize) {
+    let Some(apic_id) = apic_id_of(cpu) else { return };
+    // SAFETY: only cores past `per_cpu_init` publish work (the mesh and wakers exist after `smp::init`); the closure
+    // does not re-enter `with_local_apic`; the target handles `WAKE_VECTOR` with an EOI. `write_icr` fences before an
+    // x2APIC WRMSR, so the work is visible before the IPI.
+    unsafe { with_local_apic(|lapic| lapic.send_ipi(apic_id, WAKE_VECTOR)) };
+}
+
+#[inline]
+fn now_ns() -> u64 {
+    time::now().as_nanos()
+}
+
+/// This core's LAPIC timer interrupts so far (`PerCPU::timer_interrupts`).
+fn timer_interrupts() -> u64 {
+    // SAFETY: the reactor runs only on cores past `per_cpu_init`.
+    unsafe { get_cpu_info() }.timer_interrupts.load(Ordering::Relaxed)
+}
+
+impl Reactor {
+    /// # Safety
+    ///
+    /// `p` is valid for writes of a `Reactor`, aligned, and never moved or freed afterwards.
+    unsafe fn init_in_place(p: *mut Reactor, me: usize) {
+        // SAFETY: forwarded from the caller; each field is written once through a raw pointer to it. The executor and
+        // the request table are built in place (large), the rest by value.
+        unsafe {
+            Exec::init_in_place(&mut *ptr::addr_of_mut!((*p).exec).cast::<MaybeUninit<Exec>>(), me);
+            ptr::addr_of_mut!((*p).me).write(me);
+            let timers = OwnerCell::init_in_place(ptr::addr_of_mut!((*p).timers));
+            TimerHeap::init_in_place(&mut *timers.cast::<MaybeUninit<TimerHeap<Waker, TIMERS>>>());
+            request::Pending::init_in_place(ptr::addr_of_mut!((*p).requests));
+            let deferred = OwnerCell::init_in_place(ptr::addr_of_mut!((*p).deferred));
+            let items = ptr::addr_of_mut!((*deferred).items).cast::<(usize, mesh::Message)>();
+            for i in 0..DEFERRED {
+                items.add(i).write((0, mesh::Message::default()));
+            }
+            ptr::addr_of_mut!((*deferred).len).write(0);
+            ptr::addr_of_mut!((*p).armed).write(Cell::new(None));
+            ptr::addr_of_mut!((*p).batching).write(Cell::new(false));
+            ptr::addr_of_mut!((*p).doorbells).write([const { Cell::new(0) }; DOORBELL_WORDS]);
+            ptr::addr_of_mut!((*p).blocking).write(Cell::new(false));
+        }
+    }
+
+    /// The executor, pinned (the reactor never moves).
+    #[inline(always)]
+    fn exec(&'static self) -> Pin<&'static Exec> {
+        Pin::static_ref(&self.exec)
+    }
+
+    fn stats(&self) -> &'static Stats {
+        &STATS[self.me]
+    }
+
+    /// One pass of the run loop; whether it did anything.
+    fn turn(&'static self, serve_calls: bool) -> bool {
+        // Calls first, unbatched: a call body may wait for another core it sent to.
+        let mut worked = serve_calls && call::serve_pending_here();
+        self.batching.set(true);
+        worked |= self.poll_mesh() != 0;
+        worked |= self.expire_timers() != 0;
+        worked |= self.exec().run_ready(TASK_BUDGET) != 0;
+        self.batching.set(false);
+        self.flush_doorbells();
+        worked
+    }
+
+    /// Rings every doorbell marked since the last flush: one fence for all of them (after their publishes), then one
+    /// load of each marked core's sleep flag (`exec::publish_fence`).
+    #[inline]
+    fn flush_doorbells(&self) {
+        if self.doorbells.iter().all(|word| word.get() == 0) {
+            return;
+        }
+        exec::publish_fence();
+        for (i, word) in self.doorbells.iter().enumerate() {
+            let mut bits = word.replace(0);
+            while bits != 0 {
+                let cpu = i * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if SLEEP.get(cpu).is_some_and(SleepFlag::needs_doorbell_fenced) {
+                    send_doorbell(cpu);
+                }
+            }
+        }
+    }
+
+    /// Takes one batch from the mesh and dispatches it; returns how many messages. First retries deferred replies;
+    /// reads each source only as far as `read_limit` allows.
+    fn poll_mesh(&'static self) -> usize {
+        if detached() {
+            return 0;
+        }
+        self.flush_deferred();
+        let taken = mesh::poll_limited(
+            POLL_BATCH,
+            |src, waiting| self.read_limit(src, waiting),
+            |src, msg| request::dispatch(self, src, msg),
+        );
+        if taken != 0 {
+            bump(&self.stats().messages, taken as u64);
+        }
+        taken
+    }
+
+    /// How many of the `waiting` messages from `src` this pass may take, so that every reply fits the ring back to
+    /// `src` or the deferred queue: none while a reply to `src` is deferred (its ring back is full, and the replies to
+    /// it stay in order) or the queue is full; otherwise up to the free slots of the ring back, at least one (whose
+    /// reply may then be deferred: a peer that stops reading holds at most about one queue entry), and at most the
+    /// queue's free room (a handler may also send to `src`, using up that ring's room).
+    fn read_limit(&self, src: usize, waiting: usize) -> usize {
+        let room = self.deferred.with(|deferred| {
+            let held = &deferred.items[..deferred.len];
+            if held.iter().any(|&(dst, _)| dst == src) { 0 } else { DEFERRED - deferred.len }
+        });
+        let wanted = waiting.min(room);
+        if wanted == 0 {
+            return 0;
+        }
+        mesh::room_to(src, wanted).unwrap_or(0).clamp(1, wanted)
+    }
+
+    /// Sends what it can of the deferred replies (in order per destination).
+    fn flush_deferred(&self) {
+        self.deferred.with(|deferred| {
+            if deferred.len == 0 {
+                return;
+            }
+            let mut kept = 0;
+            for i in 0..deferred.len {
+                let (dst, msg) = deferred.items[i];
+                // A destination whose earlier reply is still waiting keeps the order: don't send past it.
+                let blocked = deferred.items[..kept].iter().any(|&(d, _)| d == dst);
+                if blocked || mesh::send(dst, msg).is_err() {
+                    deferred.items[kept] = (dst, msg);
+                    kept += 1;
+                }
+            }
+            deferred.len = kept;
+        })
+    }
+
+    /// Sends a reply, or defers it if the ring back is full (`read_limit` guarantees room).
+    fn send_reply(&self, dst: usize, reply: mesh::Message) {
+        self.deferred.with(|deferred| {
+            // Behind replies already deferred to `dst`, to keep the order.
+            let behind = deferred.items[..deferred.len].iter().any(|&(d, _)| d == dst);
+            if !behind {
+                match mesh::send(dst, reply) {
+                    Ok(()) => return,
+                    Err(mesh::SendError::Full(_)) => {}
+                    // `dst` sent the request, so it exists and the mesh is up.
+                    Err(mesh::SendError::NoSuchCore(_) | mesh::SendError::NotReady(_)) => return,
+                }
+            }
+            let len = deferred.len;
+            if let Some(slot) = deferred.items.get_mut(len) {
+                *slot = (dst, reply);
+                deferred.len += 1;
+            } else {
+                // Unreachable: `read_limit` takes at most as many messages as there is room for replies.
+                debug_assert!(false, "deferred-reply queue overflow on CPU {}", self.me);
+            }
+        })
+    }
+
+    /// Wakes every task whose timer is due; returns how many.
+    fn expire_timers(&self) -> usize {
+        let Some(next) = self.timers.with(|t| t.next_deadline()) else { return 0 };
+        let now = now_ns();
+        if next > now {
+            return 0;
+        }
+        let mut fired = 0;
+        loop {
+            // The heap is lent only for the pop: `wake` (which only queues a task here) runs outside it.
+            let due = self.timers.with(|t| t.pop_due(now));
+            let Some(waker) = due else { break };
+            waker.wake();
+            fired += 1;
+        }
+        fired
+    }
+
+    /// The sleep re-check: whether any input has work (after `SleepFlag::announce`).
+    fn has_work(&self, serve_calls: bool) -> bool {
+        self.exec.has_work()
+            || (serve_calls && call::pending_here())
+            || (!detached() && mesh::has_pending(|src, waiting| self.read_limit(src, waiting)))
+            || self.timers.with(|t| t.next_deadline()).is_some_and(|deadline| deadline <= now_ns())
+    }
+
+    /// Sleeps until an interrupt unless the re-check finds work (module docs). Interrupts must be enabled.
+    fn sleep(&self, serve_calls: bool) {
+        debug_assert!(interrupts::are_enabled(), "the reactor sleeps with interrupts off on CPU {}", self.me);
+        let flag = &SLEEP[self.me];
+        // Normally empty (each pass flushes); before the announce, so a peer this core owes a doorbell is not left
+        // asleep while this one sleeps too.
+        self.flush_doorbells();
+        interrupts::disable();
+        flag.announce();
+        bump(&self.stats().announced, 1);
+        if self.has_work(serve_calls) {
+            flag.awake();
+            interrupts::enable();
+            return;
+        }
+        self.arm_timer();
+        // `sti; hlt`: an interrupt that arrived since `cli` (a doorbell after the re-check) ends the `hlt` at once.
+        interrupts::enable_and_hlt();
+        flag.awake();
+        bump(&self.stats().halts, 1);
+    }
+
+    /// Arms the LAPIC one-shot for the next timer deadline (or a deferred-reply retry), unless it is already armed for
+    /// it and has not fired. Interrupts off.
+    fn arm_timer(&self) {
+        let next = self.timers.with(|t| t.next_deadline());
+        let retry =
+            self.deferred.with(|d| d.len != 0).then(|| now_ns().saturating_add(DEFERRED_RETRY.as_nanos() as u64));
+        let deadline = match (next, retry) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(d), None) | (None, Some(d)) => d,
+            (None, None) => return,
+        };
+        let fired = timer_interrupts();
+        // SAFETY: this core finished `per_cpu_init`; the closures do not re-enter `with_local_apic`; `TIMER_VECTOR`'s
+        // handler EOIs.
+        let epoch = unsafe { with_local_apic(|lapic| lapic.timer_epoch()) };
+        if self.armed.get() == Some(Armed { deadline, fired, epoch }) {
+            return;
+        }
+        let delay = Duration::from_nanos(deadline.saturating_sub(now_ns()));
+        // SAFETY: as above.
+        let epoch = unsafe {
+            with_local_apic(|lapic| {
+                lapic.arm_oneshot(TIMER_VECTOR, delay);
+                lapic.timer_epoch()
+            })
+        };
+        self.armed.set(Some(Armed { deadline, fired, epoch }));
+    }
+}
+
+/// The run loop of an AP, forever. Called by `call::serve` once [`ready_here`].
+pub(crate) fn run_ap() -> ! {
+    let Some(reactor) = local() else { crate::cpu::halt_loop() };
+    let mut idle = Idle::new();
+    loop {
+        if idle.should_sleep(reactor.turn(true)) {
+            reactor.sleep(true);
+        }
+    }
+}
+
+/// When an idle loop sleeps: after [`IDLE_POLL`] of passes that found nothing. Polling that long keeps the latency of
+/// a request that arrives soon after the last one at a few hundred ns instead of a halted vCPU's wakeup (an IPI, a VM
+/// entry: tens of µs under KVM), at the cost of the core for that long after the last work.
+struct Idle {
+    /// TSC when the passes started finding nothing.
+    since: Option<u64>,
+    ticks: u64,
+}
+
+impl Idle {
+    fn new() -> Idle {
+        Idle { since: None, ticks: time::nanos_to_tsc(IDLE_POLL) }
+    }
+
+    /// After a pass that did (`worked`) or did not do anything: whether to sleep now.
+    #[inline]
+    fn should_sleep(&mut self, worked: bool) -> bool {
+        if worked {
+            self.since = None;
+            return false;
+        }
+        let now = time::tsc::read();
+        match self.since {
+            None => {
+                self.since = Some(now);
+                false
+            }
+            Some(start) if now.wrapping_sub(start) >= self.ticks => {
+                self.since = None;
+                true
+            }
+            Some(_) => {
+                core::hint::spin_loop();
+                false
+            }
+        }
+    }
+}
+
+/// Builds every core's reactor. Call once on the BSP after `mesh::init`. Each core allocates its own (`run_on_all`),
+/// then the APs leave `call::serve` for the run loop.
+pub fn init() -> Result<(), &'static str> {
+    if INBOXES.get().is_some() {
+        return Err("reactor: already initialized");
+    }
+    let cpus = cpu_count();
+    if cpus > MAX_CPUS {
+        return Err("reactor: more cores than MAX_CPUS");
+    }
+    let mut reactors = alloc::vec![0usize; cpus];
+    let mut took_part = 0;
+    // On a failure the reactors already built are leaked: boot fails anyway.
+    run_on_all(setup, 0, |cpu, reactor| {
+        reactors[cpu] = reactor as usize;
+        took_part += 1;
+    })
+    .map_err(|_| "reactor: a core did not run its setup")?;
+    if took_part != cpus || reactors.contains(&0) {
+        return Err("reactor: a core could not build its reactor");
+    }
+    INBOXES.call_once(|| {
+        reactors
+            .iter()
+            // SAFETY: each address is a reactor built by `setup`, never freed.
+            .map(|&r| unsafe { &*(r as *const Reactor) }.exec.inbox() as *const Inbox<TASKS> as usize)
+            .collect()
+    });
+    // Release: a core that sees `ready` sees its own reactor pointer (it stored it) and `INBOXES`.
+    GLOBAL.ready.store(true, Ordering::Release);
+    // Wake every AP from `call::serve`'s `hlt`, so it sees `ready` and enters the run loop.
+    run_on_all(|_| 0, 0, |_, _| {}).map_err(|_| "reactor: an AP did not enter the run loop")?;
+    info!(
+        "reactor: {cpus} cores, {TASKS} tasks x {TASK_SLOT} B, {TIMERS} timers, {PENDING} requests in flight; {} KiB \
+         per core",
+        size_of::<Reactor>() / 1024
+    );
+    Ok(())
+}
+
+/// On each core: builds its reactor and stores it in its `PerCPU`. Returns the reactor's address, or 0.
+fn setup(_: usize) -> u64 {
+    let layout = Layout::new::<Reactor>();
+    // SAFETY: `layout` has a nonzero size.
+    let p = unsafe { alloc::alloc::alloc(layout) }.cast::<Reactor>();
+    if p.is_null() {
+        error!("reactor: out of heap (CPU {})", get_cpu_id());
+        return 0;
+    }
+    // SAFETY: a fresh allocation of a `Reactor`'s layout, never freed or moved.
+    unsafe { Reactor::init_in_place(p, get_cpu_id()) };
+    // SAFETY: `run_on_all` runs this on cores past `per_cpu_init`.
+    unsafe { get_cpu_info() }.reactor.set(p);
+    p as u64
+}
+
+/// Why [`spawn`] refused a future; each variant hands it back.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SpawnError<F> {
+    /// The reactor is not up yet (before `reactor::init`).
+    NotReady(F),
+    /// Every task slot of this core is taken: retry after a task completed.
+    Full(F),
+    /// The future is larger than [`TASK_SLOT`] or over-aligned: it never fits.
+    TooBig(F),
+}
+
+impl<F> SpawnError<F> {
+    pub fn into_inner(self) -> F {
+        match self {
+            SpawnError::NotReady(f) | SpawnError::Full(f) | SpawnError::TooBig(f) => f,
+        }
+    }
+}
+
+/// Spawns `future` on this core's executor (no allocation). It first runs in the next pass of this core's loop (on
+/// the BSP: inside `block_on`).
+pub fn spawn<F: Future<Output = ()> + 'static>(future: F) -> Result<TaskId, SpawnError<F>> {
+    let Some(reactor) = local() else { return Err(SpawnError::NotReady(future)) };
+    reactor.exec().spawn(future).map_err(|e| match e {
+        exec::SpawnError::Full(f) => SpawnError::Full(f),
+        exec::SpawnError::TooBig(f) => SpawnError::TooBig(f),
+    })
+}
+
+/// Why [`spawn_on`] failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnOnError {
+    /// The control call to that core failed (no such core, the BSP, busy, timed out, ...).
+    Call(CallError),
+    /// That core's reactor is not up.
+    NotReady,
+    /// That core's task table is full.
+    Full,
+    /// The future does not fit a task slot.
+    TooBig,
+}
+
+/// Control plane: runs `make(arg)` on core `cpu` (through `run_on`) and spawns the future it returns there. Returns
+/// once it is spawned (it then runs in that core's loop). Allocates a small job record; not for the hot path.
+pub fn spawn_on<F: Future<Output = ()> + 'static>(
+    cpu: usize,
+    make: fn(usize) -> F,
+    arg: usize,
+) -> Result<(), SpawnOnError> {
+    struct Job<F> {
+        make: fn(usize) -> F,
+        arg: usize,
+    }
+    fn run<F: Future<Output = ()> + 'static>(job: usize) -> u64 {
+        // SAFETY: `job` came from `Box::into_raw` in `spawn_on`, and this call (run once) owns it.
+        let job = unsafe { alloc::boxed::Box::from_raw(job as *mut Job<F>) };
+        match spawn((job.make)(job.arg)) {
+            Ok(_) => 0,
+            Err(SpawnError::NotReady(_)) => 1,
+            Err(SpawnError::Full(_)) => 2,
+            Err(SpawnError::TooBig(_)) => 3,
+        }
+    }
+    let job = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(Job { make, arg }));
+    match run_on(cpu, run::<F>, job as usize) {
+        Ok(0) => Ok(()),
+        Ok(1) => Err(SpawnOnError::NotReady),
+        Ok(2) => Err(SpawnOnError::Full),
+        Ok(_) => Err(SpawnOnError::TooBig),
+        Err(e) => {
+            // Every error but a timeout means the call never ran, so the job is still ours; after a timeout the target
+            // may still run it (and free it), so it is leaked here.
+            if !matches!(e, CallError::Timeout(_)) {
+                // SAFETY: from `Box::into_raw` above, and no core took it.
+                drop(unsafe { alloc::boxed::Box::from_raw(job) });
+            }
+            Err(SpawnOnError::Call(e))
+        }
+    }
+}
+
+/// Runs this core's loop until `future` completes, polling `future` itself (in place, not in a task slot, so it may
+/// borrow and be any size) whenever it is woken. On the BSP this is how its executor runs at all; on an AP it may be
+/// used inside a `run_on` call (the AP's loop is paused meanwhile; this loop serves calls too).
+///
+/// # Panics
+///
+/// Before `reactor::init`, from inside a task's poll, a message handler or another `block_on` on this core, or with
+/// interrupts disabled (debug builds, when it would sleep).
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    let reactor = local().expect("reactor::block_on before reactor::init");
+    assert!(!reactor.exec.is_running(), "reactor::block_on from inside a task on CPU {}", reactor.me);
+    assert!(
+        !mesh::polling_here(),
+        "reactor::block_on from inside a mesh poll callback (a message handler) on CPU {}",
+        reactor.me
+    );
+    assert!(!reactor.blocking.replace(true), "nested reactor::block_on on CPU {}", reactor.me);
+    let serve_calls = call::is_online(reactor.me);
+    let mut future = pin!(future);
+    let waker = reactor.exec.root_waker();
+    let mut cx = Context::from_waker(&waker);
+    // A stale root wake from an earlier `block_on` costs at most one extra poll; clear it anyway.
+    reactor.exec.take_root_wake();
+    let mut idle = Idle::new();
+    let output = loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            break output;
+        }
+        loop {
+            let worked = reactor.turn(serve_calls);
+            if reactor.exec.take_root_wake() {
+                break;
+            }
+            if idle.should_sleep(worked) {
+                reactor.sleep(serve_calls);
+                if reactor.exec.take_root_wake() {
+                    break;
+                }
+            }
+        }
+    };
+    reactor.blocking.set(false);
+    output
+}
+
+/// Diagnostics and tests: stops every reactor from polling the mesh until the guard is dropped, so code that uses
+/// `mesh::send`/`poll` directly (the mesh's own tests) sees every message. Call on the BSP; returns once every AP has
+/// finished the mesh poll it may have been in (a no-op call to every AP). Reactors still run tasks, timers and calls.
+#[doc(hidden)]
+pub fn detach_mesh() -> MeshDetached {
+    GLOBAL.detached.fetch_add(1, Ordering::SeqCst);
+    // An AP serves calls only between passes of its loop (never inside `mesh::poll`), and the call's acquire of the
+    // request orders the flag before its next pass.
+    let _ = run_on_all(|_| 0, 0, |_, _| {});
+    MeshDetached(())
+}
+
+/// Guard of [`detach_mesh`].
+#[doc(hidden)]
+pub struct MeshDetached(());
+
+impl Drop for MeshDetached {
+    fn drop(&mut self) {
+        GLOBAL.detached.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Times core `cpu`'s run loop came back from `hlt`.
+pub fn halts(cpu: usize) -> u64 {
+    STATS.get(cpu).map_or(0, |s| s.halts.load(Ordering::Relaxed))
+}
+
+/// Whether core `cpu` announced a sleep that has not ended (a snapshot).
+pub fn is_sleeping(cpu: usize) -> bool {
+    SLEEP.get(cpu).is_some_and(SleepFlag::is_sleeping)
+}
+
+/// One-way messages core `cpu` dropped because no handler knows their kind.
+pub fn unknown_kinds(cpu: usize) -> u64 {
+    STATS.get(cpu).map_or(0, |s| s.unknown_kinds.load(Ordering::Relaxed))
+}
+
+/// Replies core `cpu` received that matched no waiting request.
+pub fn stale_replies(cpu: usize) -> u64 {
+    STATS.get(cpu).map_or(0, |s| s.stale_replies.load(Ordering::Relaxed))
+}
+
+/// Requests core `cpu` answered.
+pub fn requests_served(cpu: usize) -> u64 {
+    STATS.get(cpu).map_or(0, |s| s.served.load(Ordering::Relaxed))
+}
+
+/// This core's tasks spawned and not completed (0 before `init`).
+pub fn live_tasks() -> usize {
+    local().map_or(0, |r| r.exec.live())
+}
+
+/// This core's requests in flight (0 before `init`).
+pub fn requests_in_flight() -> usize {
+    local().map_or(0, |r| r.requests.in_flight())
+}
+
+/// This core's armed timers (0 before `init`).
+pub fn timers_armed() -> usize {
+    local().map_or(0, |r| r.timers.with(|t| t.len()))
+}

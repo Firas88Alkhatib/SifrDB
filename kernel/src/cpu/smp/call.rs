@@ -10,8 +10,10 @@
 //!
 //! An AP that finished per-core init runs [`serve`]: with interrupts off it scans its slots, and if nothing is pending
 //! it sleeps with `sti; hlt` (STI's one-instruction interrupt shadow means an IPI that arrives after the scan still
-//! wakes the `hlt`, so a wakeup is never lost). The IPI handler only counts and EOIs; calls run in the idle loop with
-//! interrupts enabled, so they may take exceptions and interrupts (their own LAPIC timer, say). A serving AP that is
+//! wakes the `hlt`, so a wakeup is never lost). Once `reactor::init` has built every core's reactor, `serve` hands the
+//! AP to the reactor's run loop, which serves the slots the same way ([`serve_pending_here`], [`pending_here`] in its
+//! sleep re-check). The IPI handler only counts and EOIs; calls run in the idle loop with interrupts enabled, so they
+//! may take exceptions and interrupts (their own LAPIC timer, say). A serving AP that is
 //! itself waiting for a call keeps serving its own slots meanwhile, so two APs calling each other (or A → B → A) do
 //! not deadlock.
 //!
@@ -75,8 +77,6 @@ const _: () = assert!(size_of::<Slot>() == 128 && align_of::<Slot>() == 64);
 struct Core {
     /// Set once the core runs `serve`.
     online: AtomicBool,
-    /// Times `serve` came back from `hlt` (proves the idle loop sleeps instead of spinning).
-    halts: AtomicU64,
 }
 
 impl Slot {
@@ -209,6 +209,9 @@ impl Calls {
     /// running calls to itself meanwhile, so mutual and nested calls between APs complete; except inside a mesh `poll`
     /// callback, where calls to this core wait until `poll` returns.
     fn wait(&self, slot: &Slot, seq: u64, me: usize, start: u64, timeout_ticks: u64) -> Option<u64> {
+        // A wait inside a reactor pass (a task or handler calling `run_on`): ring the doorbells the pass owes now, and
+        // let the calls served meanwhile check theirs at once (they may wait for the cores they send to).
+        let _unbatched = crate::reactor::unbatched();
         // Inside a mesh `poll` callback this core must not run calls: one could `poll` again (mesh module docs). They
         // stay pending and run once `poll` has returned.
         let serving = self.cores[me].online.load(Ordering::Relaxed) && !crate::mesh::polling_here();
@@ -238,7 +241,7 @@ pub(super) fn init(cpus: usize) -> Result<(), &'static str> {
     CALLS.call_once(|| Calls {
         cpus,
         slots: (0..cpus * cpus).map(|_| Slot::new()).collect(),
-        cores: (0..cpus).map(|_| Core { online: AtomicBool::new(false), halts: AtomicU64::new(0) }).collect(),
+        cores: (0..cpus).map(|_| Core { online: AtomicBool::new(false) }).collect(),
     });
     Ok(())
 }
@@ -255,8 +258,7 @@ pub(super) fn set_online() -> Result<(), &'static str> {
 }
 
 /// Whether core `cpu` serves calls.
-#[cfg(test)]
-pub fn is_online(cpu: usize) -> bool {
+pub(crate) fn is_online(cpu: usize) -> bool {
     CALLS.get().and_then(|c| c.cores.get(cpu)).is_some_and(|c| c.online.load(Ordering::Acquire))
 }
 
@@ -361,8 +363,20 @@ pub fn run_on_all(f: fn(usize) -> u64, arg: usize, mut each: impl FnMut(usize, u
     first_error.map_or(Ok(()), Err)
 }
 
-/// The idle loop of an AP after per-core init: serves its slots, sleeping in `hlt` between calls. Interrupts must be
-/// set up on this core (`per_cpu_init`).
+/// Runs every call pending for this core (one pass); whether any ran. For the reactor's run loop: this core must
+/// serve calls (an AP after `set_online`), interrupts enabled.
+pub(crate) fn serve_pending_here() -> bool {
+    CALLS.get().is_some_and(|calls| calls.serve_pending(get_cpu_id()))
+}
+
+/// Whether a call to this core is waiting (the reactor's re-check before it sleeps).
+pub(crate) fn pending_here() -> bool {
+    CALLS.get().is_some_and(|calls| calls.served_by(get_cpu_id()).iter().any(Slot::pending))
+}
+
+/// The idle loop of an AP after per-core init: serves its slots, sleeping in `hlt` between calls, until this core's
+/// reactor is ready; then runs the reactor's loop instead (which serves the slots too). Interrupts must be set up on
+/// this core (`per_cpu_init`).
 pub(super) fn serve() -> ! {
     let me = get_cpu_id();
     let Some(calls) = CALLS.get() else {
@@ -371,14 +385,15 @@ pub(super) fn serve() -> ! {
         crate::cpu::halt_loop()
     };
     // `ap_entry` already marked this core online (`set_online`) before it reported `Ready`.
-    let core = &calls.cores[me];
     loop {
+        // `reactor::init` kicks every AP with a call once the reactors are ready, so a sleeping AP gets here.
+        if crate::reactor::ready_here() {
+            crate::reactor::run_ap();
+        }
         interrupts::disable();
         if !calls.served_by(me).iter().any(Slot::pending) {
             // `sti; hlt`: an IPI that arrives after the scan above is taken in `hlt`, not lost.
             interrupts::enable_and_hlt();
-            // Only this core writes `halts`: a plain load and store, no locked instruction.
-            core.halts.store(core.halts.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
             continue;
         }
         interrupts::enable();
@@ -386,19 +401,14 @@ pub(super) fn serve() -> ! {
     }
 }
 
-/// Times core `cpu`'s idle loop came back from `hlt`.
-#[cfg(test)]
-pub fn halts(cpu: usize) -> u64 {
-    CALLS.get().and_then(|c| c.cores.get(cpu)).map_or(0, |c| c.halts.load(Ordering::Relaxed))
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::boxed::Box;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    use super::{CallError, halts, run_on, run_on_all, run_on_with_timeout};
+    use super::{CallError, run_on, run_on_all, run_on_with_timeout};
     use crate::cpu::{CPU_MAP, get_cpu_id, per_cpu::get_cpu_info};
+    use crate::reactor::halts;
     use crate::time::Duration;
 
     fn cpu_count() -> usize {
@@ -424,14 +434,22 @@ mod tests {
         }
     }
 
-    /// 1000 round trips to each AP, each one through the wakeup IPI, with the AP sleeping in `hlt` between them.
+    /// 300 round trips to each AP, each one through the wakeup IPI, with the AP sleeping in `hlt` between them (in
+    /// the reactor's run loop, which serves the calls and sleeps after `reactor::IDLE_POLL` without work: each call
+    /// waits for that).
     #[test_case]
     fn many_round_trips_use_the_wakeup_ipi_and_the_ap_halts_between_calls() {
-        const ROUNDS: usize = 1000;
+        const ROUNDS: usize = 300;
         for cpu in 1..cpu_count() {
             let ipis_before = run_on(cpu, call_ipis, 0).expect("call failed");
             let halts_before = halts(cpu);
             for i in 0..ROUNDS {
+                let asleep = || crate::reactor::is_sleeping(cpu);
+                let deadline = crate::time::now() + Duration::from_secs(1);
+                while !asleep() {
+                    assert!(crate::time::now() < deadline, "CPU {cpu} never went to sleep");
+                    core::hint::spin_loop();
+                }
                 assert_eq!(run_on(cpu, this_cpu, i), Ok(((cpu as u64) << 32) | i as u64));
             }
             let ipis = run_on(cpu, call_ipis, 0).expect("call failed") - ipis_before;

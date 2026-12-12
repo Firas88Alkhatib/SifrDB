@@ -155,7 +155,7 @@ pub fn new_lapic() -> Result<LapicState, &'static str> {
     });
 
     let tsc_deadline = CpuId::new().get_feature_info().is_some_and(|f| f.has_tsc_deadline());
-    Ok(LapicState { lapic, regs: LapicRegs::current(), lvt_timer: None, tsc_deadline })
+    Ok(LapicState { lapic, regs: LapicRegs::current(), lvt_timer: None, tsc_deadline, timer_epoch: 0 })
 }
 
 /// This core's LAPIC register access, read from `PerCPU` with one GS-relative load (no `Once`, no function pointer).
@@ -221,11 +221,20 @@ pub struct LapicState {
     lvt_timer: Option<u32>,
     /// CPUID.01H:ECX[24]: the LAPIC timer supports TSC-deadline mode.
     tsc_deadline: bool,
+    /// Bumped by everything that programs the timer (`arm_oneshot`, `disarm`, `measure_timer_hz`), so a user that
+    /// caches "armed for deadline D" (the reactor) can tell whether anyone touched the timer since its own arming.
+    timer_epoch: u64,
 }
 
 impl LapicState {
     pub fn regs(&self) -> LapicRegs {
         self.regs
+    }
+
+    /// How many times the timer was programmed (armed, disarmed or calibrated) on this core: equal values mean nothing
+    /// touched the timer in between.
+    pub fn timer_epoch(&self) -> u64 {
+        self.timer_epoch
     }
 
     /// Whether `arm_oneshot` uses TSC-deadline mode (otherwise a one-shot count from the calibrated timer frequency).
@@ -254,6 +263,7 @@ impl LapicState {
             return None;
         }
         self.lvt_timer = None;
+        self.timer_epoch += 1;
         // SAFETY: `&mut self` is this core's state (see the type docs). Masking the timer, setting one-shot mode and
         // the divider, and loading a count only affect this core's LAPIC timer, which nothing else is using while it
         // is masked; the count is cleared again before returning.
@@ -291,11 +301,11 @@ impl LapicState {
     /// # Panics
     ///
     /// In count mode, if `time::init_lapic_timer` has not run.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests; the reactor (roadmap 2.3) arms timers"))]
     pub fn arm_oneshot(&mut self, vector: u8, delay: Duration) {
         debug_assert!(vector >= 32, "vectors 0..32 are exceptions");
         let mode = if self.tsc_deadline { LVT_MODE_TSC_DEADLINE } else { LVT_MODE_ONE_SHOT };
         let lvt = u32::from(vector) | mode;
+        self.timer_epoch += 1;
         if self.lvt_timer != Some(lvt) {
             // SAFETY: `&mut self` is this core's state. Programming the LVT Timer (unmasked, `vector`, one-shot or
             // TSC-deadline) only affects this core's timer interrupt; the caller provides a handler for `vector`.
@@ -324,7 +334,7 @@ impl LapicState {
     }
 
     /// Cancels a pending `arm_oneshot` (an interrupt already pending in the IRR is still delivered).
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests; the reactor (roadmap 2.3) arms timers"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests; the reactor lets a stale arming fire instead"))]
     pub fn disarm(&mut self) {
         // SAFETY: `&mut self` is this core's state. A zero deadline / zero count stops this core's timer; masking it
         // too means a later mode change can't fire it by accident.
@@ -336,13 +346,14 @@ impl LapicState {
             self.regs.write(LVT_TIMER, u32::from(TIMER_VECTOR) | LVT_MASKED);
         }
         self.lvt_timer = None;
+        self.timer_epoch += 1;
     }
 
     /// Sends a fixed IPI with `vector` to this core. x2APIC: the SELF IPI MSR (one WRMSR). xAPIC: `write_icr` with
     /// the "self" shorthand (the destination is ignored).
     ///
     /// `vector` must have an IDT handler that ends with an EOI.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests; the reactor (roadmap 2.3) arms timers"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
     pub fn send_self_ipi(&mut self, vector: u8) {
         debug_assert!(vector >= 32, "vectors 0..32 are exceptions");
         if self.regs.is_x2apic() {
@@ -402,7 +413,7 @@ impl LapicState {
     }
 
     /// Whether `vector` is in service on this core (its handler started and has not sent an EOI yet).
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests; the reactor (roadmap 2.3) arms timers"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
     pub fn is_in_service(&self, vector: u8) -> bool {
         let word = u32::from(vector / 32);
         let reg = Reg { msr: ISR0.msr + word, mmio: ISR0.mmio + 0x10 * u64::from(word) };

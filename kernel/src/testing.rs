@@ -30,7 +30,7 @@ pub fn exit_qemu(code: QemuExitCode) -> ! {
     crate::cpu::halt_loop()
 }
 
-/// A test the runner can execute: prints its name, runs, prints `[ok]`. A failure panics, and the panic handler
+/// A test the runner can execute: prints its name, runs, prints `[ok]` and its wall time. A failure panics, and the panic handler
 /// prints `[failed]` and exits with `QemuExitCode::Failed`.
 pub trait Testable {
     /// The full path of the test function (e.g. `sifrdb_kernel::time::tests::busy_wait_10ms_matches_the_pm_timer`),
@@ -46,8 +46,11 @@ impl<T: Fn()> Testable for T {
 
     fn run(&self) {
         s_print!("{}... ", self.name());
+        let start = crate::time::now();
         self();
-        s_println!("[ok]");
+        // Each test's wall time, to find the slow ones (`time::now` is up: the runner starts after `init`).
+        let micros = (crate::time::now() - start).as_micros();
+        s_println!("[ok] ({}.{} ms)", micros / 1000, micros % 1000 / 100);
     }
 }
 

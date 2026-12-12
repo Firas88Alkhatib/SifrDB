@@ -903,3 +903,33 @@ mod model {
         }
     }
 }
+
+/// `free` and `available` report from the cache when it covers the request and load the other side's index only when
+/// it does not; a `consume` of at most what `available` reported loads nothing more.
+#[test]
+fn free_and_available_load_the_other_index_only_when_the_cache_falls_short() {
+    let ring: Ring<u32, 8> = Ring::new();
+    let (mut tx, mut rx) = ring.split().unwrap();
+    assert_eq!(tx.free(8), 8);
+    assert_eq!(tx.refreshes, 0);
+    assert_eq!(tx.push_slice(&[1, 2, 3, 4, 5]), 5);
+    // Cached: 3 free. A request of up to 3 is answered from the cache, a larger one loads `head` (still 3).
+    assert_eq!(tx.free(3), 3);
+    assert_eq!(tx.refreshes, 0);
+    assert_eq!(tx.free(4), 3);
+    assert_eq!(tx.refreshes, 1);
+    // The consumer's cache is empty: one load, which sees 5; then a consume of up to 5 loads nothing.
+    assert_eq!(rx.available(1), 5);
+    assert_eq!(rx.refreshes, 1);
+    assert_eq!(rx.consume(5, |_| {}), 5);
+    assert_eq!(rx.refreshes, 1);
+    assert_eq!(rx.available(1), 0);
+    assert_eq!(rx.refreshes, 2);
+    // The producer's stale cache under-reports until a request it cannot cover.
+    assert_eq!(tx.free(3), 3);
+    assert_eq!(tx.free(8), 8);
+    assert_eq!(tx.refreshes, 2);
+    // `wanted` above `N` is clamped: a full cache answers without a load.
+    assert_eq!(tx.free(usize::MAX), 8);
+    assert_eq!(tx.refreshes, 2);
+}

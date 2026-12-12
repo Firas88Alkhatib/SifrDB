@@ -46,6 +46,19 @@ harness = false
 name = "mesh_reentry"
 harness = false
 
+# Expected-panic tests: a forbidden `reactor::block_on` (nested, from a task, from a mesh poll callback).
+[[test]]
+name = "block_on_nested"
+harness = false
+
+[[test]]
+name = "block_on_task"
+harness = false
+
+[[test]]
+name = "block_on_in_poll"
+harness = false
+
 [dependencies]
 bootloader_api = "0.11.17"
 spin = "0.12.3"
@@ -60,6 +73,8 @@ raw-cpuid = "11.6.0"
 x2apic = "0.5.1"
 timeconv = { path = "../crates/timeconv" }
 spsc-ring = { path = "../crates/ring" }
+# The executor core of the reactor (roadmap 2.3): task table, wakers, remote-wake inbox, doorbell flag, timer heap.
+exec = { path = "../crates/exec" }
 # Not a new crate: `buddy-slab-allocator` already depends on it. Without `smp` its `SpinRaw` locks (the heap's buddy
 # allocator and per-CPU slabs) compile to no-ops, which is only sound on one core (roadmap 1.3).
 ax-kspin = { version = "0.3.17", default-features = false, features = ["smp"] }

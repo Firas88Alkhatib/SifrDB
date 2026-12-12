@@ -354,6 +354,14 @@ impl<'a, T, const N: usize> Producer<'a, T, N> {
         slot.with_mut(|slot| unsafe { slot.write(MaybeUninit::new(item)) });
     }
 
+    /// Free slots, for a caller about to write up to `wanted` items: at least `min(wanted, free now)` (exact when it is
+    /// below that) and at most `N`. Loads the consumer's index only if the cached count is below `min(wanted, N)`,
+    /// like the push operations.
+    #[inline]
+    pub fn free(&mut self, wanted: usize) -> usize {
+        self.free_for(wanted)
+    }
+
     /// Pushes `item`, or gives it back if the ring is full.
     #[inline]
     pub fn try_push(&mut self, item: T) -> Result<(), T> {
@@ -530,6 +538,14 @@ impl<'a, T, const N: usize> Consumer<'a, T, N> {
         // SAFETY: the caller guarantees the slot holds an item, whose write happens-before this read (the `Acquire`
         // load of `tail`); the producer will not write it until we publish a `head` past it.
         slot.with(|slot| unsafe { (*slot).assume_init_read() })
+    }
+
+    /// Items waiting, for a caller about to read up to `wanted` of them: at least `min(wanted, available now)` and at
+    /// most `N`. Loads the producer's index only if the cached count is below `min(wanted, N)`, like the pop
+    /// operations (a following `consume(k)` with `k` at most the result loads nothing).
+    #[inline]
+    pub fn available(&mut self, wanted: usize) -> usize {
+        self.available_for(wanted)
     }
 
     /// Pops the oldest item, or `None` if the ring is empty.

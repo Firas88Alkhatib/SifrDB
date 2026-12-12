@@ -28,10 +28,14 @@
 //! # Hot path
 //!
 //! [`send`], [`send_batch`] and [`poll`] take no lock and allocate nothing: one load of a read-only flag, one
-//! GS-relative load of the handle-set pointer, then the ring operation. They need `&mut` access to this core's handles,
-//! so the rule is: **not reentrant and not from interrupt handlers** (a handler interrupting `send` and sending itself
-//! would alias the producer). `send` may be called from a `poll` callback (replies): `send` borrows only the
-//! producers, `poll` only the consumers.
+//! GS-relative load of the handle-set pointer, then the ring operation. After a successful `send` or `send_batch` (one
+//! per batch) the sender calls `reactor::doorbell`: inside a reactor pass that only marks the receiver (the pass ends
+//! with one fence and one load of each marked receiver's sleep flag); elsewhere it is a full fence and one load of the
+//! receiver's sleep flag (alone on its 128-byte block) at once. The doorbell IPI goes only to a receiver that announced
+//! a sleep, so a sleeping receiver wakes and a running one costs no IPI. They need `&mut` access to this core's
+//! handles, so the rule is: **not reentrant and not from interrupt handlers** (a handler interrupting `send` and
+//! sending itself would alias the producer). `send` may be called from a `poll` callback (replies): `send` borrows only
+//! the producers, `poll` only the consumers.
 //!
 //! `poll` marks the consumers busy in every build (one owner-only `Cell`): a nested `poll` panics in debug builds and
 //! returns 0 in release builds instead of aliasing them. A `poll` callback may call `run_on`/`run_on_all`, but a core
@@ -110,10 +114,10 @@ const _: () = assert!(RING_BYTES.is_multiple_of(spsc_ring::INDEX_ALIGN) && align
 /// shares its lines.
 const HANDLES_ALIGN: usize = 128;
 
-/// One core's view of the mesh: its handles and its inbound block. Followed in the same allocation by
-/// `[Tx; N − 1]` (outbound, slot `j` ↔ destination `cpu_of(j)`), `[Rx; N − 1]` (inbound, slot `j` ↔ source
-/// `cpu_of(j)`) and the staging area `[Tx; N − 1]` (the producers of this core's inbound rings, until their senders take
-/// them in `init`). Written only by its own core after `init` (`next` and the debug flags); the rest is read-only.
+/// One core's view of the mesh: its handles and its inbound block. Followed in the same allocation by `[Tx; N − 1]`
+/// (outbound, slot `j` ↔ destination `cpu_of(j)`), `[Rx; N − 1]` (inbound, slot `j` ↔ source `cpu_of(j)`) and the
+/// staging area `[Tx; N − 1]` (the producers of this core's inbound rings, until their senders take them in `init`).
+/// Written only by its own core after `init` (`next` and the debug flags); the rest is read-only.
 #[repr(C, align(128))]
 pub struct LocalMesh {
     /// This core's index.
@@ -438,7 +442,11 @@ pub enum BatchError {
 pub fn send(dst: usize, msg: Message) -> Result<(), SendError> {
     let Some(mesh) = local() else { return Err(SendError::NotReady(msg)) };
     let Some(slot) = mesh.slot(dst) else { return Err(SendError::NoSuchCore(msg)) };
-    mesh.with_producer(slot, |tx| tx.try_push(msg)).map_err(SendError::Full)
+    mesh.with_producer(slot, |tx| tx.try_push(msg)).map_err(SendError::Full)?;
+    // After the push (its Release store of `tail`): the receiver's sleep re-check sees the message, or the doorbell
+    // check (now, or at the end of this reactor pass) sees the receiver's sleep flag (`exec::SleepFlag`).
+    crate::reactor::doorbell(dst);
+    Ok(())
 }
 
 /// Sends as many messages from the front of `msgs` to `dst` as fit, published at once; returns how many (`Ok(0)` if
@@ -447,7 +455,39 @@ pub fn send(dst: usize, msg: Message) -> Result<(), SendError> {
 pub fn send_batch(dst: usize, msgs: &[Message]) -> Result<usize, BatchError> {
     let Some(mesh) = local() else { return Err(BatchError::NotReady) };
     let Some(slot) = mesh.slot(dst) else { return Err(BatchError::NoSuchCore) };
-    Ok(mesh.with_producer(slot, |tx| tx.push_slice(msgs)))
+    let sent = mesh.with_producer(slot, |tx| tx.push_slice(msgs));
+    if sent > 0 {
+        // One doorbell check per batch (see `send`).
+        crate::reactor::doorbell(dst);
+    }
+    Ok(sent)
+}
+
+/// Whether a message that [`poll_limited`] with the same `limit` would take is waiting: for each inbound ring, one
+/// Acquire load of its `tail` (`N − 1` lines), and `limit(source, waiting)` for the non-empty ones. A snapshot, for the
+/// reactor's re-check before it sleeps (after its sleep flag's fence). `true` while this core is inside a poll (its
+/// consumers are borrowed), `false` before the mesh is up.
+pub(crate) fn has_pending(mut limit: impl FnMut(usize, usize) -> usize) -> bool {
+    let Some(mesh) = local() else { return false };
+    if mesh.polling.get() {
+        return true;
+    }
+    (0..mesh.cpus - 1).any(|slot| {
+        // SAFETY: `slot < N − 1`: one of this core's initialized consumers. Not inside `poll` (checked above), and
+        // only this core uses its handle set, so no `&mut` to the consumers exists; `len` only reads.
+        let waiting = unsafe { &*mesh.consumers.add(slot) }.len();
+        waiting != 0 && limit(mesh.cpu_of(slot), waiting) != 0
+    })
+}
+
+/// Free slots in this core's ring to `dst`, for a caller about to send up to `wanted` messages (`Producer::free`:
+/// loads the receiver's index only if the cached count is below `wanted`). `None` for this core, a core that does
+/// not exist, or before the mesh is up.
+#[inline]
+pub(crate) fn room_to(dst: usize, wanted: usize) -> Option<usize> {
+    let mesh = local()?;
+    let slot = mesh.slot(dst)?;
+    Some(mesh.with_producer(slot, |tx| tx.free(wanted)))
 }
 
 /// Whether this core is inside [`poll`] (its callback is running). `smp::call` does not serve incoming calls while
@@ -463,7 +503,20 @@ pub(crate) fn polling_here() -> bool {
 /// is served within `N − 1` calls. `f` may `send` (e.g. replies) but not `poll` (a nested `poll` panics in debug
 /// builds and returns 0 in release builds); if `f` calls `run_on`, this core serves no calls until `poll` returns.
 #[inline]
-pub fn poll(max: usize, mut f: impl FnMut(usize, Message)) -> usize {
+pub fn poll(max: usize, f: impl FnMut(usize, Message)) -> usize {
+    poll_limited(max, |_, waiting| waiting, f)
+}
+
+/// [`poll`], taking at most `limit(source, waiting)` messages from each non-empty inbound ring (`waiting`: how many it
+/// holds, at least 1, capped at what this call may still take); 0 skips the ring (it stays first in line for the next
+/// call). `limit` runs before the ring's batch, so it sees the effects of `f` on the batches before it. The reactor
+/// uses it to read a source only while it can reply to it.
+#[inline]
+pub(crate) fn poll_limited(
+    max: usize,
+    mut limit: impl FnMut(usize, usize) -> usize,
+    mut f: impl FnMut(usize, Message),
+) -> usize {
     let Some(mesh) = local() else { return 0 };
     let m = mesh.cpus - 1;
     if m == 0 || max == 0 {
@@ -479,7 +532,10 @@ pub fn poll(max: usize, mut f: impl FnMut(usize, Message)) -> usize {
         // SAFETY: `slot < m`: one of this core's initialized consumers. Same rule as `with_producer`: only this core,
         // no nesting (`polling`), so this is the only reference; `f` may `send`, which uses the disjoint producers.
         let rx = unsafe { &mut *mesh.consumers.add(slot) };
-        let taken = rx.consume(max - total, |msg| f(src, msg));
+        let wanted = max - total;
+        let waiting = rx.available(wanted).min(wanted);
+        // `consume` of at most `waiting` loads nothing more.
+        let taken = if waiting == 0 { 0 } else { rx.consume(limit(src, waiting).min(waiting), |msg| f(src, msg)) };
         slot += 1;
         if slot == m {
             slot = 0;

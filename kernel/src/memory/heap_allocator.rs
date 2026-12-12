@@ -29,7 +29,75 @@ const _: () = assert!(
 );
 
 #[global_allocator]
-static ALLOCATOR: GlobalAllocator<PAGE_SIZE> = GlobalAllocator::new();
+static ALLOCATOR: KernelAllocator = KernelAllocator(GlobalAllocator::new());
+
+/// The kernel's global allocator: `buddy-slab-allocator`'s, plus (lib unit-test builds only) a per-core count of
+/// allocations, so tests can prove a code path allocates nothing ([`allocations`]). Every other build forwards
+/// directly.
+struct KernelAllocator(GlobalAllocator<PAGE_SIZE>);
+
+// SAFETY: every method forwards to `GlobalAllocator`'s `GlobalAlloc` implementation (named explicitly: it also has
+// inherent methods of the same names), with the same arguments; the test-only counter has no effect on the memory
+// handed out.
+unsafe impl core::alloc::GlobalAlloc for KernelAllocator {
+    #[inline]
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        #[cfg(test)]
+        count_allocation();
+        // SAFETY: forwarded from the caller.
+        unsafe { core::alloc::GlobalAlloc::alloc(&self.0, layout) }
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: core::alloc::Layout) -> *mut u8 {
+        #[cfg(test)]
+        count_allocation();
+        // SAFETY: forwarded from the caller.
+        unsafe { core::alloc::GlobalAlloc::alloc_zeroed(&self.0, layout) }
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+        // SAFETY: forwarded from the caller.
+        unsafe { core::alloc::GlobalAlloc::dealloc(&self.0, ptr, layout) }
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: core::alloc::Layout, new_size: usize) -> *mut u8 {
+        #[cfg(test)]
+        count_allocation();
+        // SAFETY: forwarded from the caller.
+        unsafe { core::alloc::GlobalAlloc::realloc(&self.0, ptr, layout, new_size) }
+    }
+}
+
+/// Allocations (`alloc`, `alloc_zeroed`, `realloc`) per core, one 128-byte block each (lib unit-test builds).
+#[cfg(test)]
+static ALLOCATIONS: [PaddedCounter; crate::cpu::smp::call::MAX_CPUS] =
+    [const { PaddedCounter(core::sync::atomic::AtomicU64::new(0)) }; crate::cpu::smp::call::MAX_CPUS];
+
+#[cfg(test)]
+#[repr(align(128))]
+struct PaddedCounter(core::sync::atomic::AtomicU64);
+
+#[cfg(test)]
+#[inline]
+fn count_allocation() {
+    // The heap already needs GS (its per-CPU slab is picked by `get_cpu_id`), so this works wherever allocation does.
+    if let Some(counter) = ALLOCATIONS.get(get_cpu_id()) {
+        // Only this core writes its counter: a plain load and store, no locked instruction.
+        counter
+            .0
+            .store(counter.0.load(core::sync::atomic::Ordering::Relaxed) + 1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Heap allocations made on core `cpu` so far (lib unit-test builds): a test reads it before and after a window to
+/// prove the window allocates nothing. Exact for the core it runs on; for another core, a snapshot.
+#[cfg(test)]
+pub fn allocations(cpu: usize) -> u64 {
+    ALLOCATIONS.get(cpu).map_or(0, |c| c.0.load(core::sync::atomic::Ordering::Relaxed))
+}
 
 /// One slab per CPU, indexed by the core index from the CPU map (0 = BSP).
 struct SlabPool {
@@ -92,7 +160,7 @@ pub fn init() -> Result<(), &'static str> {
     // and it is mapped through the physical-memory offset mapping.
     let heap = unsafe { slice::from_raw_parts_mut(phys_to_virt_mut::<u8>(heap_phys), HEAP_SIZE) };
     // SAFETY: `heap` is writable and stays valid for the kernel's lifetime (it's never returned to any allocator).
-    unsafe { ALLOCATOR.init(heap) }.map_err(|_| "Failed to initialize heap allocator")?;
+    unsafe { ALLOCATOR.0.init(heap) }.map_err(|_| "Failed to initialize heap allocator")?;
     Ok(())
 }
 

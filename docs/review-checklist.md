@@ -12,6 +12,10 @@ these issues are fixed before review instead of after it. Add an item when a rev
   the kernel). x2APIC WRMSR needs `mfence; lfence` before it.
 - Readiness flags: publish everything a flag promises (e.g. "online for calls") before the flag that others wait on.
 - Partial failure in a multi-step operation releases what it already took (slots, frames, claims).
+- A `Drop` whose body can be re-entered through another pointer (runtime callbacks from a dropped future) is UB under
+  Stacked Borrows (the `&mut self` protector): expose a `&self` shutdown, and miri-test re-entry.
+- A software cache of hardware state (e.g. the LAPIC's armed deadline) is invalidated by every writer of that state:
+  key it on a counter the hardware wrapper bumps, never on a heuristic.
 - Code that only works on one core, or by coincidence (a selector value that happens to match, a dependency feature
   that is off), gets a compile-time or runtime assertion.
 
@@ -20,6 +24,12 @@ these issues are fixed before review instead of after it. Add an item when a rev
   core, not ready). No overloaded `0` or `None`.
 - Bounds and limits (`MAX_CPUS`, capacities) are checked once at init with an error, not reported as a misleading
   runtime error later.
+
+- Admission limits (queue room, credits) are per peer, never global: one slow peer must not block traffic from the
+  others. A sleep re-check must ignore inputs the loop will refuse to read, or the core busy-spins.
+- Per-peer backpressure must not create a wait-for cycle: stopping reads from peer P must never depend on P reading
+  us (reserve reply room by credit; a timed-out request keeps its credit until its late reply is read).
+- No fixed sleeps before asserting a cross-core effect in tests: poll with a deadline (TCG is ~10-50x slower).
 
 ## Hot path
 - No allocation, no locks, no false sharing: check the actual layout (offsets, alignment) with a test, not only the

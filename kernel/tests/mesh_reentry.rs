@@ -38,6 +38,8 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     let poll_before = mesh::poll(usize::MAX, |_, _| {});
 
     sifrdb_kernel::init(boot_info).unwrap_or_else(|e| panic!("init failed: {e}"));
+    // This test polls the mesh itself (on CPU 1 too): keep the reactors' run loops away from it. Never dropped.
+    let _raw = sifrdb_kernel::reactor::detach_mesh();
 
     s_print!("mesh_reentry::nested_poll_panics... ");
     if send_before != Err(SendError::NotReady(early)) || batch_before != Err(BatchError::NotReady) || poll_before != 0 {

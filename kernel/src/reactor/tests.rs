@@ -1,0 +1,1666 @@
+//! In-QEMU tests of the reactor (`-smp 4`): task order and wakes on every core, cross-core requests (one, many from
+//! every core to every other, timeouts, errors), sleeping and doorbells, timers, the task table's limits, no
+//! allocation on the request path, and measurements (logged).
+//!
+//! Most tests run their core's loop with `block_on`, on the BSP directly and on APs inside a `run_on` call. Probe
+//! futures use `Rc` (they never leave their core). Tests leave no task, timer or request behind (checked where cheap).
+
+use alloc::{rc::Rc, vec::Vec};
+use core::{
+    cell::{Cell, RefCell},
+    future::{Future, pending, poll_fn},
+    pin::Pin,
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    task::{Context, Poll, Waker},
+};
+
+use super::{
+    Elapsed, RequestError, SpawnError, SpawnOnError, TASK_SLOT, TASKS, block_on, halts, is_sleeping, kinds, live_tasks,
+    request, requests_in_flight, requests_served, sleep, sleep_until, spawn, spawn_on, stale_replies, timeout,
+    timers_armed,
+};
+use crate::{
+    cpu::{
+        cpu_count, get_cpu_id,
+        idt::TIMER_VECTOR,
+        per_cpu::{get_cpu_info, with_local_apic},
+        smp::{
+            barrier::SpinBarrier,
+            call::{CallError, MAX_CPUS, run_on, run_on_all},
+        },
+    },
+    memory::heap_allocations,
+    mesh::{self, Message},
+    time::{self, Duration},
+};
+
+fn cores() -> usize {
+    let n = cpu_count();
+    // xtask runs QEMU with -smp 4: at least one AP, so these tests are not vacuous.
+    assert!(n >= 2, "no APs");
+    n
+}
+
+/// Spins until `done()` or `timeout`; returns `done()`.
+fn spin_until(timeout: Duration, done: impl Fn() -> bool) -> bool {
+    let deadline = time::now() + timeout;
+    while !done() {
+        if time::now() > deadline {
+            return done();
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+fn ns(d: Duration) -> u64 {
+    d.as_nanos() as u64
+}
+
+fn ticks_to_ns(ticks: u64) -> u64 {
+    (u128::from(ticks) * 1_000_000_000 / u128::from(time::tsc_hz().max(1))) as u64
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Test handlers (in `request::HANDLERS` under `cfg(test)`)
+
+/// `kinds::TEST_SILENT`: never replies.
+pub(super) fn silent(_: usize, _: &Message) -> Option<Message> {
+    None
+}
+
+#[repr(C, align(128))]
+struct NoteLog {
+    count: AtomicU64,
+    /// `time::now()` in ns at the last note.
+    at: AtomicU64,
+}
+
+static NOTES: [NoteLog; MAX_CPUS] = [const { NoteLog { count: AtomicU64::new(0), at: AtomicU64::new(0) } }; MAX_CPUS];
+
+/// `kinds::TEST_NOTE`: one-way; counts the note on the receiving core and records when it ran.
+pub(super) fn note(_: usize, _: &Message) -> Option<Message> {
+    let log = &NOTES[get_cpu_id()];
+    log.at.store(time::now().as_nanos(), Ordering::Relaxed);
+    log.count.fetch_add(1, Ordering::Release);
+    None
+}
+
+fn notes(cpu: usize) -> u64 {
+    NOTES[cpu].count.load(Ordering::Acquire)
+}
+
+fn note_message() -> Message {
+    Message::new(kinds::TEST_NOTE, 0)
+}
+
+/// `PerCPU::wake_ipis` of this core.
+fn wake_ipis_here(_: usize) -> u64 {
+    // SAFETY: tests run on cores past `per_cpu_init`.
+    unsafe { get_cpu_info() }.wake_ipis.load(Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Helper futures
+
+/// Completes on its second poll, waking itself in between (one more pass of the loop).
+fn yield_now() -> impl Future<Output = ()> {
+    let mut yielded = false;
+    poll_fn(move |cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+}
+
+/// A count of outstanding tasks; `wait` completes when it reaches 0.
+struct Countdown {
+    left: Cell<usize>,
+    waker: Cell<Option<Waker>>,
+}
+
+impl Countdown {
+    fn new(n: usize) -> Rc<Countdown> {
+        Rc::new(Countdown { left: Cell::new(n), waker: Cell::new(None) })
+    }
+
+    fn done(&self) {
+        self.left.set(self.left.get() - 1);
+        if self.left.get() == 0
+            && let Some(w) = self.waker.take()
+        {
+            w.wake();
+        }
+    }
+
+    fn wait(self: &Rc<Self>) -> impl Future<Output = ()> + use<> {
+        let this = self.clone();
+        poll_fn(move |cx| {
+            if this.left.get() == 0 {
+                Poll::Ready(())
+            } else {
+                this.waker.set(Some(cx.waker().clone()));
+                Poll::Pending
+            }
+        })
+    }
+}
+
+/// Logs each poll, keeps its latest waker, completes on poll `polls` or once `finish` is set; wakes itself during its
+/// first poll if `self_wake` (twice: it must still be polled only once more).
+struct Probe {
+    id: u32,
+    polls: u32,
+    polled: u32,
+    self_wake: bool,
+    finish: Rc<Cell<bool>>,
+    log: Rc<RefCell<Vec<u32>>>,
+    waker: Rc<RefCell<Option<Waker>>>,
+    done: Rc<Countdown>,
+}
+
+impl Future for Probe {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.polled += 1;
+        self.log.borrow_mut().push(self.id);
+        *self.waker.borrow_mut() = Some(cx.waker().clone());
+        if self.polled >= self.polls || self.finish.get() {
+            self.done.done();
+            return Poll::Ready(());
+        }
+        if self.self_wake && self.polled == 1 {
+            cx.waker().wake_by_ref();
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Order and wakes
+
+/// On the calling core: FIFO polls in spawn order, then in wake order; a task woken (twice) during its own poll is
+/// polled exactly once more; a stale waker of a completed task does not poll the slot's next task. Returns 1.
+fn order_here(_: usize) -> u64 {
+    let me = get_cpu_id();
+    let base = live_tasks();
+    let finish = Rc::new(Cell::new(false));
+    let log: Rc<RefCell<Vec<u32>>> = Rc::default();
+    let wakers: Vec<Rc<RefCell<Option<Waker>>>> = (0..6).map(|_| Rc::default()).collect();
+    let done = Countdown::new(6);
+    let probe = |id: u32, polls: u32, self_wake: bool| Probe {
+        id,
+        polls,
+        polled: 0,
+        self_wake,
+        finish: finish.clone(),
+        log: log.clone(),
+        waker: wakers[id as usize].clone(),
+        done: done.clone(),
+    };
+    let take = || core::mem::take(&mut *log.borrow_mut());
+    for id in 0..3 {
+        assert!(spawn(probe(id, u32::MAX, false)).is_ok());
+    }
+    block_on(yield_now());
+    assert_eq!(take(), [0, 1, 2], "CPU {me}: first polls not in spawn order");
+    for id in [2, 0, 1] {
+        wakers[id].borrow().as_ref().expect("polled").wake_by_ref();
+    }
+    block_on(yield_now());
+    assert_eq!(take(), [2, 0, 1], "CPU {me}: polls not in wake order");
+
+    // Probe 3 wakes itself twice in its first poll; it completes on its third poll, which only a further wake gives.
+    assert!(spawn(probe(3, 3, true)).is_ok());
+    block_on(sleep(Duration::from_millis(2)));
+    assert_eq!(take(), [3, 3], "CPU {me}: a task woken during its poll was not polled exactly once more");
+
+    // Probe 4 completes on its first poll; probe 5 takes its slot (the free list is LIFO); 4's waker is then stale.
+    let four = spawn(probe(4, 1, false)).unwrap_or_else(|_| panic!("spawn failed"));
+    block_on(yield_now());
+    assert_eq!(take(), [4]);
+    let five = spawn(probe(5, u32::MAX, false)).unwrap_or_else(|_| panic!("spawn failed"));
+    assert_eq!(five.index, four.index, "CPU {me}: the freed slot was not reused");
+    assert_eq!(five.generation, four.generation + 1);
+    block_on(yield_now());
+    assert_eq!(take(), [5]);
+    wakers[4].borrow().as_ref().expect("polled").wake_by_ref();
+    block_on(sleep(Duration::from_millis(1)));
+    assert_eq!(take(), [], "CPU {me}: a stale waker polled the slot's next task");
+
+    // Finish everything: 0, 1, 2, 3 and 5 are pending.
+    finish.set(true);
+    for id in [0, 1, 2, 3, 5] {
+        wakers[id].borrow().as_ref().expect("polled").wake_by_ref();
+    }
+    block_on(done.wait());
+    assert_eq!(live_tasks(), base, "CPU {me}: tasks left behind");
+    1
+}
+
+#[test_case]
+fn tasks_run_in_fifo_order_and_stale_wakers_are_no_ops_on_every_core() {
+    let mut took_part = 0;
+    run_on_all(order_here, 0, |_, one| took_part += one).expect("run_on_all failed");
+    assert_eq!(took_part as usize, cores(), "not every core ran the test");
+}
+
+#[test_case]
+fn spawn_on_starts_a_task_on_another_core() {
+    static RAN_ON: AtomicU64 = AtomicU64::new(u64::MAX);
+    async fn make(arg: usize) {
+        RAN_ON.store(get_cpu_id() as u64 * 100 + arg as u64, Ordering::Release)
+    }
+    for cpu in 1..cores() {
+        RAN_ON.store(u64::MAX, Ordering::Release);
+        assert_eq!(spawn_on(cpu, make, 7), Ok(()));
+        assert!(spin_until(Duration::from_secs(1), || RAN_ON.load(Ordering::Acquire) != u64::MAX), "never ran");
+        assert_eq!(RAN_ON.load(Ordering::Acquire), cpu as u64 * 100 + 7);
+    }
+    // On the BSP it runs in the next `block_on`.
+    RAN_ON.store(u64::MAX, Ordering::Release);
+    assert_eq!(spawn_on(0, make, 3), Ok(()));
+    assert_eq!(RAN_ON.load(Ordering::Acquire), u64::MAX, "a BSP task ran outside block_on");
+    block_on(yield_now());
+    assert_eq!(RAN_ON.load(Ordering::Acquire), 3);
+    let n = cores();
+    assert_eq!(spawn_on(n, make, 0), Err(SpawnOnError::Call(CallError::NoSuchCpu(n))));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The task table
+
+/// On the calling core: spawns until the table is full (no allocation, `Full` hands the future back), refuses a
+/// future larger than a slot, then lets every task complete and checks the slots are free again. Returns the number
+/// of tasks it fit.
+fn fill_table_here(_: usize) -> u64 {
+    let me = get_cpu_id();
+    let base = live_tasks();
+    let release = Rc::new(Cell::new(false));
+    let make = || {
+        let release = release.clone();
+        async move {
+            while !release.get() {
+                yield_now().await;
+            }
+        }
+    };
+    let before = heap_allocations(me);
+    let mut spawned = 0;
+    loop {
+        match spawn(make()) {
+            Ok(_) => spawned += 1,
+            Err(SpawnError::Full(f)) => {
+                drop(f);
+                break;
+            }
+            Err(_) => panic!("CPU {me}: unexpected spawn error"),
+        }
+    }
+    let big = [7u8; TASK_SLOT];
+    let refused = spawn(async move {
+        core::hint::black_box(&big);
+    });
+    assert!(matches!(refused, Err(SpawnError::TooBig(_))), "CPU {me}: a future larger than a slot was spawned");
+    drop(refused);
+    assert_eq!(heap_allocations(me), before, "CPU {me}: spawning (or refusing) allocated");
+    assert_eq!(spawned + base, TASKS, "CPU {me}: the table took {spawned} tasks with {base} already live");
+    assert_eq!(live_tasks(), TASKS);
+    release.set(true);
+    block_on(async {
+        while live_tasks() > base {
+            sleep(Duration::from_micros(100)).await;
+        }
+    });
+    assert_eq!(live_tasks(), base, "CPU {me}: completed tasks did not free their slots");
+    // And the slots are usable again.
+    let again = spawn(make()).is_ok();
+    block_on(yield_now());
+    block_on(yield_now());
+    assert!(again);
+    assert_eq!(live_tasks(), base);
+    spawned as u64
+}
+
+#[test_case]
+fn a_full_task_table_refuses_spawns_without_allocating_and_completed_tasks_free_slots() {
+    assert!(run_on(1, fill_table_here, 0).expect("call failed") > 0);
+    assert!(fill_table_here(0) > 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Requests
+
+fn echo_message(a: u64, b: u64) -> Message {
+    Message { kind: kinds::ECHO, flags: 0, tag: 0, payload: [a, b, a ^ b, 3, 4, 0] }
+}
+
+fn check_echo(reply: &Message, a: u64, b: u64, from: usize) {
+    assert_eq!(reply.kind, kinds::ECHO);
+    assert_eq!(reply.payload[..5], [a, b, a ^ b, 3, 4], "reply payload");
+    assert_eq!(reply.payload[5], from as u64, "reply from the wrong core");
+    assert!(reply.flags & super::FLAG_REPLY != 0);
+}
+
+#[test_case]
+fn a_request_gets_its_reply_from_another_core() {
+    let reply = block_on(request(1, echo_message(11, 22))).expect("request failed");
+    check_echo(&reply, 11, 22, 1);
+    if cores() >= 3 {
+        fn ap_to_ap(_: usize) -> u64 {
+            let reply = block_on(request(2, echo_message(5, 6))).expect("request failed");
+            check_echo(&reply, 5, 6, 2);
+            1
+        }
+        assert_eq!(run_on(1, ap_to_ap, 0), Ok(1));
+    }
+    assert_eq!(requests_in_flight(), 0);
+}
+
+#[test_case]
+fn requests_to_a_missing_core_or_an_unknown_kind_fail() {
+    let n = cores();
+    assert_eq!(block_on(request(0, echo_message(1, 2))), Err(RequestError::NoSuchCore), "a request to itself");
+    assert_eq!(block_on(request(n, echo_message(1, 2))), Err(RequestError::NoSuchCore));
+    assert_eq!(block_on(request(1, Message::new(7, 0))), Err(RequestError::NoHandler));
+    assert_eq!(block_on(request(1, Message::new(u32::MAX, 0))), Err(RequestError::NoHandler));
+    assert_eq!(requests_in_flight(), 0, "a failed request kept its entry");
+}
+
+#[test_case]
+fn a_request_nobody_answers_times_out_and_its_late_reply_is_dropped() {
+    let start = time::now();
+    let silent = block_on(timeout(Duration::from_millis(20), request(1, Message::new(kinds::TEST_SILENT, 0))));
+    assert_eq!(silent, Err(Elapsed));
+    assert!(time::now() - start >= Duration::from_millis(20), "the timeout fired early");
+    assert_eq!(requests_in_flight(), 0, "a timed-out request kept its entry");
+    assert_eq!(timers_armed(), 0, "a timeout left its timer armed");
+
+    // CPU 1 asks the BSP, which is not running its loop (it is spinning in this test): no answer in time.
+    fn ask_the_bsp(_: usize) -> u64 {
+        let r = block_on(timeout(Duration::from_millis(20), request(0, echo_message(1, 1))));
+        assert_eq!(r, Err(Elapsed), "the BSP answered outside block_on");
+        // Abandoned, not freed: its answer is still to come (`request` module docs, "Reply room").
+        assert_eq!(requests_in_flight(), 1, "a timed-out request freed its entry before its answer came");
+        stale_replies(1)
+    }
+    let stale_before = run_on(1, ask_the_bsp, 0).expect("call failed");
+    // Now the BSP runs its loop: it answers the old request, and CPU 1 drops the late reply as stale.
+    block_on(async {
+        let deadline = time::now() + Duration::from_secs(2);
+        while stale_replies(1) == stale_before && time::now() < deadline {
+            sleep(Duration::from_micros(200)).await;
+        }
+    });
+    assert_eq!(stale_replies(1), stale_before + 1, "the late reply was not dropped as stale on CPU 1");
+    assert_eq!(run_on(1, in_flight_here, 0), Ok(0), "the late reply did not free the abandoned entry");
+}
+
+static STORM_BARRIER: SpinBarrier = SpinBarrier::new();
+static STORM_DONE: AtomicUsize = AtomicUsize::new(0);
+static STORM_ROUND: AtomicUsize = AtomicUsize::new(0);
+
+/// Requests per (source, destination) pair and tasks per destination in `storm_here`: `arg = per_pair | tasks << 32`.
+fn storm_arg(per_pair: usize, tasks: usize) -> usize {
+    per_pair | tasks << 32
+}
+
+/// On every core at once (`run_on_all`): `tasks` tasks per other core, together `per_pair` sequential echo requests
+/// to it, each checked (payload = (source, destination, task, sequence), reply from the right core). The core then
+/// keeps its loop running until every core is done (so the others' requests to it are answered). Checks that every
+/// reply arrived, that this core answered exactly the requests sent to it, and that the request phase allocated
+/// nothing on this core. Returns the number of replies.
+fn storm_here(arg: usize) -> u64 {
+    let (per_pair, tasks) = (arg & 0xFFFF_FFFF, arg >> 32);
+    let me = get_cpu_id();
+    let n = cpu_count();
+    let round = STORM_ROUND.load(Ordering::Acquire);
+    let replies = Rc::new(Cell::new(0u64));
+    let done = Countdown::new((n - 1) * tasks);
+    let served_before = requests_served(me);
+    assert!(STORM_BARRIER.wait(n, Duration::from_secs(2)), "CPU {me}: the other cores never arrived");
+    let allocations_before = heap_allocations(me);
+    block_on(async {
+        for dst in (0..n).filter(|&d| d != me) {
+            for task in 0..tasks {
+                let (replies, done) = (replies.clone(), done.clone());
+                let worker = async move {
+                    let mut seq = task as u64;
+                    while seq < per_pair as u64 {
+                        let id = (me as u64) << 48 | (dst as u64) << 32 | seq;
+                        let msg =
+                            Message { kind: kinds::ECHO, flags: 0, tag: 0, payload: [id, !id, task as u64, 0, 0, 0] };
+                        let reply = request(dst, msg).await.unwrap_or_else(|e| panic!("CPU {me} -> {dst}: {e:?}"));
+                        assert_eq!(reply.payload[..3], [id, !id, task as u64], "CPU {me}: reply to the wrong request");
+                        assert_eq!(reply.payload[5], dst as u64, "CPU {me}: reply from the wrong core");
+                        replies.set(replies.get() + 1);
+                        seq += tasks as u64;
+                    }
+                    done.done();
+                };
+                if spawn(worker).is_err() {
+                    panic!("CPU {me}: spawn failed");
+                }
+            }
+        }
+        done.wait().await;
+        STORM_DONE.fetch_add(1, Ordering::AcqRel);
+        // Keep answering until every core has all its replies.
+        let deadline = time::now() + Duration::from_secs(4);
+        while STORM_DONE.load(Ordering::Acquire) < n * (round + 1) {
+            assert!(time::now() < deadline, "CPU {me}: the other cores never finished");
+            sleep(Duration::from_micros(100)).await;
+        }
+    });
+    assert_eq!(heap_allocations(me), allocations_before, "CPU {me}: the request phase allocated");
+    assert_eq!(replies.get(), ((n - 1) * per_pair) as u64, "CPU {me}: replies missing");
+    assert_eq!(requests_served(me) - served_before, ((n - 1) * per_pair) as u64, "CPU {me}: served a wrong number");
+    assert_eq!(requests_in_flight(), 0);
+    replies.get()
+}
+
+fn storm(per_pair: usize, tasks: usize) {
+    let n = cores();
+    let mut cores_done = 0;
+    let mut total = 0;
+    run_on_all(storm_here, storm_arg(per_pair, tasks), |_, replies| {
+        cores_done += 1;
+        total += replies;
+    })
+    .expect("run_on_all failed");
+    STORM_ROUND.fetch_add(1, Ordering::AcqRel);
+    assert_eq!(cores_done, n);
+    assert_eq!(total, (n * (n - 1) * per_pair) as u64);
+}
+
+#[test_case]
+fn many_concurrent_requests_from_every_core_to_every_other_all_get_their_replies() {
+    // 8 tasks per peer, so each core has up to 24 requests in flight at once, and every core is a requester and a
+    // responder at the same time.
+    storm(2000, 8);
+}
+
+#[test_case]
+fn a_steady_stream_of_requests_allocates_nothing() {
+    // One task per peer: the window is long and every core alternates between requesting and answering. `storm_here`
+    // checks the allocation count on each core around the whole request phase.
+    storm(3000, 1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Sleeping and doorbells
+
+/// Every idle AP sleeps (its sleep flag is up and its halt count rises when a message wakes it); a one-way message to
+/// a sleeping AP wakes it through a doorbell IPI and is handled within a bound (logged).
+#[test_case]
+fn idle_aps_sleep_and_a_message_wakes_one_within_a_bound() {
+    let n = cores();
+    let mut ipis_before = Vec::new();
+    for ap in 1..n {
+        ipis_before.push(run_on(ap, wake_ipis_here, 0).expect("call failed"));
+    }
+    let mut worst = 0;
+    let mut total = 0;
+    for (ap, note) in NOTES.iter().enumerate().take(n).skip(1) {
+        assert!(spin_until(Duration::from_secs(1), || is_sleeping(ap)), "CPU {ap} never went to sleep");
+        // Give the `hlt` a moment (the flag goes up just before it).
+        time::busy_wait(Duration::from_micros(200));
+        let (halts_before, notes_before) = (halts(ap), notes(ap));
+        let start = time::now();
+        assert!(mesh::send(ap, note_message()).is_ok());
+        assert!(spin_until(Duration::from_secs(1), || notes(ap) > notes_before), "CPU {ap} never handled the note");
+        let latency = note.at.load(Ordering::Relaxed).saturating_sub(start.as_nanos());
+        assert!(latency < ns(Duration::from_millis(100)), "CPU {ap} took {latency} ns to wake");
+        assert!(halts(ap) > halts_before, "CPU {ap} handled the note without coming back from hlt");
+        worst = worst.max(latency);
+        total += latency;
+    }
+    for ap in 1..n {
+        let ipis = run_on(ap, wake_ipis_here, 0).expect("call failed");
+        assert!(ipis > ipis_before[ap - 1], "CPU {ap} woke without a doorbell IPI");
+    }
+    info!("reactor: wake of a sleeping AP by a mesh message: mean {} ns, worst {worst} ns", total / (n as u64 - 1));
+}
+
+/// A core that keeps running (a task that always yields) gets no doorbell IPI however many messages arrive.
+#[test_case]
+fn a_busy_core_gets_no_doorbell_ipis() {
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static SPINNING: AtomicBool = AtomicBool::new(false);
+    const NOTES_SENT: u64 = 2000;
+    async fn spinner(_: usize) {
+        SPINNING.store(true, Ordering::Release);
+        while !STOP.load(Ordering::Acquire) {
+            yield_now().await;
+        }
+        SPINNING.store(false, Ordering::Release);
+    }
+    fn send_notes(dst: usize) -> u64 {
+        let deadline = time::now() + Duration::from_secs(2);
+        let mut sent = 0;
+        while sent < NOTES_SENT {
+            match mesh::send(dst, note_message()) {
+                Ok(()) => sent += 1,
+                Err(mesh::SendError::Full(_)) => assert!(time::now() < deadline, "CPU {dst} stopped taking notes"),
+                Err(e) => panic!("send failed: {e:?}"),
+            }
+        }
+        sent
+    }
+    if cores() < 3 {
+        return;
+    }
+    STOP.store(false, Ordering::Release);
+    assert_eq!(spawn_on(2, spinner, 0), Ok(()));
+    assert!(spin_until(Duration::from_secs(1), || SPINNING.load(Ordering::Acquire)), "the spinner never started");
+    let ipis_before = run_on(2, wake_ipis_here, 0).expect("call failed");
+    let notes_before = notes(2);
+    assert_eq!(run_on(1, send_notes, 2), Ok(NOTES_SENT));
+    assert!(
+        spin_until(Duration::from_secs(1), || notes(2) == notes_before + NOTES_SENT),
+        "CPU 2 handled {} of {NOTES_SENT} notes",
+        notes(2) - notes_before
+    );
+    let ipis = run_on(2, wake_ipis_here, 0).expect("call failed") - ipis_before;
+    STOP.store(true, Ordering::Release);
+    assert!(spin_until(Duration::from_secs(1), || !SPINNING.load(Ordering::Acquire)), "the spinner never stopped");
+    assert_eq!(ipis, 0, "a running core got {ipis} doorbell IPIs");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Timers
+
+/// On the calling core: `sleep` never completes early (several lengths), timers fire in deadline order with ties in
+/// FIFO order, `timeout` fires (and does not when the future is faster), and an idle core is woken by its LAPIC timer.
+/// Returns the worst lateness in ns.
+fn timers_here(_: usize) -> u64 {
+    let me = get_cpu_id();
+    // SAFETY: tests run on cores past `per_cpu_init`.
+    let timer_irqs = &unsafe { get_cpu_info() }.timer_interrupts;
+    let irqs_before = timer_irqs.load(Ordering::Relaxed);
+    let worst = block_on(async {
+        let mut worst = 0;
+        for d in [0, 1_000, 100_000, 1_000_000, 3_000_000] {
+            let d = Duration::from_nanos(d);
+            let start = time::now();
+            sleep(d).await;
+            let took = time::now() - start;
+            assert!(took >= d, "CPU {me}: sleep({d:?}) completed after {took:?}");
+            worst = worst.max(ns(took - d));
+        }
+        let start = time::now();
+        assert_eq!(timeout(Duration::from_millis(2), pending::<()>()).await, Err(Elapsed));
+        assert!(time::now() - start >= Duration::from_millis(2), "CPU {me}: timeout fired early");
+        assert_eq!(timeout(Duration::from_millis(50), sleep(Duration::from_millis(1))).await, Ok(()));
+        worst
+    });
+
+    // Order: deadlines base+3, base+1 (a), base+1 (b), base+2 ms, spawned in that order.
+    let order: Rc<RefCell<Vec<u32>>> = Rc::default();
+    let done = Countdown::new(4);
+    let base = time::now() + Duration::from_millis(2);
+    for (id, at) in [(3u32, 3u64), (1, 1), (2, 1), (4, 2)] {
+        let (order, done) = (order.clone(), done.clone());
+        let deadline = base + Duration::from_millis(at);
+        let task = async move {
+            sleep_until(deadline).await;
+            assert!(time::now() >= deadline, "CPU {me}: a timer fired early");
+            order.borrow_mut().push(id);
+            done.done();
+        };
+        assert!(spawn(task).is_ok());
+    }
+    block_on(done.wait());
+    assert_eq!(*order.borrow(), [1, 2, 4, 3], "CPU {me}: timers out of deadline/FIFO order");
+    assert_eq!(timers_armed(), 0, "CPU {me}: timers left armed");
+    assert!(timer_irqs.load(Ordering::Relaxed) > irqs_before, "CPU {me}: no LAPIC timer interrupt woke the loop");
+    worst
+}
+
+#[test_case]
+fn sleep_never_fires_early_timeouts_fire_and_timers_keep_order() {
+    let mut cores_done = 0;
+    let mut worst = 0;
+    run_on_all(timers_here, 0, |_, late| {
+        cores_done += 1;
+        worst = worst.max(late);
+    })
+    .expect("run_on_all failed");
+    assert_eq!(cores_done, cores());
+    info!("reactor: sleep lateness, worst over all cores: {worst} ns");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Measurements (logged, not asserted)
+
+/// Sequential request/response round trips from this core to `arg`; logs median and p99.
+fn latency_here(dst: usize) -> u64 {
+    const ROUNDS: usize = if cfg!(debug_assertions) { 5_000 } else { 20_000 };
+    let me = get_cpu_id();
+    let mut samples = Vec::with_capacity(ROUNDS);
+    block_on(async {
+        for i in 0..ROUNDS as u64 {
+            let start = time::tsc::read();
+            let reply = request(dst, echo_message(i, me as u64)).await.expect("request failed");
+            samples.push(time::tsc::read() - start);
+            check_echo(&reply, i, me as u64, dst);
+        }
+    });
+    samples.sort_unstable();
+    let (median, p99) = (ticks_to_ns(samples[ROUNDS / 2]), ticks_to_ns(samples[ROUNDS * 99 / 100]));
+    info!("reactor: request/response CPU {me} -> CPU {dst}, {ROUNDS} round trips: median {median} ns, p99 {p99} ns");
+    1
+}
+
+/// `TASKS_IN_FLIGHT` tasks on this core, each sending requests to `dst` back to back, for a fixed number of requests;
+/// logs requests per second.
+fn throughput_here(dst: usize) -> u64 {
+    const TASKS_IN_FLIGHT: usize = 32;
+    const REQUESTS: usize = if cfg!(debug_assertions) { 50_000 } else { 400_000 };
+    let me = get_cpu_id();
+    let done = Countdown::new(TASKS_IN_FLIGHT);
+    let start = time::now();
+    block_on(async {
+        for t in 0..TASKS_IN_FLIGHT {
+            let done = done.clone();
+            let task = async move {
+                for i in 0..REQUESTS / TASKS_IN_FLIGHT {
+                    request(dst, echo_message(i as u64, t as u64)).await.expect("request failed");
+                }
+                done.done();
+            };
+            assert!(spawn(task).is_ok());
+        }
+        done.wait().await;
+    });
+    let elapsed = time::now() - start;
+    let per_sec = (REQUESTS as u128 * 1_000_000_000 / elapsed.as_nanos().max(1)) as u64;
+    info!(
+        "reactor: {TASKS_IN_FLIGHT} tasks on CPU {me} -> CPU {dst}: {REQUESTS} requests in {elapsed:?}, {per_sec} req/s"
+    );
+    1
+}
+
+#[test_case]
+fn measure_request_latency_and_throughput() {
+    let n = cores();
+    // Two APs if there are, so neither side is the BSP running this test.
+    let (a, b) = if n >= 3 { (1, 2) } else { (0, 1) };
+    let run = |f: fn(usize) -> u64| if a == 0 { f(b) } else { run_on(a, f, b).expect("call failed") };
+    assert_eq!(run(latency_here), 1);
+    assert_eq!(run(throughput_here), 1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Hardening (test-engineer): lost wakeups, doorbell economy, the task budget, request edge cases, timer edge cases
+
+/// `STATS.announced` of core `cpu`: sleeps it announced (some ended at the re-check, without `hlt`).
+fn announced(cpu: usize) -> u64 {
+    super::STATS[cpu].announced.load(Ordering::Relaxed)
+}
+
+/// Mesh messages core `cpu`'s loop dispatched.
+fn messages(cpu: usize) -> u64 {
+    super::STATS[cpu].messages.load(Ordering::Relaxed)
+}
+
+/// A wake for one task from another core: [`fire`](Signal::fire) bumps `sent` and wakes the registered waker (on
+/// another core: through the task's inbox and its doorbell); the task awaits [`next`](Signal::next). The waker
+/// sits in a spin lock (cold test path); `fire` wakes outside it.
+struct Signal {
+    sent: AtomicU64,
+    seen: AtomicU64,
+    /// `time::now()` in ns when the task last saw a `fire`.
+    at: AtomicU64,
+    waker: spin::Mutex<Option<Waker>>,
+}
+
+impl Signal {
+    const fn new() -> Signal {
+        Signal {
+            sent: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
+            at: AtomicU64::new(0),
+            waker: spin::Mutex::new(None),
+        }
+    }
+
+    fn fire(&self) {
+        self.sent.fetch_add(1, Ordering::AcqRel);
+        let waker = self.waker.lock().take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn registered(&self) -> bool {
+        self.waker.lock().is_some()
+    }
+
+    /// Completes once `fire` was called more often than this task has seen.
+    async fn next(&'static self) {
+        let seen = self.seen.load(Ordering::Relaxed);
+        let sent = poll_fn(|cx| {
+            let sent = self.sent.load(Ordering::Acquire);
+            if sent > seen {
+                return Poll::Ready(sent);
+            }
+            *self.waker.lock() = Some(cx.waker().clone());
+            // Re-check after registering: a `fire` in between found no waker.
+            let sent = self.sent.load(Ordering::Acquire);
+            if sent > seen { Poll::Ready(sent) } else { Poll::Pending }
+        })
+        .await;
+        self.at.store(time::now().as_nanos(), Ordering::Relaxed);
+        self.seen.store(sent, Ordering::Release);
+    }
+}
+
+const SWEEP_NOTE: usize = 0;
+const SWEEP_BATCH: usize = 1;
+const SWEEP_WAKE: usize = 2;
+/// Hand-offs per sweep: 6000 in release builds (the `--release` ci stage runs the full sweep), 1500 in debug builds
+/// (the debug x2APIC and xAPIC stages), which still cross the sleep transition hundreds of times.
+const SWEEP_ROUNDS: u64 = if cfg!(debug_assertions) { 1500 } else { 6000 };
+const SWEEP_BATCH_LEN: usize = 3;
+/// Staircase step of `sweep`'s aim, in ns.
+const SWEEP_STEP: u64 = 10;
+static SWEEP_SIGNAL: Signal = Signal::new();
+
+/// What core `dst` has handled so far in sweep `mode`, and when it handled the last one (ns of `time::now()`).
+fn sweep_progress(dst: usize, mode: usize) -> (u64, u64) {
+    if mode == SWEEP_WAKE {
+        let seen = SWEEP_SIGNAL.seen.load(Ordering::Acquire);
+        (seen, SWEEP_SIGNAL.at.load(Ordering::Relaxed))
+    } else {
+        let count = notes(dst);
+        (count, NOTES[dst].at.load(Ordering::Relaxed))
+    }
+}
+
+async fn sweep_target(rounds: usize) {
+    for _ in 0..rounds {
+        SWEEP_SIGNAL.next().await;
+    }
+}
+
+/// From the calling core: `SWEEP_ROUNDS` rounds of handing one piece of work to core `dst` (`mode`: one `mesh::send`, a
+/// `send_batch` of `SWEEP_BATCH_LEN`, or a remote wake of a task there) and waiting until `dst` handled it. Each
+/// hand-off comes a delay after `dst` handled the previous one, aimed at the moment `dst`'s loop stops polling and goes
+/// to sleep (announce, re-check, arm, `hlt`), where a missing fence, re-check or `cli` would lose the wakeup. The aim
+/// is found by a staircase (it adapts to the build and the accelerator): on even rounds the delay is the estimate,
+/// which moves `SWEEP_STEP` down if the hand-off found `dst`'s sleep flag up and up if not, so it settles on the
+/// instant the flag goes up; odd rounds add an offset sweeping `-1 µs ..= +2 µs` around it in 37 ns steps (the re-check
+/// and the `hlt` come just after the flag). A lost wakeup leaves `dst` halted with the work pending (no timer armed,
+/// nothing else wakes it): the round's 1 s deadline fails. Returns how many hand-offs found `dst`'s sleep flag up just
+/// before.
+fn sweep(dst: usize, mode: usize) -> u64 {
+    let mut estimate = ns(super::IDLE_POLL);
+    let (mut done, mut last_at) = sweep_progress(dst, mode);
+    let mut asleep = 0;
+    for round in 0..SWEEP_ROUNDS {
+        let delay = if round % 2 == 0 { estimate } else { (estimate + (round / 2 * 37) % 3_000).saturating_sub(1_000) };
+        let send_at = last_at + delay;
+        while time::now().as_nanos() < send_at {
+            core::hint::spin_loop();
+        }
+        let was_asleep = is_sleeping(dst);
+        asleep += u64::from(was_asleep);
+        if round % 2 == 0 {
+            estimate = if was_asleep { estimate.saturating_sub(SWEEP_STEP) } else { estimate + SWEEP_STEP };
+        }
+        let per_round = match mode {
+            SWEEP_NOTE => {
+                assert!(mesh::send(dst, note_message()).is_ok(), "send failed");
+                1
+            }
+            SWEEP_BATCH => {
+                let batch = [note_message(); SWEEP_BATCH_LEN];
+                assert_eq!(mesh::send_batch(dst, &batch), Ok(SWEEP_BATCH_LEN));
+                SWEEP_BATCH_LEN as u64
+            }
+            _ => {
+                SWEEP_SIGNAL.fire();
+                1
+            }
+        };
+        let deadline = time::now() + Duration::from_secs(1);
+        loop {
+            let (now_done, at) = sweep_progress(dst, mode);
+            if now_done >= done + per_round {
+                (done, last_at) = (now_done, at);
+                break;
+            }
+            assert!(
+                time::now() < deadline,
+                "lost wakeup: CPU {dst} never handled round {round} (mode {mode}), handed over {delay} ns after its \
+                 last work; its sleep flag is {}",
+                is_sleeping(dst)
+            );
+            core::hint::spin_loop();
+        }
+    }
+    SWEEP_AIM.store(estimate, Ordering::Relaxed);
+    asleep
+}
+
+/// `sweep`'s final aim (for the log).
+static SWEEP_AIM: AtomicU64 = AtomicU64::new(0);
+
+/// Runs `sweep` from the BSP to CPU 1 and checks the doorbells: some hand-offs found CPU 1 asleep and some awake (the
+/// sweep crossed the transition), doorbells were rung, and never more than one per announced sleep.
+///
+/// Mutation checks (KVM, 4 vCPUs; ~0.65 s per mode): removing the sleep re-check (or only its mesh or executor part),
+/// or the doorbell call in `mesh::send`, `send_batch` or `Kernel::wake_remote`, fails within ~50 rounds in every build.
+/// Removing the fence in `SleepFlag::needs_doorbell` fails the mesh modes in release builds within ~150 rounds (the
+/// inbox's locked RMWs already fence the remote-wake path on x86); replacing `announce`'s swap and fence by a plain
+/// store fails in release within ~500 rounds and in debug in about half the runs. Removing only `announce`'s fence is
+/// invisible on x86 (the swap is a locked `xchg`) and the `cli` before it only matters if an IPI could arrive within
+/// the ~100 ns between the re-check and `hlt`; loom covers both.
+fn sweep_to_cpu1(mode: usize) {
+    cores();
+    let dst = 1;
+    if mode == SWEEP_WAKE {
+        assert_eq!(spawn_on(dst, sweep_target, SWEEP_ROUNDS as usize), Ok(()));
+        assert!(spin_until(Duration::from_secs(1), || SWEEP_SIGNAL.registered()), "the target task never waited");
+    }
+    let ipis_before = run_on(dst, wake_ipis_here, 0).expect("call failed");
+    let announced_before = announced(dst);
+    let start = time::now();
+    let asleep = sweep(dst, mode);
+    let took = time::now() - start;
+    let ipis = run_on(dst, wake_ipis_here, 0).expect("call failed") - ipis_before;
+    let sleeps = announced(dst) - announced_before;
+    info!(
+        "reactor: sweep mode {mode}: {SWEEP_ROUNDS} hand-offs in {took:?}, {asleep} found CPU {dst} asleep (aim {} ns \
+         after its last work); {ipis} doorbells for {sleeps} announced sleeps",
+        SWEEP_AIM.load(Ordering::Relaxed)
+    );
+    assert!(asleep > 0 && asleep < SWEEP_ROUNDS, "the sweep missed the sleep transition ({asleep} found it asleep)");
+    assert!(ipis > 0, "no hand-off needed a doorbell");
+    assert!(ipis <= sleeps, "{ipis} doorbells for {sleeps} announced sleeps");
+    if mode == SWEEP_WAKE {
+        assert!(!SWEEP_SIGNAL.registered(), "the target task did not finish");
+    }
+}
+
+#[test_case]
+fn messages_sent_across_the_receivers_sleep_transition_are_never_lost() {
+    sweep_to_cpu1(SWEEP_NOTE);
+}
+
+#[test_case]
+fn batches_sent_across_the_receivers_sleep_transition_are_never_lost() {
+    sweep_to_cpu1(SWEEP_BATCH);
+}
+
+#[test_case]
+fn remote_task_wakes_across_the_owners_sleep_transition_are_never_lost() {
+    sweep_to_cpu1(SWEEP_WAKE);
+}
+
+/// A batch to a halted core rings its doorbell once; a burst of single sends to a halted core rings it at most once per
+/// sleep it announced (the first sender to see the flag clears it).
+#[test_case]
+fn a_sleeping_core_gets_one_doorbell_per_batch_and_at_most_one_per_announced_sleep() {
+    cores();
+    let dst = 1;
+    let ipis = || run_on(dst, wake_ipis_here, 0).expect("call failed");
+    let settle = || {
+        assert!(spin_until(Duration::from_secs(1), || is_sleeping(dst)), "CPU {dst} never went to sleep");
+        // In `hlt` by now (the flag goes up just before it).
+        time::busy_wait(Duration::from_micros(300));
+    };
+    let wait_notes = |n: u64| {
+        assert!(spin_until(Duration::from_secs(1), || notes(dst) >= n), "CPU {dst} handled {} of {n}", notes(dst));
+    };
+
+    let before = ipis();
+    settle();
+    let notes_before = notes(dst);
+    let batch = [note_message(); 64];
+    assert_eq!(mesh::send_batch(dst, &batch), Ok(64));
+    wait_notes(notes_before + 64);
+    assert_eq!(ipis() - before, 1, "a batch to a halted core did not ring exactly one doorbell");
+
+    const BURST: u64 = 200;
+    let before = ipis();
+    settle();
+    let announced_before = announced(dst);
+    let notes_before = notes(dst);
+    let deadline = time::now() + Duration::from_secs(1);
+    let mut sent = 0;
+    while sent < BURST {
+        match mesh::send(dst, note_message()) {
+            Ok(()) => sent += 1,
+            Err(mesh::SendError::Full(_)) => assert!(time::now() < deadline, "CPU {dst} stopped taking notes"),
+            Err(e) => panic!("send failed: {e:?}"),
+        }
+    }
+    wait_notes(notes_before + BURST);
+    let rung = ipis() - before;
+    let sleeps = announced(dst) - announced_before;
+    info!("reactor: a burst of {BURST} sends to a halted core rang {rung} doorbells ({sleeps} sleeps announced)");
+    assert!(rung >= 1, "the burst never rang the halted core");
+    // `+ 1`: the sleep the burst found may have been counted just after `settle` saw the flag.
+    assert!(rung <= sleeps + 1, "a burst rang {rung} doorbells for {sleeps} announced sleeps");
+}
+
+/// A task that wakes itself on every poll keeps the BSP's loop busy, but the per-pass task budget still lets timers
+/// expire and the mesh be polled: a 2 ms sleep ends on time and a request gets its reply while it spins.
+#[test_case]
+fn a_task_that_always_wakes_itself_starves_neither_timers_nor_the_mesh() {
+    cores();
+    let base = live_tasks();
+    let stop = Rc::new(Cell::new(false));
+    let polls = Rc::new(Cell::new(0u64));
+    let (s, p) = (stop.clone(), polls.clone());
+    let spinner = async move {
+        // Bounded, so a starved loop still ends (and the assertions below report it).
+        let end = time::now() + Duration::from_millis(500);
+        while !s.get() && time::now() < end {
+            p.set(p.get() + 1);
+            yield_now().await;
+        }
+    };
+    assert!(spawn(spinner).is_ok());
+    let (slept, reply) = block_on(async {
+        let start = time::now();
+        sleep(Duration::from_millis(2)).await;
+        let slept = time::now() - start;
+        (slept, request(1, echo_message(9, 10)).await)
+    });
+    let spun = polls.get();
+    stop.set(true);
+    block_on(async {
+        while live_tasks() > base {
+            yield_now().await;
+        }
+    });
+    assert!(spun > 10, "the spinner did not run alongside ({spun} polls)");
+    assert!(slept < Duration::from_millis(100), "a self-waking task delayed a 2 ms sleep to {slept:?}");
+    check_echo(&reply.expect("request failed"), 9, 10, 1);
+}
+
+// Requests ------------------------------------------------------------------------------------------------------------
+
+static LATE_DONE: AtomicBool = AtomicBool::new(false);
+static LATE_REPLY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn in_flight_here(_: usize) -> u64 {
+    requests_in_flight() as u64
+}
+
+/// CPU 1: learns which pending entry its next request takes (an answered request to CPU 2, whose entry goes back to
+/// the head of the LIFO free list), then sends request A to the BSP (not running its loop) and gives up after 20 ms:
+/// A's entry stays taken (abandoned) until its answer comes. Returns the answered request's tag.
+fn late_reply_phase1(_: usize) -> u64 {
+    let probe = block_on(request(2, echo_message(1, 1))).expect("request failed");
+    let gave_up = block_on(timeout(Duration::from_millis(20), request(0, echo_message(0xA, 0xA))));
+    assert_eq!(gave_up, Err(Elapsed));
+    assert_eq!(requests_in_flight(), 1, "A gave up its entry before its answer came");
+    probe.tag
+}
+
+/// A task on CPU 1: request B to the BSP, sent while A's entry is still abandoned.
+async fn late_reply_phase2(_: usize) {
+    if let Ok(Ok(reply)) = timeout(Duration::from_secs(3), request(0, echo_message(0xB, 0xB))).await {
+        LATE_REPLY[0].store(reply.payload[0], Ordering::Relaxed);
+        LATE_REPLY[1].store(reply.tag, Ordering::Relaxed);
+    }
+    LATE_DONE.store(true, Ordering::Release);
+}
+
+/// A reply that arrives after its request gave up is dropped as stale, and the entry it names is not reused before
+/// it arrives: a newer request takes another entry and gets its own reply; the late reply then frees A's entry.
+#[test_case]
+fn a_late_reply_does_not_complete_a_newer_request() {
+    if cores() < 3 {
+        return;
+    }
+    LATE_DONE.store(false, Ordering::Release);
+    LATE_REPLY.iter().for_each(|r| r.store(0, Ordering::Relaxed));
+    let stale_before = stale_replies(1);
+    let probe_tag = run_on(1, late_reply_phase1, 0).expect("call failed");
+    assert_eq!(spawn_on(1, late_reply_phase2, 0), Ok(()));
+    // B is sent (behind A in CPU 1's ring to the BSP) before the BSP runs its loop.
+    assert!(spin_until(Duration::from_secs(1), || run_on(1, in_flight_here, 0) == Ok(2)), "B was never sent");
+    // The BSP answers A (late: A was abandoned), then B.
+    block_on(async {
+        let deadline = time::now() + Duration::from_secs(3);
+        while !LATE_DONE.load(Ordering::Acquire) && time::now() < deadline {
+            sleep(Duration::from_micros(200)).await;
+        }
+    });
+    assert!(LATE_DONE.load(Ordering::Acquire), "B never finished");
+    let (payload, tag) = (LATE_REPLY[0].load(Ordering::Relaxed), LATE_REPLY[1].load(Ordering::Relaxed));
+    assert_eq!(payload, 0xB, "request B completed with another reply (payload {payload:#x})");
+    // A took the probe's entry; B could not, while A's answer was outstanding.
+    assert_ne!(tag & 0xFFFF, probe_tag & 0xFFFF, "B reused A's entry before A's answer came");
+    assert!(
+        spin_until(Duration::from_secs(1), || stale_replies(1) == stale_before + 1),
+        "A's late reply was not stale"
+    );
+    assert!(spin_until(Duration::from_secs(1), || run_on(1, in_flight_here, 0) == Ok(0)), "A's entry was never freed");
+}
+
+static FORGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// CPU 1: sends the BSP `count` replies with the tags in `FORGED` (payload[0] = 0xF0F0).
+fn forge_replies(count: usize) -> u64 {
+    for tag in FORGED.iter().take(count) {
+        let reply = Message {
+            kind: kinds::ECHO,
+            flags: super::FLAG_REPLY,
+            tag: tag.load(Ordering::Relaxed),
+            payload: [0xF0F0, 0, 0, 0, 0, 0],
+        };
+        assert!(mesh::send(0, reply).is_ok(), "send failed");
+    }
+    count as u64
+}
+
+/// Replies whose tag names no waiting request (a wrong generation, an old one, an index outside the table) are dropped
+/// as stale and leave the waiting request alone; the right tag completes it (so the forged tags were close calls).
+#[test_case]
+fn replies_with_unknown_tags_are_dropped_and_do_not_complete_a_waiting_request() {
+    cores();
+    let result: Rc<Cell<Option<Result<Message, RequestError>>>> = Rc::default();
+    let out = result.clone();
+    block_on(async {
+        let probe = request(1, echo_message(1, 2)).await.expect("request failed");
+        let (index, generation) = (probe.tag & 0xFFFF, probe.tag >> 16);
+        // The silent request takes the probe's entry, one generation later; CPU 1 never answers it.
+        assert!(spawn(async move { out.set(Some(request(1, Message::new(kinds::TEST_SILENT, 0)).await)) }).is_ok());
+        while requests_in_flight() == 0 {
+            yield_now().await;
+        }
+        let waiting = (generation + 1) << 16 | index;
+        let forged =
+            [(generation + 3) << 16 | index, generation << 16 | index, super::PENDING as u64, waiting | 0xFFFF];
+        for (slot, tag) in FORGED.iter().zip(forged) {
+            slot.store(tag, Ordering::Relaxed);
+        }
+        let stale_before = stale_replies(0);
+        assert_eq!(run_on(1, forge_replies, forged.len()), Ok(forged.len() as u64));
+        let deadline = time::now() + Duration::from_secs(1);
+        while stale_replies(0) < stale_before + forged.len() as u64 && time::now() < deadline {
+            sleep(Duration::from_micros(100)).await;
+        }
+        assert_eq!(stale_replies(0), stale_before + forged.len() as u64, "forged replies were not dropped as stale");
+        assert!(result.take().is_none(), "a reply with a wrong tag completed the waiting request");
+        assert_eq!(requests_in_flight(), 1);
+
+        // The right tag completes it.
+        FORGED[0].store(waiting, Ordering::Relaxed);
+        assert_eq!(run_on(1, forge_replies, 1), Ok(1));
+        let deadline = time::now() + Duration::from_secs(1);
+        while requests_in_flight() != 0 && time::now() < deadline {
+            sleep(Duration::from_micros(100)).await;
+        }
+        assert_eq!(stale_replies(0), stale_before + forged.len() as u64);
+    });
+    let reply = result.take().expect("the right tag did not complete the request").expect("request failed");
+    assert_eq!(reply.payload[0], 0xF0F0);
+    assert_eq!(requests_in_flight(), 0);
+}
+
+/// On the calling core (an AP): `PENDING` requests in flight fill the table, the next one fails with `Busy` at once
+/// (it neither waits nor allocates an entry), and once they time out a new request works again.
+fn fill_pending_here(_: usize) -> u64 {
+    let me = get_cpu_id();
+    let done = Countdown::new(super::PENDING);
+    let busy = block_on(async {
+        for _ in 0..super::PENDING {
+            let done = done.clone();
+            let task = async move {
+                let r = timeout(Duration::from_millis(30), request(2, Message::new(kinds::TEST_SILENT, 0))).await;
+                assert_eq!(r, Err(Elapsed), "a silent request got an answer");
+                done.done();
+            };
+            assert!(spawn(task).is_ok(), "CPU {me}: spawn failed");
+        }
+        let deadline = time::now() + Duration::from_secs(1);
+        while requests_in_flight() < super::PENDING {
+            assert!(time::now() < deadline, "CPU {me}: only {} requests in flight", requests_in_flight());
+            yield_now().await;
+        }
+        let busy = request(2, echo_message(3, 3)).await;
+        assert_eq!(requests_in_flight(), super::PENDING);
+        done.wait().await;
+        assert_eq!(requests_in_flight(), 0, "CPU {me}: timed-out requests kept their entries");
+        let reply = request(2, echo_message(4, 4)).await.expect("a request after the table drained failed");
+        check_echo(&reply, 4, 4, 2);
+        busy
+    });
+    assert_eq!(busy, Err(RequestError::Busy), "CPU {me}: a request beyond PENDING did not fail with Busy");
+    1
+}
+
+#[test_case]
+fn a_full_pending_table_fails_the_next_request_with_busy() {
+    if cores() < 3 {
+        return;
+    }
+    assert_eq!(run_on(1, fill_pending_here, 0), Ok(1));
+}
+
+/// From an AP too, a request to itself or to a missing core fails at once; a one-way message of a kind with no
+/// handler is dropped without a reply, while the same kind as a request gets a `NoHandler` reply.
+#[test_case]
+fn an_ap_cannot_request_itself_and_one_way_messages_get_no_reply() {
+    fn bad_destinations(_: usize) -> u64 {
+        let (me, n) = (get_cpu_id(), cpu_count());
+        for dst in [me, n, MAX_CPUS, usize::MAX] {
+            assert_eq!(block_on(request(dst, echo_message(1, 1))), Err(RequestError::NoSuchCore), "CPU {me} -> {dst}");
+        }
+        assert_eq!(requests_in_flight(), 0);
+        1
+    }
+    cores();
+    assert_eq!(run_on(1, bad_destinations, 0), Ok(1));
+
+    const NO_HANDLER_KIND: u32 = 7;
+    let (messages_before, stale_before) = (messages(1), stale_replies(0));
+    // One-way (no FLAG_REQUEST), with a tag no BSP request has: a reply to it would be counted stale here.
+    assert!(mesh::send(1, Message::new(NO_HANDLER_KIND, 0x1234)).is_ok());
+    // The same kind as a request: its NoHandler reply comes back and is counted stale here (no request waits for it).
+    let raw_request = Message { flags: super::FLAG_REQUEST, ..Message::new(NO_HANDLER_KIND, u64::MAX) };
+    assert!(mesh::send(1, raw_request).is_ok());
+    assert!(spin_until(Duration::from_secs(1), || messages(1) >= messages_before + 2), "CPU 1 never took them");
+    // A request behind them: its reply comes after any answer to them on the same ring (FIFO), so once it is here every
+    // answer they got has been counted (no fixed wait).
+    check_echo(&block_on(request(1, echo_message(3, 4))).expect("request failed"), 3, 4, 1);
+    assert_eq!(stale_replies(0), stale_before + 1, "a one-way message got a reply (or the request got none)");
+}
+
+/// A reply that finds the requester's ring full is kept by the responder and sent once there is room, even though the
+/// responder went to sleep meanwhile (the requester draining its ring rings no doorbell: the responder's retry timer
+/// must wake it).
+#[test_case]
+fn a_reply_that_finds_the_ring_full_is_sent_later_even_if_the_responder_sleeps() {
+    fn fill_ring_to_the_bsp(_: usize) -> u64 {
+        let mut sent = 0;
+        while mesh::send(0, note_message()).is_ok() {
+            sent += 1;
+        }
+        sent
+    }
+    cores();
+    let notes_before = notes(0);
+    assert_eq!(run_on(1, fill_ring_to_the_bsp, 0), Ok(mesh::RING_CAPACITY as u64), "the ring was not empty");
+    let served_before = requests_served(1);
+    let mut req = core::pin::pin!(request(1, echo_message(77, 78)));
+    // Sends it now (the BSP is not running its loop, so its ring from CPU 1 stays full).
+    assert!(req.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    assert!(spin_until(Duration::from_secs(1), || requests_served(1) > served_before), "CPU 1 never served it");
+    assert!(spin_until(Duration::from_secs(1), || is_sleeping(1)), "CPU 1 never went to sleep");
+    time::busy_wait(Duration::from_millis(1));
+    let reply = block_on(timeout(Duration::from_secs(1), req)).expect("the deferred reply never came");
+    check_echo(&reply.expect("request failed"), 77, 78, 1);
+    assert_eq!(notes(0), notes_before + mesh::RING_CAPACITY as u64);
+    assert_eq!(requests_in_flight(), 0);
+}
+
+// Timers --------------------------------------------------------------------------------------------------------------
+
+/// A `Sleep` or `Timeout` dropped before its deadline disarms its timer: the heap does not keep it, and its task is not
+/// woken when the deadline passes.
+#[test_case]
+fn a_dropped_sleep_or_timeout_disarms_its_timer_and_never_wakes_its_task() {
+    let base = live_tasks();
+    assert_eq!(timers_armed(), 0);
+    let polls = Rc::new(Cell::new(0u32));
+    let armed_inside = Rc::new(Cell::new(0usize));
+    let finish = Rc::new(Cell::new(false));
+    let waker: Rc<RefCell<Option<Waker>>> = Rc::default();
+    let (p, a, f, w) = (polls.clone(), armed_inside.clone(), finish.clone(), waker.clone());
+    let task = poll_fn(move |cx| {
+        p.set(p.get() + 1);
+        if p.get() == 1 {
+            let mut s = core::pin::pin!(sleep(Duration::from_millis(1)));
+            assert!(s.as_mut().poll(cx).is_pending());
+            let mut t = core::pin::pin!(timeout(Duration::from_millis(1), pending::<()>()));
+            assert!(t.as_mut().poll(cx).is_pending());
+            a.set(timers_armed());
+        }
+        *w.borrow_mut() = Some(cx.waker().clone());
+        if f.get() { Poll::Ready(()) } else { Poll::Pending }
+    });
+    assert!(spawn(task).is_ok());
+    // The root's own 10 ms sleep is armed too while the task runs.
+    block_on(sleep(Duration::from_millis(10)));
+    assert_eq!(armed_inside.get(), 3, "the sleep and the timeout did not arm a timer each");
+    assert_eq!(timers_armed(), 0, "a dropped sleep or timeout left its timer armed");
+    assert_eq!(polls.get(), 1, "a dropped timer woke its task");
+    finish.set(true);
+    waker.borrow().as_ref().expect("polled").wake_by_ref();
+    block_on(yield_now());
+    assert_eq!(polls.get(), 2);
+    assert_eq!(live_tasks(), base);
+}
+
+static REARM: Signal = Signal::new();
+static REARM_LONG_DONE: AtomicBool = AtomicBool::new(false);
+static REARM_LONG_DEADLINE: AtomicU64 = AtomicU64::new(0);
+static REARM_SHORT_TOOK: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The long sleep.
+const REARM_LONG: Duration = Duration::from_millis(50);
+
+async fn rearm_long(_: usize) {
+    let s = sleep(REARM_LONG);
+    REARM_LONG_DEADLINE.store(s.deadline().as_nanos(), Ordering::Release);
+    s.await;
+    REARM_LONG_DONE.store(true, Ordering::Release);
+}
+
+async fn rearm_short(_: usize) {
+    REARM.next().await;
+    let start = time::now();
+    sleep(Duration::from_millis(2)).await;
+    REARM_SHORT_TOOK.store(ns(time::now() - start), Ordering::Release);
+}
+
+/// A core asleep with its LAPIC one-shot armed for a late deadline is woken (a remote task wake), its task adds an
+/// earlier deadline, and the next sleep re-arms the one-shot for it: the 2 ms sleep does not wait for the 50 ms one
+/// (it ends well before the time left to the long deadline when it started).
+#[test_case]
+fn an_earlier_deadline_added_after_a_wake_rearms_the_lapic_one_shot() {
+    cores();
+    REARM_LONG_DONE.store(false, Ordering::Release);
+    REARM_LONG_DEADLINE.store(0, Ordering::Release);
+    REARM_SHORT_TOOK.store(u64::MAX, Ordering::Release);
+    assert_eq!(spawn_on(1, rearm_long, 0), Ok(()));
+    assert_eq!(spawn_on(1, rearm_short, 0), Ok(()));
+    assert!(spin_until(Duration::from_secs(1), || REARM.registered()), "the short task never waited");
+    // Asleep in `hlt`, the one-shot armed for the long deadline.
+    assert!(spin_until(Duration::from_secs(1), || is_sleeping(1)), "CPU 1 never went to sleep");
+    time::busy_wait(Duration::from_micros(500));
+    let halts_before = halts(1);
+    let fired_at = time::now().as_nanos();
+    REARM.fire();
+    let finished = spin_until(Duration::from_secs(1), || REARM_SHORT_TOOK.load(Ordering::Acquire) != u64::MAX);
+    assert!(halts(1) > halts_before, "CPU 1 was not asleep when woken: the test proves nothing");
+    assert!(finished, "the 2 ms sleep never ended");
+    let took = REARM_SHORT_TOOK.load(Ordering::Acquire);
+    let left = REARM_LONG_DEADLINE.load(Ordering::Acquire).saturating_sub(fired_at);
+    info!("reactor: a 2 ms sleep added under an armed 50 ms one took {took} ns ({left} ns were left of the 50 ms one)");
+    assert!(took >= ns(Duration::from_millis(2)), "the 2 ms sleep ended early ({took} ns)");
+    assert!(
+        left >= ns(Duration::from_millis(20)),
+        "only {left} ns were left of the long sleep: the test proves nothing"
+    );
+    assert!(took < left / 2, "a 2 ms sleep added after a wake waited for the earlier-armed long deadline ({took} ns)");
+    assert!(spin_until(Duration::from_secs(1), || REARM_LONG_DONE.load(Ordering::Acquire)), "the long sleep hung");
+}
+
+// The allocation counter ----------------------------------------------------------------------------------------------
+
+/// The per-core allocation counter that the no-allocation checks rely on sees one `Box` on the core that made it.
+#[test_case]
+fn the_allocation_counter_counts_this_cores_allocations() {
+    fn one_box(_: usize) -> u64 {
+        let me = get_cpu_id();
+        let before = heap_allocations(me);
+        let b = core::hint::black_box(alloc::boxed::Box::new(me));
+        let after = heap_allocations(me);
+        drop(b);
+        after - before
+    }
+    assert_eq!(one_box(0), 1);
+    assert_eq!(run_on(1, one_box, 0), Ok(1));
+}
+
+// Stalled peers, foreign replies, unknown kinds, the LAPIC cache ------------------------------------------------------
+
+/// CPU 1: fills its ring to the BSP with notes; returns how many it sent.
+fn fill_ring_to_the_bsp(_: usize) -> u64 {
+    let mut sent = 0;
+    while mesh::send(0, note_message()).is_ok() {
+        sent += 1;
+    }
+    sent
+}
+
+/// CPU 2: one echo request to CPU 1, with a 1 s timeout; returns 1 if the right reply came.
+fn echo_from_cpu1(round: usize) -> u64 {
+    let reply = block_on(timeout(Duration::from_secs(1), request(1, echo_message(round as u64, 5))));
+    match reply {
+        Ok(Ok(reply)) => {
+            check_echo(&reply, round as u64, 5, 1);
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// A peer that stops reading (the BSP outside `block_on`, its ring from CPU 1 full) stalls only its own traffic: CPU 1
+/// keeps answering CPU 2's requests while a full queue's worth of the BSP's requests waits, and it sleeps (with its
+/// retry timer) instead of spinning on the requests it will not read. Once the BSP reads again, every reply arrives.
+#[test_case]
+fn a_peer_that_stops_reading_stalls_only_its_own_traffic() {
+    if cores() < 3 {
+        return;
+    }
+    let notes_before = notes(0);
+    assert_eq!(run_on(1, fill_ring_to_the_bsp, 0), Ok(mesh::RING_CAPACITY as u64), "the ring was not empty");
+    // Requests whose replies cannot go back: as many as the deferred queue holds, and more (raw tags no BSP request
+    // waits for, so every reply is counted stale here).
+    const STUCK: u64 = super::DEFERRED as u64 + 8;
+    let stale_before = stale_replies(0);
+    for i in 0..STUCK {
+        let request = Message { flags: super::FLAG_REQUEST, ..echo_message(i, i) };
+        assert!(mesh::send(1, request).is_ok(), "send failed");
+    }
+    // CPU 2's requests still get through, round after round.
+    for round in 0..20 {
+        assert_eq!(run_on(2, echo_from_cpu1, round), Ok(1), "CPU 1 stopped answering CPU 2 (round {round})");
+    }
+    // Idle apart from the stalled peer: CPU 1 halts (retry timer) again and again, it does not spin (a spinning loop
+    // never halts: the re-check would always find the stalled ring).
+    let halts_before = halts(1);
+    let start = time::now();
+    let halted = spin_until(Duration::from_secs(1), || halts(1) >= halts_before + 5);
+    info!("reactor: a core with a stalled peer halted 5 times in {:?}", time::now() - start);
+    assert!(halted, "CPU 1 spun on a stalled peer's ring ({} halts in 1 s)", halts(1) - halts_before);
+    // The BSP reads again: its notes, then every reply (stale here).
+    block_on(async {
+        let deadline = time::now() + Duration::from_secs(2);
+        while stale_replies(0) < stale_before + STUCK && time::now() < deadline {
+            sleep(Duration::from_micros(200)).await;
+        }
+    });
+    assert_eq!(notes(0), notes_before + mesh::RING_CAPACITY as u64);
+    assert_eq!(stale_replies(0), stale_before + STUCK, "replies to the stalled peer were lost");
+}
+
+/// A reply with the right tag from another core than the request's destination is dropped as stale; the destination's
+/// reply then completes the request.
+#[test_case]
+fn a_reply_from_another_core_than_the_destination_is_stale() {
+    if cores() < 3 {
+        return;
+    }
+    let result: Rc<Cell<Option<Result<Message, RequestError>>>> = Rc::default();
+    let out = result.clone();
+    block_on(async {
+        let probe = request(1, echo_message(1, 2)).await.expect("request failed");
+        // The silent request takes the probe's entry, one generation later; CPU 1 never answers it.
+        assert!(spawn(async move { out.set(Some(request(1, Message::new(kinds::TEST_SILENT, 0)).await)) }).is_ok());
+        while requests_in_flight() == 0 {
+            yield_now().await;
+        }
+        let waiting = ((probe.tag >> 16) + 1) << 16 | (probe.tag & 0xFFFF);
+        FORGED[0].store(waiting, Ordering::Relaxed);
+        let stale_before = stale_replies(0);
+        assert_eq!(run_on(2, forge_replies, 1), Ok(1));
+        let deadline = time::now() + Duration::from_secs(1);
+        while stale_replies(0) == stale_before && time::now() < deadline {
+            sleep(Duration::from_micros(100)).await;
+        }
+        assert_eq!(stale_replies(0), stale_before + 1, "CPU 2's reply was not dropped as stale");
+        assert!(result.take().is_none(), "a reply from CPU 2 completed a request to CPU 1");
+        assert_eq!(run_on(1, forge_replies, 1), Ok(1));
+        while requests_in_flight() != 0 {
+            sleep(Duration::from_micros(100)).await;
+        }
+    });
+    let reply = result.take().expect("CPU 1's reply did not complete the request").expect("request failed");
+    assert_eq!(reply.payload[0], 0xF0F0);
+}
+
+/// A one-way message of a kind with no handler is dropped and counted.
+#[test_case]
+fn a_one_way_message_of_an_unknown_kind_is_counted() {
+    cores();
+    let before = super::unknown_kinds(1);
+    let messages_before = messages(1);
+    assert!(mesh::send(1, Message::new(kinds::COUNT as u32 + 3, 0)).is_ok());
+    assert!(mesh::send(1, Message::new(7, 0)).is_ok());
+    assert!(mesh::send(1, note_message()).is_ok());
+    assert!(spin_until(Duration::from_secs(1), || messages(1) >= messages_before + 3), "CPU 1 never took them");
+    assert_eq!(super::unknown_kinds(1), before + 2);
+}
+
+static LAPIC_SLEEP_DONE: AtomicBool = AtomicBool::new(false);
+
+async fn lapic_sleeper(ms: usize) {
+    sleep(Duration::from_millis(ms as u64)).await;
+    LAPIC_SLEEP_DONE.store(true, Ordering::Release);
+}
+
+/// On the calling core, outside the reactor's arming: disarms the LAPIC one-shot.
+fn disarm_here(_: usize) -> u64 {
+    // SAFETY: an AP past `per_cpu_init`; the closure does not re-enter `with_local_apic`.
+    unsafe { with_local_apic(|lapic| lapic.disarm()) };
+    1
+}
+
+/// On the calling core: arms the LAPIC one-shot 10 s out (replacing the reactor's arming).
+fn arm_far_here(_: usize) -> u64 {
+    // SAFETY: as in `disarm_here`; `TIMER_VECTOR`'s handler EOIs.
+    unsafe { with_local_apic(|lapic| lapic.arm_oneshot(TIMER_VECTOR, Duration::from_secs(10))) };
+    1
+}
+
+/// Something else programming a sleeping core's LAPIC timer between two passes of its loop (a `run_on` body here)
+/// does not lose the wakeup of a task sleeping on it: the next sleep sees the timer's epoch changed and re-arms.
+#[test_case]
+fn another_lapic_arming_between_passes_does_not_lose_a_sleeping_tasks_wakeup() {
+    cores();
+    for (name, meddle) in [("disarm", disarm_here as fn(usize) -> u64), ("arm 10 s", arm_far_here)] {
+        LAPIC_SLEEP_DONE.store(false, Ordering::Release);
+        assert_eq!(spawn_on(1, lapic_sleeper, 30), Ok(()));
+        // Asleep with its one-shot armed for the 30 ms deadline.
+        assert!(spin_until(Duration::from_secs(1), || is_sleeping(1)), "CPU 1 never went to sleep");
+        time::busy_wait(Duration::from_micros(300));
+        assert_eq!(run_on(1, meddle, 0), Ok(1));
+        assert!(
+            spin_until(Duration::from_secs(1), || LAPIC_SLEEP_DONE.load(Ordering::Acquire)),
+            "a 30 ms sleep never ended after a {name} of the LAPIC timer between passes"
+        );
+    }
+}
+
+// Reply room: no deadlock between two cores --------------------------------------------------------------------------
+
+static PAIR_START: AtomicUsize = AtomicUsize::new(0);
+static PAIR_SENT: AtomicUsize = AtomicUsize::new(0);
+static PAIR_FLOODED: AtomicUsize = AtomicUsize::new(0);
+static PAIR_NOTES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static PAIR_DONE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static PAIR_MORE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static PAIR_FLOOD_DONE: AtomicUsize = AtomicUsize::new(0);
+
+/// The other one of CPUs 1 and 2.
+fn pair_other() -> usize {
+    3 - get_cpu_id()
+}
+
+/// Spins (keeping this core's loop from reading its rings) until `counter` reaches 2 or 1 s passed.
+fn pair_barrier(counter: &AtomicUsize) {
+    counter.fetch_add(1, Ordering::AcqRel);
+    let deadline = time::now() + Duration::from_secs(1);
+    while counter.load(Ordering::Acquire) < 2 && time::now() < deadline {
+        core::hint::spin_loop();
+    }
+}
+
+/// The task on CPU 1 and CPU 2: queues the flood task behind itself, waits for the other core (both stop reading
+/// their rings from here until both have flooded: all of it runs in one pass), sends one request to the other core
+/// (the first poll of the `await`), then the flood task runs in the same pass. Records 1 (its reply came within 1 s)
+/// or 2 (failed).
+async fn pair_request(_: usize) {
+    use core::pin::pin;
+    let (me, other) = (get_cpu_id(), pair_other());
+    assert!(spawn(pair_flood()).is_ok(), "spawn failed");
+    pair_barrier(&PAIR_START);
+    // Two requests, both sent in the first poll: with only one at the head of each ring, the first core to read gives
+    // the other one slot of room back, which hides the deadlock this test is about.
+    let good = |r: Result<Message, RequestError>, n: u64| {
+        let from_other = |m: &Message| m.payload[..2] == [me as u64, n] && m.payload[5] == other as u64;
+        r.is_ok_and(|m| from_other(&m))
+    };
+    let both = async {
+        let mut first = pin!(request(other, echo_message(me as u64, 1)));
+        let mut second = pin!(request(other, echo_message(me as u64, 2)));
+        let (mut a, mut b) = (None, None);
+        poll_fn(|cx| {
+            if a.is_none()
+                && let Poll::Ready(r) = first.as_mut().poll(cx)
+            {
+                a = Some(good(r, 1));
+            }
+            if b.is_none()
+                && let Poll::Ready(r) = second.as_mut().poll(cx)
+            {
+                b = Some(good(r, 2));
+            }
+            match (a, b) {
+                (Some(a), Some(b)) => Poll::Ready(a && b),
+                _ => Poll::Pending,
+            }
+        })
+        .await
+    };
+    let ok = timeout(Duration::from_secs(1), both).await == Ok(true);
+    PAIR_DONE[me].store(if ok { 1 } else { 2 }, Ordering::Release);
+}
+
+/// Flood task (same pass as the request): once both requests are sent, floods one-way notes to the other core until
+/// refused, then waits (still not reading) until the other core has flooded too, so both rings hold a request at
+/// their head and are then as full as `notify` lets them get.
+async fn pair_flood() {
+    let (me, other) = (get_cpu_id(), pair_other());
+    pair_barrier(&PAIR_SENT);
+    let mut sent = 0;
+    while super::notify(other, note_message()).is_ok() {
+        sent += 1;
+    }
+    PAIR_NOTES[me].store(sent, Ordering::Release);
+    pair_barrier(&PAIR_FLOODED);
+    // Then keeps the ring topped up (every slot the other core frees is taken by a note again) until this core's
+    // requests are done, at most 1.5 s.
+    let end = time::now() + Duration::from_millis(1500);
+    let mut more = 0;
+    while PAIR_DONE[me].load(Ordering::Acquire) == 0 && time::now() < end {
+        while super::notify(other, note_message()).is_ok() {
+            more += 1;
+        }
+        yield_now().await;
+    }
+    PAIR_MORE[me].store(more, Ordering::Release);
+    PAIR_FLOOD_DONE.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Two cores that both keep their rings to each other filled with one-way messages (as far as `notify` allows) while
+/// each has two requests to the other in flight: all requests still get their replies. Without the reply room
+/// (`notify` sending until the ring is full) each core reads the other's request, finds no room for the reply, defers
+/// it and stops reading that peer, and every slot the peer frees is taken by a note again: both wait for the other
+/// until the floods stop (checked: the requests time out).
+#[test_case]
+fn two_cores_flooding_each_other_still_answer_each_others_requests() {
+    if cores() < 3 {
+        return;
+    }
+    PAIR_START.store(0, Ordering::Release);
+    PAIR_SENT.store(0, Ordering::Release);
+    PAIR_FLOODED.store(0, Ordering::Release);
+    PAIR_FLOOD_DONE.store(0, Ordering::Release);
+    PAIR_DONE.iter().chain(&PAIR_NOTES).chain(&PAIR_MORE).for_each(|d| d.store(0, Ordering::Release));
+    let notes_before = [notes(1), notes(2)];
+    for cpu in [1, 2] {
+        assert_eq!(spawn_on(cpu, pair_request, 0), Ok(()));
+    }
+    let done = spin_until(Duration::from_secs(3), || PAIR_DONE[1..].iter().all(|d| d.load(Ordering::Acquire) != 0));
+    let sent = [PAIR_NOTES[1].load(Ordering::Acquire), PAIR_NOTES[2].load(Ordering::Acquire)];
+    info!("reactor: two cores flooding each other: {sent:?} notes until refused");
+    assert!(done, "a request between two flooding cores never finished (deadlock)");
+    for cpu in [1, 2] {
+        assert_eq!(PAIR_DONE[cpu].load(Ordering::Acquire), 1, "CPU {cpu}'s request failed or timed out");
+    }
+    // Each ring held the two requests and the notes: the non-answer half of the ring (`request` module docs).
+    let half = (mesh::RING_CAPACITY / 2) as u64;
+    assert_eq!(sent, [half - 2; 2], "notes until refused, besides the requests: not the rest of half a ring");
+    // Every note arrives.
+    assert!(spin_until(Duration::from_secs(2), || PAIR_FLOOD_DONE.load(Ordering::Acquire) == 2), "a flood never ended");
+    let total = |cpu: usize| PAIR_NOTES[cpu].load(Ordering::Acquire) + PAIR_MORE[cpu].load(Ordering::Acquire);
+    assert!(spin_until(Duration::from_secs(1), || notes(1) == notes_before[0] + total(2)), "CPU 1 lost notes");
+    assert!(spin_until(Duration::from_secs(1), || notes(2) == notes_before[1] + total(1)), "CPU 2 lost notes");
+}
+
+// Doorbells owed by a pass
+// ---------------------------------------------------------------------------------------------
+
+static OWED_NOTES_BEFORE: AtomicU64 = AtomicU64::new(0);
+static OWED_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// On CPU 3 (a `run_on` body): spins up to 100 ms until CPU 1 handled a note after `OWED_NOTES_BEFORE`; returns 1 if it
+/// did.
+fn wait_for_cpu1_note(_: usize) -> u64 {
+    let before = OWED_NOTES_BEFORE.load(Ordering::Acquire);
+    u64::from(spin_until(Duration::from_millis(100), || notes(1) > before))
+}
+
+/// A task on CPU 2: sends CPU 1 a note (inside a pass: the doorbell is only owed), then waits in `run_on(3, ..)` for
+/// CPU 1 to handle it. The wait must ring the owed doorbell first.
+async fn note_then_wait(_: usize) {
+    assert!(mesh::send(1, note_message()).is_ok());
+    let seen = run_on(3, wait_for_cpu1_note, 0).unwrap_or(0);
+    OWED_SEEN.store(seen + 1, Ordering::Release);
+}
+
+/// A task that sends a note to a sleeping core and then waits in `run_on` rings that core's doorbell before the wait:
+/// the note is handled while the task still waits (not only after its pass ends).
+#[test_case]
+fn a_run_on_wait_inside_a_pass_rings_the_doorbells_the_pass_owes() {
+    if cores() < 4 {
+        return;
+    }
+    OWED_SEEN.store(0, Ordering::Release);
+    assert!(spin_until(Duration::from_secs(1), || is_sleeping(1)), "CPU 1 never went to sleep");
+    time::busy_wait(Duration::from_micros(300));
+    OWED_NOTES_BEFORE.store(notes(1), Ordering::Release);
+    assert_eq!(spawn_on(2, note_then_wait, 0), Ok(()));
+    assert!(spin_until(Duration::from_secs(1), || OWED_SEEN.load(Ordering::Acquire) != 0), "the task never finished");
+    assert_eq!(OWED_SEEN.load(Ordering::Acquire), 2, "CPU 1 slept through a note sent before a run_on wait");
+}
+
+static BUSY_SENT_AT: AtomicU64 = AtomicU64::new(0);
+
+/// A task on CPU 2: sends CPU 1 a note, then keeps CPU 2's loop busy for 50 ms (waking itself on every poll, so CPU 2
+/// never sleeps).
+async fn note_then_stay_busy(_: usize) {
+    BUSY_SENT_AT.store(time::now().as_nanos(), Ordering::Release);
+    assert!(mesh::send(1, note_message()).is_ok());
+    let end = time::now() + Duration::from_millis(50);
+    while time::now() < end {
+        yield_now().await;
+    }
+}
+
+/// The doorbell a pass owes goes out when that pass ends, not when the core next sleeps: a note to a halted core from
+/// a core that then stays busy for 50 ms is handled within 5 ms.
+#[test_case]
+fn a_busy_core_rings_the_doorbells_a_pass_owes_at_the_end_of_that_pass() {
+    if cores() < 3 {
+        return;
+    }
+    assert!(spin_until(Duration::from_secs(1), || is_sleeping(1)), "CPU 1 never went to sleep");
+    time::busy_wait(Duration::from_micros(300));
+    let before = notes(1);
+    assert_eq!(spawn_on(2, note_then_stay_busy, 0), Ok(()));
+    assert!(spin_until(Duration::from_secs(1), || notes(1) > before), "CPU 1 never handled the note");
+    let took = NOTES[1].at.load(Ordering::Relaxed).saturating_sub(BUSY_SENT_AT.load(Ordering::Acquire));
+    info!("reactor: a note from a busy core was handled after {took} ns");
+    assert!(took < ns(Duration::from_millis(5)), "the doorbell waited for the busy core to sleep ({took} ns)");
+    // Let CPU 2's task finish before the next test.
+    assert!(spin_until(Duration::from_secs(1), || is_sleeping(2)), "CPU 2 never went idle");
+}
