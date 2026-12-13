@@ -708,3 +708,20 @@ fn tx_free_reports_room_after_taking_back_completions() {
     assert_eq!(net.queues().tx_free(), Ok(size));
     assert_eq!(net.queues().tx_in_flight(), 0);
 }
+
+/// Test hook for other modules' tests (re-exported by `mod.rs` under `cfg(test)`, e.g. for `net`'s fault tests): waits
+/// until the transmit ring is idle, then breaks its protocol as a faulty device would (`used.idx` one past what was
+/// published, as in `a_used_ring_protocol_violation_breaks_the_pair_until_reinit`). The next transmit-side operation
+/// that takes back completions (`reclaim_tx`, `flush`, a `tx_free` with no free descriptor) fails with
+/// `Device(IndexOverrun)`; nothing is reported before that.
+pub(crate) fn inject_tx_used_overrun(net: &mut VirtioNet) {
+    drain_tx(net);
+    let q = net.queues();
+    let layout = RingLayout::new(q.tx.ring.size()).unwrap();
+    let used_idx = q.tx.mem.ptr_at::<u16>(layout.used_offset() + 2).unwrap();
+    // SAFETY: `used.idx` of the transmit ring, an aligned u16 inside its region; the device does not write it while
+    // no transmit buffer is outstanding (drained above), and the driver accesses it only atomically.
+    let used_idx = unsafe { AtomicU16::from_ptr(used_idx) };
+    let idx = used_idx.load(Ordering::Acquire);
+    used_idx.store(idx.wrapping_add(1), Ordering::Release);
+}

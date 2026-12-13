@@ -471,7 +471,102 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
     a device that bus-masters before `init` claims it (firmware-left bus mastering on an unclaimed device) is not
     stopped (enumeration does not clear it); a failed `init` after bus mastering whose reset times out leaks its
     rings; `RxFrame` → `TxFrame` reuse of a buffer for echo replies is left to 4.2.
-- [ ] **4.2 smoltcp adapter + TCP echo**: E2E over QEMU user networking with hostfwd. Tests: E2E echo.
+- [x] **4.2 smoltcp adapter + TCP echo**: E2E over QEMU user networking with hostfwd. Tests: E2E echo.
+  - Done: smoltcp 0.14 in the kernel only (`default-features = false`, `medium-ethernet`, `proto-ipv4`, `socket-tcp`,
+    `socket-tcp-reno`; no `alloc`/`log`; its const configuration stays at the defaults, set by features if ever needed).
+    `kernel/src/net/`: `device::NetDevice` (the smoltcp `Device` over the 4.1 `QueuePair`, owning the `VirtioNet`):
+    `receive` reserves the reply's transmit descriptor first (`tx_free`; `None` otherwise, counted in `rx_held`) and its
+    `RxToken` owns the `RxFrame` (smoltcp reads the frame in the DMA buffer, after the 12-byte header);
+    `TxToken::consume` takes a `TxFrame` from this core's pool, smoltcp writes into it, `send` queues it; one `flush`
+    per pass publishes (one notification at most); a frame with no pool buffer is written to a scratch buffer and
+    dropped (`tx_no_buffer`; tokens cannot fail); a queue-pair error is kept (`error()`) and stops the adapter.
+    Capabilities: Ethernet, MTU 1514, checksums `Both` (software), `max_burst_size` `None` (the 256-buffer receive ring
+    holds more than a 64 KiB window, so smoltcp need not clamp its window). `announce` sends an ARP request for the
+    gateway straight to the device and watches for the reply (slirp learns our MAC from it). `net::Stack`: device,
+    `Interface` (our MAC, 10.0.2.15/24, default route 10.0.2.2, seed from RDRAND with 10 retries or the TSC, `Instant` =
+    TSC clock in µs) and a `SocketSet` over per-core `StackMemory` (8 socket slots, 64 KiB receive and transmit buffer
+    each, 1 MiB; one heap allocation per core on first use, reused by later stacks; a second stack on a core is `Busy`;
+    sockets are removed before the claim is released). `Stack::poll` is one bounded pass: at most 64 frames through
+    `poll_ingress_single`, the `App` (socket handlers) when a frame arrived, the stack is dirty (the app did something,
+    egress sent something, the owner touched the sockets) or a deadline is due, egress (`poll_egress`, at most 64
+    rounds) under the same condition, one flush, then `poll_at` recomputed only if something happened; deadlines are
+    smoltcp's `poll_at` and the app's own `App::poll_at`. Reactor: `reactor::DevicePoll` + `set_device_poll` /
+    `take_device_poll` (a `Box<dyn DevicePoll>` per core; `Occupied`, `InPoll` from inside the device's own poll,
+    `NoDevice`, `NotReady`): polled once per pass, last in the batched part (after the tasks, so what they queue goes
+    out in the same pass), and a core with a device never sleeps (its `sleep` returns at once); cores without one pay
+    one `Cell` load per pass. `net::Served` (stack + app) is the `DevicePoll`. `net::echo`: 6 sockets listening on port
+    7, Nagle and delayed ACK off, keep-alive 15 s, timeout 60 s; per socket and pass a pure `step` (listen again when
+    closed, echo `min(received, room, 16 KiB)`, close in CLOSE-WAIT once drained): `peek_slice` into a bounce buffer,
+    `send_slice` (fits the room), then dequeue exactly what was queued (no byte lost; one bounce copy because smoltcp
+    cannot lend a socket's two buffers at once); a connection with bytes waiting that changes nothing for `STALL` (60 s,
+    as long as the retransmission timeout) is reset (a peer gone with both windows at zero is otherwise kept alive by
+    window probes; a live client that stops reading that long is reset too). `Echo::new` checks for room first and
+    removes what it added if it fails. Socket access is lent, never handed out as `'static`: `App::poll` gets a `&mut
+    SocketSet<'_>` and the owner uses `Stack::with_sockets` / `with_context_and_sockets` (closures over any lifetime) or
+    the read-only `sockets()`, so no `tcp::Socket` borrowing this core's buffers can outlive its stack (the next stack
+    reuses them); the drop removes whatever is left in the set. Errors are distinct: `Busy`, `NoMemory`, `NoSocket`,
+    `Device`, `NoArpReply` (the ARP watch is stopped then), `NoCoreSlot`, `Listen`, `Reactor`. `reactor::block_on` from
+    inside a device poll panics (it could never sleep and, on an AP, spun for ever). The stack counts its passes with
+    input and their time from the pass start to the flush (one TSC read more on those passes only); the echo server
+    prints `echo: report: …` once traffic stopped for 500 ms (the serial port never delays a reply), and the e2e reads
+    it to log the guest's share of a round trip. `main.rs` always runs `echo::serve_forever` on the BSP after `init`:
+    device, stack, echo, announce (waits up to 2 s for the gateway's reply), `set_device_poll`, prints `echo: listening
+    on 10.0.2.15:7`, then `block_on(pending)`. xtask: `QemuOptions::hostfwd` (adds
+    `hostfwd=tcp:127.0.0.1:PORT-10.0.2.15:7` to the existing `-netdev user`), `qemu::Service` (a VM that runs until
+    killed: output collected by reader threads, `wait_for(marker)`, stopped with SIGTERM (SIGKILL after 5 s) and reaped
+    on drop; QEMU runs under `timeout --foreground --kill-after=5 <boot timeout + 300 s>`, so a killed xtask cannot
+    orphan it, and Ctrl-C reaches it through the terminal's process group), `image::build_logged`, and `cargo xtask e2e
+    [--timeout <secs>]` (new): builds the release image, picks a free port (bind 127.0.0.1:0, release; another port if
+    QEMU reports the forward failed, 3 tries), waits for the marker, then from the host: a small echo; 2000 round trips
+    of 32 B; 1 MiB of seeded xorshift bytes written and read at once with the FIN right behind the last byte,
+    byte-exact; 4 waves of 5 connections echoing 64 KiB each at once; a client that sends 128 KiB, checks the first
+    echoed KiB and closes with the rest unread; all 6 server sockets held open at once (fails if a socket leaked); a
+    reconnect after a close. Connections are opened one at a time, each proven by echoing a probe byte (slirp listens
+    with a backlog of 1: connects at once overflowed it and cost 1 s SYN retries); one the guest refused (all sockets
+    busy) is retried for up to 30 s, counted in the log. `ci` gets an `e2e` stage: the release image is built in
+    `kernel-builds`, the stage runs next to the QEMU pool (its own VM, not counted against the pool's slots) and must
+    report its served connections. Command table for CLAUDE.md: `cargo xtask e2e` = "build the release image, boot it
+    with 127.0.0.1:<free port> forwarded to the guest's echo server (10.0.2.15:7), run the host checks; logs RTT and
+    throughput" (option `--timeout <secs>`: wait this long for the marker); `ci` adds the `e2e` stage.
+    Tests: kernel `#[test_case]` 29 in `net/tests.rs` (adapter: capabilities, receive token in place, transmit tokens in
+    place with one flush per batch, exact lengths up to the MTU and nothing queued above it, a full ring refuses tokens
+    and a `TxFull` inside a token only drops and counts, an empty pool drops into scratch, a held frame is not lost, a
+    full-MTU frame both ways; stack: smoltcp resolves the gateway and a connect to closed host port 1 is reset in order
+    (frame tap), announce, a missing ARP reply ends the watch, RX budget per pass, smoltcp's and the app's deadlines
+    drive passes without input, a device fault stops the adapter and a new stack starts clean, memory claims (one per
+    core, `NoMemory` released), sockets run out and come back, an app removing sockets does not break the drop,
+    `remove_socket`, a failed `Echo::new` leaves no listener, passes with input record their time; echo settings,
+    `step`, `stall`, clock and seed, idle pass cost), 7 in `net/echo/tests.rs` (the echo app against smoltcp clients on
+    a simulated wire and fake clock: tiny buffers, bounce-sized chunks, empty connections, more clients than sockets,
+    the `STALL` reaper end to end, a vanished peer, idle and slow readers never reaped), 2 in `reactor/tests.rs`
+    (busy-polling AP next to a sleeping one, `Occupied`/`NoDevice`; the BSP's `block_on` polls the device, `InPoll`);
+    own-entry-point `device_poll_not_ready` and expected-panic `block_on_in_device_poll` (on an AP); xtask unit tests:
+    e2e 8 (free ports, failed-forward detection, percentiles, seeded payloads, the guest report's format, constants
+    shared with the kernel, `open`/`echo_on` against host servers), qemu (hostfwd argument, marker search, a service's
+    kill and reap, `timeout` wrapping: the command ends at its lifetime on its own and when the service stops), ci (e2e
+    build and summary line).
+    Measured (KVM, release guest, debug xtask client, the final `cargo xtask ci` run with every stage in parallel): idle
+    stack pass with the echo app 20 ns (debug 50 ns); E2E small round trip median 173 µs, p99 266 µs (a quiet machine:
+    median ~99 µs, p99 ~254 µs); of that, the guest's own pass (first frame taken to flush) averages 11.6 µs over the
+    run's 4122 passes with input (6.9 µs on the quiet run; the mean includes the bulk passes of up to 64 frames, max 424
+    µs), so slirp and the host stack take the rest (logged, not asserted); 1 MiB echoed in 24 ms under ci load (8.7 ms
+    quiet, ~115 MiB/s each way); an `e2e` run takes ~4.5 s after the build (the marker after ~2.3 s, the checks ~0.5 s,
+    then up to ~1 s for the guest's report after 500 ms idle).
+  - Follow-ups: one queue pair, stack and device poll per core (4.3; `Stack` is already per core and refuses a second
+    one); the slirp/smoltcp half-close interaction: after the peer's FIN, slirp (BSD-derived) sets FIN again on every
+    ACK until its FIN is acknowledged, and smoltcp's acceptability test (RFC 9293, FIN not counted) drops those segments
+    with their ACK field, so data still in flight waits one RTO (1 s; seen in about one of five half-closed 64 KiB
+    echoes before the client was changed to close after the echo); Linux peers send plain ACKs (check with tap in 4.3,
+    report upstream if it shows there); libslirp 4.9.1 aborts QEMU (`soread: Assertion 'buf_len != 0' failed`) when a
+    client stops reading until every buffer between it and the guest is full, so the e2e mid-stream client is bounded to
+    128 KiB and the `STALL` reaper is tested end to end only on the simulated wire (`net/echo/tests.rs`), not over
+    slirp; the e2e's port-retry loop (another port when QEMU cannot bind the one picked) is untested (needs a
+    port-picker hook); measure the worst pass time with a device on every core (4.3); `EVENT_IDX` (4.1) if the transmit
+    notification cost shows in profiles (an instrumented run sent 2457 notifications for 7797 frames: about one per pass
+    that sent); RX budget, egress rounds and socket counts are consts (size with 4.5/4.6 benchmarks); the echo bounce
+    copy (16 KiB per socket per pass) goes away with in-place parsing in 4.5; the BSP busy-polls forever in the normal
+    boot (fine for a dedicated VM, ADR 0003; MSI-X for idle cores is a 4.1 follow-up); `NetDevice` keeps the first
+    queue-pair error but nothing restarts the device yet.
 - [ ] **4.3 Multiqueue**: one queue pair per core, hash steering. Needs a host tap setup script (the user runs it with
   sudo). Tests: connections land on several cores.
 - [ ] **4.4 `crates/resp`**: zero-copy RESP2/RESP3 parser and encoder. Tests: host unit, proptest round-trip, fuzz

@@ -6,7 +6,9 @@
 //! Each pass ([`Reactor::turn`]): serve `run_on` control calls (APs), poll the ring mesh (one batch of at most
 //! [`POLL_BATCH`] messages, dispatched to the request/reply logic in `request`), expire due timers (waking their
 //! tasks), then poll at most [`TASK_BUDGET`] ready tasks, so a busy task set can't starve I/O polling; then ring the
-//! doorbells the pass owes (below). When passes have found nothing for [`IDLE_POLL`], the core sleeps
+//! doorbells the pass owes (below). A core that owns a device (a NIC queue pair, ADR 0003) also polls it once per
+//! pass, last ([`set_device_poll`]), and never sleeps while it has one: it busy-polls. When passes have found nothing
+//! for [`IDLE_POLL`], a core without a device sleeps
 //! ([`Reactor::sleep`]): with interrupts off it announces the sleep on its [`exec::SleepFlag`] (swap, full fence),
 //! re-checks every input (ready tasks and remote wakes, pending calls, the inbound rings it would read, due timers),
 //! and if all are empty arms the LAPIC one-shot for the next timer deadline (if any) and runs `sti; hlt`. STI's
@@ -54,7 +56,7 @@ mod timer;
 #[cfg(test)]
 mod tests;
 
-use alloc::{alloc::Layout, vec::Vec};
+use alloc::{alloc::Layout, boxed::Box, vec::Vec};
 use core::{
     cell::{Cell, UnsafeCell},
     future::Future,
@@ -158,6 +160,12 @@ pub(crate) struct Reactor {
     doorbells: [Cell<u64>; DOORBELL_WORDS],
     /// Inside `block_on`.
     blocking: Cell<bool>,
+    /// The device this core polls every pass ([`set_device_poll`]); taken out while its `poll` runs.
+    device: Cell<Option<Box<dyn DevicePoll>>>,
+    /// A device is installed (also while it is taken out to run): the loop busy-polls instead of sleeping.
+    has_device: Cell<bool>,
+    /// Inside the device's `poll`: installing or removing one is refused (`DevicePollError::InPoll`).
+    polling_device: Cell<bool>,
 }
 
 /// What `arm_timer` last armed.
@@ -227,6 +235,8 @@ struct Stats {
     timer_overflows: AtomicU64,
     /// One-way messages of a kind with no handler (dropped).
     unknown_kinds: AtomicU64,
+    /// Device polls (one per pass while a device is installed).
+    device_polls: AtomicU64,
 }
 
 impl Stats {
@@ -239,6 +249,7 @@ impl Stats {
             stale_replies: AtomicU64::new(0),
             timer_overflows: AtomicU64::new(0),
             unknown_kinds: AtomicU64::new(0),
+            device_polls: AtomicU64::new(0),
         }
     }
 }
@@ -388,6 +399,9 @@ impl Reactor {
             ptr::addr_of_mut!((*p).batching).write(Cell::new(false));
             ptr::addr_of_mut!((*p).doorbells).write([const { Cell::new(0) }; DOORBELL_WORDS]);
             ptr::addr_of_mut!((*p).blocking).write(Cell::new(false));
+            ptr::addr_of_mut!((*p).device).write(Cell::new(None));
+            ptr::addr_of_mut!((*p).has_device).write(Cell::new(false));
+            ptr::addr_of_mut!((*p).polling_device).write(Cell::new(false));
         }
     }
 
@@ -409,8 +423,31 @@ impl Reactor {
         worked |= self.poll_mesh() != 0;
         worked |= self.expire_timers() != 0;
         worked |= self.exec().run_ready(TASK_BUDGET) != 0;
+        // Last: what the tasks queued for the device goes out in this pass (one flush per pass).
+        worked |= self.poll_device();
         self.batching.set(false);
         self.flush_doorbells();
+        worked
+    }
+
+    /// Polls this core's device, if it has one; whether it did anything.
+    #[inline(always)]
+    fn poll_device(&self) -> bool {
+        if !self.has_device.get() {
+            return false;
+        }
+        self.poll_device_now()
+    }
+
+    #[inline(never)]
+    fn poll_device_now(&self) -> bool {
+        // Absent while its own `poll` runs (a nested loop, e.g. a `run_on` wait inside it, serves no device).
+        let Some(mut device) = self.device.take() else { return false };
+        self.polling_device.set(true);
+        let worked = device.poll();
+        self.polling_device.set(false);
+        self.device.set(Some(device));
+        bump(&self.stats().device_polls, 1);
         worked
     }
 
@@ -541,6 +578,10 @@ impl Reactor {
 
     /// Sleeps until an interrupt unless the re-check finds work (module docs). Interrupts must be enabled.
     fn sleep(&self, serve_calls: bool) {
+        // A core with a device busy-polls it (ADR 0003): no `hlt`, its inputs arrive without interrupts.
+        if self.has_device.get() {
+            return;
+        }
         debug_assert!(interrupts::are_enabled(), "the reactor sleeps with interrupts off on CPU {}", self.me);
         let flag = &SLEEP[self.me];
         // Normally empty (each pass flushes); before the announce, so a peer this core owes a doorbell is not left
@@ -784,8 +825,8 @@ pub fn spawn_on<F: Future<Output = ()> + 'static>(
 ///
 /// # Panics
 ///
-/// Before `reactor::init`, from inside a task's poll, a message handler or another `block_on` on this core, or with
-/// interrupts disabled (debug builds, when it would sleep).
+/// Before `reactor::init`, from inside a task's poll, a message handler, a device poll or another `block_on` on this
+/// core, or with interrupts disabled (debug builds, when it would sleep).
 pub fn block_on<F: Future>(future: F) -> F::Output {
     let reactor = local().expect("reactor::block_on before reactor::init");
     assert!(!reactor.exec.is_running(), "reactor::block_on from inside a task on CPU {}", reactor.me);
@@ -794,6 +835,9 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
         "reactor::block_on from inside a mesh poll callback (a message handler) on CPU {}",
         reactor.me
     );
+    // A device's `poll` runs inside this core's loop with the device taken out: a loop nested there could never sleep
+    // (the core still counts as polling a device) yet polls no device, so it spins (for ever on an AP).
+    assert!(!reactor.polling_device.get(), "reactor::block_on from inside a device poll on CPU {}", reactor.me);
     assert!(!reactor.blocking.replace(true), "nested reactor::block_on on CPU {}", reactor.me);
     let serve_calls = call::is_online(reactor.me);
     let mut future = pin!(future);
@@ -821,6 +865,77 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     };
     reactor.blocking.set(false);
     output
+}
+
+/// A device a core polls on every pass of its reactor loop (ADR 0003: NICs and disks are polled, not interrupt
+/// driven): installed with [`set_device_poll`] on the core that owns the device. While one is installed the core
+/// busy-polls and never sleeps; other cores are unaffected.
+pub trait DevicePoll {
+    /// One bounded pass over the device (a fixed budget of work, so the loop's other inputs are not starved);
+    /// whether it did anything. Runs inside the pass's batched part (after the tasks), never from an interrupt.
+    fn poll(&mut self) -> bool;
+}
+
+/// Why [`set_device_poll`] or [`take_device_poll`] refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevicePollError {
+    /// The reactor is not up yet (before `reactor::init`).
+    NotReady,
+    /// This core already polls a device (one per core: take it first).
+    Occupied,
+    /// Called from inside the device's own `poll` (a pass cannot change its device while it runs).
+    InPoll,
+    /// `take_device_poll`: this core polls no device.
+    NoDevice,
+}
+
+/// A device [`set_device_poll`] refused, handed back with the reason.
+pub struct DevicePollRefused {
+    pub error: DevicePollError,
+    pub device: Box<dyn DevicePoll>,
+}
+
+impl core::fmt::Debug for DevicePollRefused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DevicePollRefused").field("error", &self.error).finish_non_exhaustive()
+    }
+}
+
+/// Makes this core's reactor poll `device` once per pass, after its tasks, and busy-poll instead of sleeping until it
+/// is taken back ([`take_device_poll`]). Call on the core that owns the device (control path: the box is the only
+/// allocation, made by the caller). On the BSP it runs while the BSP is inside `block_on`.
+pub fn set_device_poll(device: Box<dyn DevicePoll>) -> Result<(), DevicePollRefused> {
+    let Some(reactor) = local() else { return Err(DevicePollRefused { error: DevicePollError::NotReady, device }) };
+    if reactor.polling_device.get() {
+        return Err(DevicePollRefused { error: DevicePollError::InPoll, device });
+    }
+    if reactor.has_device.get() {
+        return Err(DevicePollRefused { error: DevicePollError::Occupied, device });
+    }
+    reactor.device.set(Some(device));
+    reactor.has_device.set(true);
+    Ok(())
+}
+
+/// Removes this core's device from its loop and returns it; the core sleeps again when idle.
+pub fn take_device_poll() -> Result<Box<dyn DevicePoll>, DevicePollError> {
+    let reactor = local().ok_or(DevicePollError::NotReady)?;
+    if reactor.polling_device.get() {
+        return Err(DevicePollError::InPoll);
+    }
+    let device = reactor.device.take().ok_or(DevicePollError::NoDevice)?;
+    reactor.has_device.set(false);
+    Ok(device)
+}
+
+/// Whether this core's loop polls a device (false before `init`).
+pub fn polls_device() -> bool {
+    local().is_some_and(|r| r.has_device.get())
+}
+
+/// Passes in which core `cpu` polled its device.
+pub fn device_polls(cpu: usize) -> u64 {
+    STATS.get(cpu).map_or(0, |s| s.device_polls.load(Ordering::Relaxed))
 }
 
 /// Diagnostics and tests: stops every reactor from polling the mesh until the guard is dropped, so code that uses

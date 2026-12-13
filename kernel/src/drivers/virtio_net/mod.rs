@@ -62,6 +62,9 @@ use crate::{
 
 #[cfg(test)]
 mod tests;
+/// Test hook (`net`'s device-fault tests): see `tests::inject_tx_used_overrun`.
+#[cfg(test)]
+pub(crate) use tests::inject_tx_used_overrun;
 
 /// PCI device ID of a modern (virtio 1.x only) network device: 0x1040 + device type 1.
 pub const VIRTIO_NET_DEVICE_ID: u16 = 0x1041;

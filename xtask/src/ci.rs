@@ -7,8 +7,10 @@
 //! - In the foreground, in order, output straight to the terminal: fmt, clippy, host-tests, no-std-build. They share the
 //!   main target directory (Cargo would serialize them on its lock anyway).
 //! - Then `kernel-builds` builds the three kernel test variants one after another (debug, release, debug with
-//!   `harness-selftest-fail`; xAPIC reuses the debug images), and every QEMU run of the four QEMU stages boots in one
-//!   pool, `sched::vm_slots` VMs at a time (each VM gets `-smp 4` worth of host CPUs), lib unit tests first.
+//!   `harness-selftest-fail`; xAPIC reuses the debug images) and the release kernel image for `e2e`, and every QEMU run
+//!   of the four QEMU stages boots in one pool, `sched::vm_slots` VMs at a time (each VM gets `-smp 4` worth of host
+//!   CPUs), lib unit tests first. `e2e` (the echo server tested from the host, `cargo xtask e2e`) runs next to that
+//!   pool in its own VM (one busy vCPU: it is not counted against the pool's slots).
 //!
 //! The background and kernel stages write to `target/xtask-logs/<stage>.log` (kept after the run, replaced by the next
 //! one) and are printed as one block each when they end (loom and miri not before the terminal stages are done): a
@@ -26,7 +28,7 @@ use std::{
 };
 
 use crate::{
-    BuildOptions, Profile, Result, image,
+    BuildOptions, Profile, Result, e2e, image,
     output::{self, Log},
     qemu::QemuOptions,
     qemu_test::{self, Job},
@@ -86,9 +88,10 @@ enum Stage {
     QemuTestsRelease,
     QemuTestsXapic,
     HarnessSelftest,
+    E2e,
 }
 
-const CI_STAGES: [Stage; 12] = [
+const CI_STAGES: [Stage; 13] = [
     Stage::Fmt,
     Stage::Clippy,
     Stage::HostTests,
@@ -101,6 +104,7 @@ const CI_STAGES: [Stage; 12] = [
     Stage::QemuTestsRelease,
     Stage::QemuTestsXapic,
     Stage::HarnessSelftest,
+    Stage::E2e,
 ];
 
 const CHECK_STAGES: [Stage; 4] = [Stage::Fmt, Stage::Clippy, Stage::HostTests, Stage::QemuTests];
@@ -120,6 +124,7 @@ impl Stage {
             Stage::QemuTestsRelease => "qemu-tests-release",
             Stage::QemuTestsXapic => "qemu-tests-xapic",
             Stage::HarnessSelftest => "harness-selftest",
+            Stage::E2e => "e2e",
         }
     }
 
@@ -132,7 +137,7 @@ impl Stage {
             Stage::QemuTestsFilter => Some((Build::Debug, x2apic)),
             Stage::QemuTestsRelease => Some((Build::Release, x2apic)),
             // The same debug tests with x2APIC hidden, so the xAPIC (MMIO) LAPIC and IPI paths run too.
-            Stage::QemuTestsXapic => Some((Build::Debug, QemuOptions { no_x2apic: true })),
+            Stage::QemuTestsXapic => Some((Build::Debug, QemuOptions { no_x2apic: true, ..QemuOptions::default() })),
             Stage::HarnessSelftest => Some((Build::Selftest, x2apic)),
             _ => None,
         }
@@ -461,7 +466,7 @@ pub fn check_gate(filter: Option<&str>, timeout: Duration, jobs: usize) -> bool 
 fn kernel_stages(board: &Board, timeout: Duration, vm_slots: usize) {
     let builds_start = Instant::now();
     let Some(log) = stage_log(board, Stage::KernelBuilds) else {
-        for stage in CI_STAGES.iter().filter(|s| s.qemu().is_some()) {
+        for stage in CI_STAGES.iter().filter(|s| s.qemu().is_some() || **s == Stage::E2e) {
             board.record(*stage, Err("no kernel-builds log".to_owned()), Duration::ZERO);
         }
         return;
@@ -473,7 +478,12 @@ fn kernel_stages(board: &Board, timeout: Duration, vm_slots: usize) {
             (build, image::build_tests(&build.options(), &log).map_err(|e| e.to_string()))
         })
         .collect();
-    let failed: Vec<&str> = built.iter().filter(|(_, r)| r.is_err()).map(|(b, _)| b.name()).collect();
+    log.line("xtask: building the kernel image for e2e (release)");
+    let e2e_image = image::build_logged(&e2e_build_options(), &log).map_err(|e| e.to_string());
+    let mut failed: Vec<&str> = built.iter().filter(|(_, r)| r.is_err()).map(|(b, _)| b.name()).collect();
+    if e2e_image.is_err() {
+        failed.push("e2e image");
+    }
     let result = if failed.is_empty() { Ok(()) } else { Err(format!("failed: {}", failed.join(", "))) };
     finish_captured(board, Stage::KernelBuilds, &log, result, builds_start.elapsed(), "");
 
@@ -500,18 +510,16 @@ fn kernel_stages(board: &Board, timeout: Duration, vm_slots: usize) {
     }
     jobs.sort_by_key(|(_, job)| !job.test.lib_unit_tests);
     let (owners, jobs): (Vec<usize>, Vec<Job>) = jobs.into_iter().unzip();
-    let finished = qemu_test::run_jobs(&jobs, timeout, vm_slots, |i, f| {
-        // One line per run as it ends: progress without interleaving (the output goes to the stage's log later).
-        let stage = qemu_stages[owners[i]].0;
-        let verdict = match (f.run.succeeded(), stage == Stage::HarnessSelftest && f.run.lib_unit_tests) {
-            (true, _) => "ok",
-            // The judgement (did it fail the right way?) is the stage's; this is only progress.
-            (false, true) => "failed (the self-test expects a failure here)",
-            (false, false) => "FAILED",
-        };
-        let name = f.run.executable.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        println!("xtask: [{}] {name}: {verdict} ({:.1} s)", stage.name(), f.run.elapsed.as_secs_f64());
+    // `e2e` next to the pool; its block is printed when it ends.
+    let e2e = thread::scope(|s| {
+        let e2e = s.spawn(|| e2e_stage(board, e2e_image, timeout));
+        let finished = run_pool(&jobs, &owners, &qemu_stages, timeout, vm_slots);
+        (finished, e2e.join())
     });
+    let (finished, e2e) = e2e;
+    if e2e.is_err() {
+        board.record(Stage::E2e, Err("the e2e thread panicked".to_owned()), Duration::ZERO);
+    }
 
     let mut per_stage: Vec<Vec<qemu_test::Finished>> = qemu_stages.iter().map(|_| Vec::new()).collect();
     for (owner, f) in owners.into_iter().zip(finished) {
@@ -528,6 +536,63 @@ fn kernel_stages(board: &Board, timeout: Duration, vm_slots: usize) {
     for ((stage, ..), finished) in qemu_stages.iter().zip(per_stage) {
         qemu_stage_report(board, *stage, finished, timeout, unfiltered_total);
     }
+}
+
+/// The build `e2e` boots: the normal (non-test) kernel, release.
+fn e2e_build_options() -> BuildOptions {
+    BuildOptions { profile: Profile::Release, features: None }
+}
+
+/// The `e2e` stage on an image `kernel-builds` made: boots it and runs the host checks, into its own log.
+fn e2e_stage(board: &Board, image: std::result::Result<PathBuf, String>, timeout: Duration) {
+    let Some(log) = stage_log(board, Stage::E2e) else { return };
+    let start = Instant::now();
+    let mut brief = String::new();
+    let result = guarded(|| {
+        let image = image.map_err(|e| format!("no image: {e}"))?;
+        let n = e2e::run_image(&image, timeout, &log).map_err(|e| e.to_string())?;
+        // Confirms the checks ran, not only that nothing failed.
+        if n.connections == 0 {
+            return Err("no connection was served".to_owned());
+        }
+        brief = e2e_brief(&n);
+        Ok(())
+    });
+    finish_captured(board, Stage::E2e, &log, result, start.elapsed(), &brief);
+}
+
+/// One line for a passing `e2e` stage.
+fn e2e_brief(n: &e2e::Numbers) -> String {
+    format!(
+        "  {} connections echoed; RTT median {} us, p99 {} us; 1 MiB in {:.1} ms; guest pass mean {:.1} us\n",
+        n.connections,
+        n.rtt_median.as_micros(),
+        n.rtt_p99.as_micros(),
+        n.bulk_elapsed.as_secs_f64() * 1000.0,
+        n.guest.pass_mean.as_secs_f64() * 1e6
+    )
+}
+
+/// The QEMU stages' runs in one pool, with one progress line per run.
+fn run_pool(
+    jobs: &[Job],
+    owners: &[usize],
+    qemu_stages: &[(Stage, QemuOptions, &[image::TestExecutable])],
+    timeout: Duration,
+    vm_slots: usize,
+) -> Vec<qemu_test::Finished> {
+    qemu_test::run_jobs(jobs, timeout, vm_slots, |i, f| {
+        // One line per run as it ends: progress without interleaving (the output goes to the stage's log later).
+        let stage = qemu_stages[owners[i]].0;
+        let verdict = match (f.run.succeeded(), stage == Stage::HarnessSelftest && f.run.lib_unit_tests) {
+            (true, _) => "ok",
+            // The judgement (did it fail the right way?) is the stage's; this is only progress.
+            (false, true) => "failed (the self-test expects a failure here)",
+            (false, false) => "FAILED",
+        };
+        let name = f.run.executable.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        println!("xtask: [{}] {name}: {verdict} ({:.1} s)", stage.name(), f.run.elapsed.as_secs_f64());
+    })
 }
 
 /// Writes a QEMU stage's runs and summary to its log, judges it, then prints and records it.
@@ -925,6 +990,7 @@ mod tests {
                 "qemu-tests-release",
                 "qemu-tests-xapic",
                 "harness-selftest",
+                "e2e",
             ]
         );
         let check: Vec<&str> = CHECK_STAGES.iter().map(|s| s.name()).collect();
@@ -934,7 +1000,7 @@ mod tests {
     #[test]
     fn qemu_stages_boot_the_right_build_with_the_right_vm() {
         let x2apic = QemuOptions::default();
-        let xapic = QemuOptions { no_x2apic: true };
+        let xapic = QemuOptions { no_x2apic: true, ..QemuOptions::default() };
         let qemu: Vec<_> = CI_STAGES.iter().filter_map(|s| Some((s.name(), s.qemu()?))).collect();
         assert_eq!(
             qemu,
@@ -954,6 +1020,23 @@ mod tests {
         assert_eq!(Build::Release.options(), BuildOptions { profile: Profile::Release, features: None });
         assert_eq!(Build::Selftest.options().features.as_deref(), Some(HARNESS_SELFTEST_FEATURE));
         assert_eq!(Build::Debug.options(), BuildOptions { profile: Profile::Debug, features: None });
+    }
+
+    #[test]
+    fn e2e_boots_the_normal_release_kernel_and_reports_its_numbers() {
+        assert_eq!(e2e_build_options(), BuildOptions { profile: Profile::Release, features: None });
+        assert!(Stage::E2e.qemu().is_none(), "e2e is not a QEMU test stage (no test executables)");
+        let n = e2e::Numbers {
+            rtt_median: Duration::from_micros(95),
+            rtt_p99: Duration::from_micros(240),
+            bulk_elapsed: Duration::from_micros(7_250),
+            connections: 32,
+            guest: e2e::GuestReport { pass_mean: Duration::from_nanos(4_250), ..e2e::GuestReport::default() },
+        };
+        assert_eq!(
+            e2e_brief(&n),
+            "  32 connections echoed; RTT median 95 us, p99 240 us; 1 MiB in 7.2 ms; guest pass mean 4.2 us\n"
+        );
     }
 
     #[test]

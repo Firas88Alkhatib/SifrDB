@@ -20,6 +20,7 @@ mod acpi;
 mod cpu;
 mod memory;
 pub mod mesh;
+pub mod net;
 pub mod pci;
 pub mod reactor;
 pub mod testing;

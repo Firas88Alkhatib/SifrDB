@@ -1,6 +1,7 @@
 //! Host-side build driver for SifrDB (ADR 0008). Invoked as `cargo xtask <command>`.
 
 mod ci;
+mod e2e;
 mod image;
 mod output;
 mod qemu;
@@ -23,17 +24,22 @@ commands:
   test        host unit tests: `cargo test` for every workspace member except the kernel
   qemu-test   build every kernel test executable, boot them headless in QEMU (several VMs at once; each run's output
               is printed whole when it ends), report pass/fail per executable
+  e2e         build the release image, boot it with a host port forwarded to the guest's TCP echo server (port 7),
+              and test it from the host: echoes small and 1 MiB, concurrent connections, a client that closes
+              mid-stream, reconnects; logs round-trip times and throughput
   check       the fast inner-loop gate: fmt check, clippy (as ci), host tests and the debug QEMU tests; prints a
               summary
   ci          the local gate: fmt check, clippy (-D warnings, per package), host tests, a bare-metal build of
               the no_std crates, loom model checks and miri for the lock-free crates, QEMU tests (debug, release, and
-              debug with x2APIC hidden), and a harness self-test that must fail; runs every stage (loom, miri and the
+              debug with x2APIC hidden), the end-to-end tests (e2e), and a harness self-test that must fail; runs
+              every stage (loom, miri and the
               QEMU stages concurrently, their logs in target/xtask-logs/), then prints a summary
 
 options:
   --release           build, run, qemu-test: optimized build
   --features <list>   build, run, qemu-test: kernel cargo features (comma-separated)
-  --timeout <secs>    qemu-test, check, ci: kill a QEMU test run after this many seconds (default 120)
+  --timeout <secs>    qemu-test, check, ci: kill a QEMU test run after this many seconds (default 120); e2e: wait
+                      this long for the echo server to come up
   --no-x2apic         run, qemu-test: hide x2APIC from the guest CPU (the kernel then uses xAPIC MMIO)
   --filter <substr>   qemu-test, check: run only the kernel tests whose full name contains <substr> (e.g.
                       `time::tests`), without rebuilding (passed through QEMU fw_cfg). A kernel/tests/*.rs executable
@@ -66,6 +72,7 @@ enum Command {
     Test,
     QemuTest(BuildOptions, QemuOptions, Option<String>, Duration),
     Check(Option<String>, Duration),
+    E2e(Duration),
     Ci(Duration),
     Help,
 }
@@ -101,6 +108,18 @@ fn execute(command: Command) -> Result<ExitCode> {
         Command::QemuTest(opts, qemu_opts, filter, timeout) => {
             let workers = sched::vm_slots(sched::jobs()?, 0);
             Ok(exit_code(qemu_test::run(&opts, qemu_opts, filter.as_deref(), timeout, workers)?.passed()))
+        }
+        Command::E2e(timeout) => {
+            let n = e2e::run(timeout, &output::Log::Terminal)?;
+            println!(
+                "e2e: ok: {} connections, RTT median {} us, p99 {} us, 1 MiB in {:.1} ms, guest pass mean {:.1} us",
+                n.connections,
+                n.rtt_median.as_micros(),
+                n.rtt_p99.as_micros(),
+                n.bulk_elapsed.as_secs_f64() * 1000.0,
+                n.guest.pass_mean.as_secs_f64() * 1e6
+            );
+            Ok(ExitCode::SUCCESS)
         }
         Command::Check(filter, timeout) => Ok(exit_code(ci::check_gate(filter.as_deref(), timeout, sched::jobs()?))),
         Command::Ci(timeout) => Ok(exit_code(ci::run(timeout, sched::jobs()?))),
@@ -160,6 +179,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
         ),
         "check" => (Command::Check(filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout", "--filter"]),
         "ci" => (Command::Ci(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout"]),
+        "e2e" => (Command::E2e(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout"]),
         "help" | "-h" | "--help" => (Command::Help, &[]),
         other => return Err(format!("unknown command `{other}`\n\n{USAGE}").into()),
     };
@@ -202,6 +222,9 @@ mod tests {
         );
         assert_eq!(parse("check").unwrap(), Command::Check(None, DEFAULT_TEST_TIMEOUT));
         assert_eq!(parse("ci").unwrap(), Command::Ci(DEFAULT_TEST_TIMEOUT));
+        assert_eq!(parse("e2e").unwrap(), Command::E2e(DEFAULT_TEST_TIMEOUT));
+        assert_eq!(parse("e2e --timeout 30").unwrap(), Command::E2e(Duration::from_secs(30)));
+        assert!(parse("e2e --release").unwrap_err().contains("`--release` does not apply to `e2e`"));
         assert_eq!(parse("--help").unwrap(), Command::Help);
     }
 
@@ -212,7 +235,7 @@ mod tests {
             parse("qemu-test --release --features a,b --timeout 30").unwrap(),
             Command::QemuTest(opts, QemuOptions::default(), None, Duration::from_secs(30))
         );
-        let no_x2apic = QemuOptions { no_x2apic: true };
+        let no_x2apic = QemuOptions { no_x2apic: true, ..QemuOptions::default() };
         assert_eq!(parse("run --no-x2apic").unwrap(), Command::Run(DEBUG, no_x2apic));
         assert_eq!(
             parse("qemu-test --no-x2apic").unwrap(),

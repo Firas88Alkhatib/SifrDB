@@ -54,7 +54,14 @@ pub enum TestRun {
 pub struct QemuOptions {
     /// Hide x2APIC from the guest (`-cpu ...,-x2apic`), so the kernel uses xAPIC MMIO (and its IPI path).
     pub no_x2apic: bool,
+    /// Forward this host port on 127.0.0.1 to the guest's TCP port `GUEST_ECHO_PORT` (`e2e`).
+    pub hostfwd: Option<u16>,
 }
+
+/// The guest's address on QEMU user networking and the port `hostfwd` forwards to (the kernel's echo server,
+/// `kernel/src/net/echo.rs`).
+pub const GUEST_IP: &str = "10.0.2.15";
+pub const GUEST_ECHO_PORT: u16 = 7;
 
 /// Boots `image` with serial (and the QEMU monitor, multiplexed) on stdio. Success when the user quits (exit 0) or the
 /// kernel reports success.
@@ -297,14 +304,164 @@ fn qemu_args(accel: Accel, opts: QemuOptions, ovmf_code: &Path, vars: &Path, ima
             "pcie-root-port,id=rp0,bus=pcie.0,chassis=1,slot=1",
             "-device",
             "nvme,serial=sifr0,drive=nvm0,bus=rp0",
-            "-netdev",
-            "user,id=n0",
-            "-device",
-            "virtio-net-pci,netdev=n0,disable-legacy=on",
         ]
         .map(str::to_owned),
     );
+    args.extend(["-netdev".to_owned(), netdev(opts.hostfwd)]);
+    args.extend(["-device", "virtio-net-pci,netdev=n0,disable-legacy=on"].map(str::to_owned));
     args
+}
+
+/// The user-networking backend, with a host-to-guest TCP forward if `hostfwd` is set (bound to 127.0.0.1 only).
+fn netdev(hostfwd: Option<u16>) -> String {
+    match hostfwd {
+        Some(port) => format!("user,id=n0,hostfwd=tcp:127.0.0.1:{port}-{GUEST_IP}:{GUEST_ECHO_PORT}"),
+        None => "user,id=n0".to_owned(),
+    }
+}
+
+/// A QEMU that runs until it is killed (`e2e`'s server): headless, no stdin, its output collected as it comes.
+/// Dropping it stops QEMU and waits for it; its OVMF variable store goes with the `Vm`. QEMU runs under coreutils
+/// `timeout` (`bounded`), so it also ends if xtask dies without dropping it (SIGKILL): a busy-polling guest never
+/// exits by itself. Ctrl-C reaches QEMU directly (`timeout --foreground` keeps it in the terminal's process group).
+pub struct Service {
+    child: process::Child,
+    output: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    readers: Vec<thread::JoinHandle<()>>,
+    _vm: Vm,
+}
+
+/// Seconds `timeout` waits after its SIGTERM before it sends SIGKILL, and `Service::kill` after its own SIGTERM.
+const KILL_AFTER: Duration = Duration::from_secs(5);
+
+/// `command` under `timeout --foreground --kill-after=5 <lifetime>`: SIGTERM after `lifetime`, SIGKILL 5 s later.
+/// `--foreground` keeps it in our process group (else `timeout` makes its own and Ctrl-C would not reach QEMU); a
+/// SIGTERM sent to `timeout` is passed on to the command.
+pub fn bounded(command: &Command, lifetime: Duration) -> Command {
+    let mut bounded = Command::new("timeout");
+    bounded
+        .arg("--foreground")
+        .arg(format!("--kill-after={}", KILL_AFTER.as_secs()))
+        .arg(format!("{}s", lifetime.as_secs().max(1)))
+        .arg(command.get_program())
+        .args(command.get_args());
+    bounded
+}
+
+/// Boots `image` as a [`Service`] that QEMU's `timeout` ends after `lifetime` at the latest.
+pub fn spawn_service(image: &Path, opts: QemuOptions, lifetime: Duration) -> Result<Service> {
+    let vm = Vm::new(image, opts, None)?;
+    let mut child = bounded(&vm.command, lifetime)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("running qemu-system-x86_64: {e}"))?;
+    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut readers = Vec::new();
+    // Both pipes into one buffer, as they come (serial on stdout, QEMU's own errors on stderr).
+    let pipes: [Option<Box<dyn Read + Send>>; 2] = [
+        child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+    ];
+    for mut pipe in pipes.into_iter().flatten() {
+        let output = std::sync::Arc::clone(&output);
+        readers.push(thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                output.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(&buf[..n]);
+            }
+        }));
+    }
+    Ok(Service { child, output, readers, _vm: vm })
+}
+
+/// How waiting for a marker ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Wait {
+    Found,
+    /// QEMU exited first (with this status).
+    Exited(Option<i32>),
+    TimedOut,
+}
+
+impl Service {
+    /// Everything QEMU printed so far.
+    pub fn output(&self) -> Vec<u8> {
+        self.output.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Waits until the output contains `marker`, QEMU exits, or `timeout` passes.
+    pub fn wait_for(&mut self, marker: &str, timeout: Duration) -> Wait {
+        self.wait_for_from(0, marker, timeout)
+    }
+
+    /// `wait_for`, looking only at the output from byte `from` on (what came after an earlier `output()`).
+    pub fn wait_for_from(&mut self, from: usize, marker: &str, timeout: Duration) -> Wait {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if contains(self.output().get(from..).unwrap_or_default(), marker.as_bytes()) {
+                return Wait::Found;
+            }
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    // Let the readers take the last output (an error message) before the caller looks at it.
+                    for reader in self.readers.drain(..) {
+                        let _ = reader.join();
+                    }
+                    return Wait::Exited(status.code());
+                }
+                Ok(None) => {}
+                Err(_) => return Wait::Exited(None),
+            }
+            if Instant::now() >= deadline {
+                return Wait::TimedOut;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Kills QEMU and waits for it and its readers; returns everything it printed.
+    pub fn stop(mut self) -> Vec<u8> {
+        self.kill();
+        self.output()
+    }
+
+    fn kill(&mut self) {
+        // SIGTERM first: `timeout` passes it on to QEMU (a SIGKILL would end `timeout` alone and orphan QEMU until its
+        // lifetime ran out). The child is not reaped yet, so its pid cannot have been reused. If it is still there
+        // after `KILL_AFTER`, SIGKILL. QEMU may have exited on its own; then both fail harmlessly.
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = Command::new("kill")
+                .args(["-TERM", &self.child.id().to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let deadline = Instant::now() + KILL_AFTER;
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Whether `haystack` contains `needle`.
+pub fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 /// `-fw_cfg name=<name>,string=<value>`: QEMU exposes `value` (no NUL added) as the fw_cfg file `name`. QEMU's option
@@ -437,7 +594,7 @@ mod tests {
 
     #[test]
     fn no_x2apic_hides_it_from_the_guest() {
-        let opts = QemuOptions { no_x2apic: true };
+        let opts = QemuOptions { no_x2apic: true, ..QemuOptions::default() };
         assert_eq!(Accel::Kvm.cpu(opts), "host,+invtsc,-x2apic");
         assert_eq!(Accel::Tcg.cpu(opts), "max,-x2apic");
     }
@@ -446,7 +603,7 @@ mod tests {
     fn command_line() {
         let args = qemu_args(
             Accel::Kvm,
-            QemuOptions { no_x2apic: true },
+            QemuOptions { no_x2apic: true, hostfwd: None },
             Path::new("/o/code.fd"),
             Path::new("/t/k.img.vars.7.fd"),
             Path::new("/t/k.img"),
@@ -473,6 +630,36 @@ mod tests {
             Path::new("n"),
         );
         assert!(default.join(" ").contains("-accel tcg -cpu max -drive"));
+    }
+
+    #[test]
+    fn hostfwd_forwards_a_loopback_port_to_the_echo_port() {
+        assert_eq!(netdev(None), "user,id=n0");
+        assert_eq!(netdev(Some(40123)), "user,id=n0,hostfwd=tcp:127.0.0.1:40123-10.0.2.15:7");
+        let opts = QemuOptions { hostfwd: Some(5555), ..QemuOptions::default() };
+        let args = qemu_args(Accel::Tcg, opts, Path::new("c"), Path::new("v"), Path::new("i"), Path::new("n"));
+        assert!(args.join(" ").ends_with(concat!(
+            "-netdev user,id=n0,hostfwd=tcp:127.0.0.1:5555-10.0.2.15:7 ",
+            "-device virtio-net-pci,netdev=n0,disable-legacy=on"
+        )));
+    }
+
+    #[test]
+    fn marker_search() {
+        assert!(contains(b"abc echo: listening\n", b"echo: listening"));
+        assert!(!contains(b"echo: listen", b"echo: listening"));
+        assert!(contains(b"", b""));
+        assert!(!contains(b"", b"x"));
+    }
+
+    /// The guest address and port `hostfwd` targets are the kernel's.
+    #[test]
+    fn kernel_echo_constants_match() {
+        let echo = fs::read_to_string(crate::workspace_root().join("kernel/src/net/echo.rs")).unwrap();
+        assert!(echo.contains(&format!("pub const ECHO_PORT: u16 = {GUEST_ECHO_PORT};")));
+        let net = fs::read_to_string(crate::workspace_root().join("kernel/src/net/mod.rs")).unwrap();
+        let ip = GUEST_IP.replace('.', ", ");
+        assert!(net.contains(&format!("pub const OUR_IP: [u8; 4] = [{ip}];")), "kernel/src/net/mod.rs: OUR_IP");
     }
 
     #[test]
@@ -568,5 +755,156 @@ mod tests {
         ] {
             assert!(testing.contains(&line), "kernel/src/testing.rs lacks `{line}`");
         }
+    }
+
+    /// A `Service` around `sh -c script` instead of QEMU (same pipes and readers as `spawn_service`), to test
+    /// `wait_for`, `stop` and the kill on drop without booting anything.
+    fn fake_service(script: &str) -> Service {
+        fake_service_with(script, None)
+    }
+
+    /// `fake_service`, under `bounded` with `lifetime` if given (as `spawn_service` runs QEMU).
+    fn fake_service_with(script: &str, lifetime: Option<Duration>) -> Service {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let vars =
+            target_dir().join(format!("fake-service-vars.{}.{}", process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        fs::write(&vars, b"").unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        if let Some(lifetime) = lifetime {
+            command = bounded(&command, lifetime);
+        }
+        let mut vm = Vm { command, vars };
+        let mut child = vm.command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut readers = Vec::new();
+        let pipes: [Box<dyn Read + Send>; 2] =
+            [Box::new(child.stdout.take().unwrap()), Box::new(child.stderr.take().unwrap())];
+        for mut pipe in pipes {
+            let output = std::sync::Arc::clone(&output);
+            readers.push(thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = pipe.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    output.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+            }));
+        }
+        Service { child, output, readers, _vm: vm }
+    }
+
+    #[test]
+    fn a_bounded_command_runs_under_timeout_in_our_process_group() {
+        let mut qemu = Command::new("qemu-system-x86_64");
+        qemu.args(["-m", "4G"]);
+        let b = bounded(&qemu, Duration::from_secs(150));
+        assert_eq!(b.get_program(), "timeout");
+        let args: Vec<_> = b.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, ["--foreground", "--kill-after=5", "150s", "qemu-system-x86_64", "-m", "4G"]);
+        assert_eq!(bounded(&qemu, Duration::from_millis(10)).get_args().nth(2).unwrap(), "1s", "0 s means no limit");
+    }
+
+    /// The command (QEMU's stand-in, its pid printed first) ends at its lifetime even if nobody stops the service:
+    /// what keeps a QEMU from outliving a killed xtask.
+    #[test]
+    fn a_bounded_service_ends_at_its_lifetime_on_its_own() {
+        let mut service = fake_service_with("echo pid $$; exec sleep 60", Some(Duration::from_secs(1)));
+        let start = Instant::now();
+        assert_eq!(service.wait_for("pid ", Duration::from_secs(10)), Wait::Found);
+        let pid = inner_pid(&service);
+        assert!(alive(pid));
+        // `timeout` sends SIGTERM after 1 s and exits with 124.
+        assert_eq!(service.wait_for("never printed", Duration::from_secs(10)), Wait::Exited(Some(124)));
+        assert!(start.elapsed() < Duration::from_secs(5), "ran {:?}", start.elapsed());
+        assert!(!alive(pid), "the command outlived its lifetime");
+    }
+
+    /// Stopping a bounded service ends the command under `timeout` too (a SIGKILL to `timeout` alone would orphan it).
+    #[test]
+    fn stopping_a_bounded_service_ends_the_command_under_timeout() {
+        let mut service = fake_service_with("echo pid $$; exec sleep 60", Some(Duration::from_secs(60)));
+        assert_eq!(service.wait_for("pid ", Duration::from_secs(10)), Wait::Found);
+        let pid = inner_pid(&service);
+        assert_ne!(pid, service.child.id(), "not under timeout");
+        let start = Instant::now();
+        drop(service);
+        assert!(start.elapsed() < KILL_AFTER, "needed the SIGKILL fallback");
+        // Reaped by `timeout` before it exits; give the kernel a moment to drop the /proc entry.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while alive(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!alive(pid), "the command under timeout outlived its service");
+    }
+
+    /// The pid a fake service's script printed (`pid <n>` on its first line).
+    fn inner_pid(service: &Service) -> u32 {
+        let output = String::from_utf8(service.output()).unwrap();
+        let start = output.find("pid ").unwrap() + 4;
+        let line = &output[start..];
+        let end = line.find('\n').unwrap_or(line.len());
+        line[..end].trim().parse().unwrap()
+    }
+
+    /// Whether process `pid` still exists (a zombie counts: it was not reaped).
+    fn alive(pid: u32) -> bool {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    #[test]
+    fn a_service_finds_its_marker_on_either_pipe_and_is_killed_and_reaped_on_drop() {
+        for script in [
+            "echo booting; sleep 0.2; echo 'echo: listening on 10.0.2.15:7'; exec sleep 60",
+            "sleep 0.2; echo 'echo: listening on 10.0.2.15:7' >&2; exec sleep 60",
+        ] {
+            let mut service = fake_service(script);
+            let pid = service.child.id();
+            let vars = service._vm.vars.clone();
+            let start = Instant::now();
+            assert_eq!(service.wait_for("echo: listening on 10.0.2.15:7", Duration::from_secs(10)), Wait::Found);
+            assert!(start.elapsed() >= Duration::from_millis(150), "found before it was printed");
+            assert!(alive(pid));
+            drop(service);
+            assert!(!alive(pid), "the child outlived its Service (killed but not reaped, or not killed)");
+            assert!(!vars.exists(), "the VM's variable store was left behind");
+        }
+    }
+
+    #[test]
+    fn waiting_for_a_marker_that_never_comes_times_out_at_the_deadline_and_stop_kills() {
+        // Exits on its own after 5 s: if the deadline were ignored, `wait_for` would report `Exited`, not hang.
+        let mut service = fake_service("echo starting; exec sleep 5");
+        let pid = service.child.id();
+        let start = Instant::now();
+        assert_eq!(service.wait_for("never printed", Duration::from_millis(300)), Wait::TimedOut);
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(3), "timed out after {took:?}");
+        let output = service.stop();
+        assert!(contains(&output, b"starting"), "stop lost the output");
+        assert!(!alive(pid), "stop left the child running");
+    }
+
+    #[test]
+    fn a_service_that_exits_first_reports_its_status_with_its_last_words() {
+        let mut service = fake_service("echo 'qemu: Could not set up host forwarding rule' >&2; exit 3");
+        assert_eq!(service.wait_for("echo: listening", Duration::from_secs(10)), Wait::Exited(Some(3)));
+        // The readers were joined: the error message is there, as `e2e::boot` needs it.
+        assert!(contains(&service.output(), b"host forwarding rule"));
+        drop(service);
+    }
+
+    /// A panic in the code holding the service (a failed check) still kills QEMU: `Drop` runs on unwind.
+    #[test]
+    fn a_panic_while_serving_kills_the_child() {
+        let service = fake_service("exec sleep 60");
+        let pid = service.child.id();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _service = service;
+            panic!("a check failed");
+        }));
+        assert!(r.is_err());
+        assert!(!alive(pid), "the child survived a panic");
     }
 }

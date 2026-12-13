@@ -16,7 +16,8 @@ xtask, test harness, `cargo xtask ci`), M1 (1.1–1.3), 2.1 (`crates/ring`) and 
 `request`/`notify`, `sleep`/`timeout`) are done (M2 complete), and 3.1 (PCIe: ECAM from MCFG, bridge walk, BARs mapped
 uncached via `vmm::map_mmio`, `kernel/src/pci/`) and 3.2 (DMA memory, `kernel/src/memory/dma/`: `DmaRegion`, per-core
 `DmaBuf` pools with lock-free remote free) are done (M3 complete), and 4.1 (polled virtio-net, one queue pair, split
-ring, raw frames, `kernel/src/drivers/virtio_net/`); next: roadmap 4.2.
+ring, raw frames, `kernel/src/drivers/virtio_net/`) and 4.2 (smoltcp per core over it, TCP echo on port 7,
+`kernel/src/net/`, reactor device-poll hook, `cargo xtask e2e`); next: roadmap 4.3.
 
 ## How we work
 
@@ -70,8 +71,8 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
 
 ## Commands
 
-`cargo xtask` ([ADR 0008](docs/decisions/0008-build-tooling-xtask.md)); `build`, `run`, `test`, `qemu-test`, `check`
-and `ci` exist, `e2e`, `bench` and `fuzz` arrive with their milestones. Options: `--release` (optimized build) and
+`cargo xtask` ([ADR 0008](docs/decisions/0008-build-tooling-xtask.md)); `build`, `run`, `test`, `qemu-test`, `check`,
+`e2e` and `ci` exist, `bench` and `fuzz` arrive with their milestones. Options: `--release` (optimized build) and
 `--features <list>` (kernel cargo features) for `build`/`run`/`qemu-test`; `--timeout <secs>` for `qemu-test`, `check`
 and `ci` (per QEMU test run, default 120); `--no-x2apic` for `run`/`qemu-test` hides x2APIC (tests the xAPIC path);
 `--filter <substring>` for `qemu-test`/`check` runs only kernel tests whose name contains it (passed to the kernel
@@ -89,10 +90,10 @@ exits 0. While iterating use `cargo xtask check` (seconds).
 | `cargo xtask test` | host unit tests: `cargo test` for every workspace member except the kernel (from `cargo metadata`) |
 | `cargo xtask check` | fast inner-loop gate: fmt check, clippy, host tests, debug QEMU tests (KVM) only |
 | `cargo xtask qemu-test` | in-QEMU kernel tests (`#[test_case]`; exit via isa-debug-exit; `--features harness-selftest-fail` must fail) |
-| `cargo xtask e2e` | end-to-end tests (redis-cli, crash/restart) |
+| `cargo xtask e2e` | end-to-end tests: boots the release image with a hostfwd port to the guest's echo server (port 7), waits for its serial marker, checks echoes from the host (small, 1 MiB byte-exact, more clients than sockets, abandoned stream) and logs RTT/throughput; later redis-cli and crash/restart |
 | `cargo xtask bench` | benchmarks against `bench/baseline.json` |
 | `cargo xtask fuzz` | cargo-fuzz targets |
-| `cargo xtask ci` | the gate: fmt check, clippy `-D warnings` (one run per package), host tests, `x86_64-unknown-none` build of the no_std crates, loom and miri (Stacked + Tree Borrows, many seeds) for the lock-free crates, QEMU tests (debug, `--release`, debug with `--no-x2apic`, and a filtered run whose counts must add up), harness self-test (must fail); every unfiltered run must report its test counts with 0 filtered out; independent stages run in parallel (loom/miri alongside, then a pool of QEMU runs; ~20 s warm); every stage runs, then a summary table with wall time; exit 1 if any failed |
+| `cargo xtask ci` | the gate: fmt check, clippy `-D warnings` (one run per package), host tests, `x86_64-unknown-none` build of the no_std crates, loom and miri (Stacked + Tree Borrows, many seeds) for the lock-free crates, QEMU tests (debug, `--release`, debug with `--no-x2apic`, and a filtered run whose counts must add up), harness self-test (must fail), e2e; every unfiltered run must report its test counts with 0 filtered out; independent stages run in parallel (loom/miri alongside, then a pool of QEMU runs; ~20 s warm); every stage runs, then a summary table with wall time; exit 1 if any failed |
 
 ## Code style
 

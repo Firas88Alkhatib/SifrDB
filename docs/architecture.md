@@ -117,7 +117,9 @@ peer that stops reading stalls only its own traffic. After 100 µs idle a core s
 flag (full fence), re-check every input it would read, arm the LAPIC one-shot for the next timer, `sti; hlt`. APs
 live in the loop; the BSP runs it inside `block_on`. API: `spawn`, `spawn_on`, `request(dst, msg).await`, `sleep`,
 `timeout`, `block_on`. Measured (KVM release): request/response median ~160 ns, ~30 M req/s with 32 tasks
-pipelining.
+pipelining. A core that owns a device installs it as its `DevicePoll` (`set_device_poll`, roadmap 4.2): the loop
+polls it once per pass, after the tasks and inside the batched part, and that core busy-polls instead of sleeping
+(ADR 0003); cores without a device are unchanged (one `Cell` load per pass).
 
 ### Drivers
 PCIe through ECAM (ACPI MCFG). Built today (roadmap 3.1, logic in `crates/pci`, kernel side in `kernel/src/pci/`):
@@ -143,8 +145,23 @@ indices, volatile entries); every used entry is validated (id outstanding, lengt
 what was published) before a buffer is rebuilt.
 
 ### Network and protocol
-smoltcp, one instance per core ([ADR 0004](decisions/0004-network-stack-smoltcp.md)). RESP2/RESP3 with the core string
-commands.
+smoltcp 0.14, one instance per core ([ADR 0004](decisions/0004-network-stack-smoltcp.md); `kernel/src/net/`, roadmap
+4.2; Ethernet, IPv4 and TCP only, no `alloc`). `net::device::NetDevice` is the smoltcp `Device` over a virtio-net
+`QueuePair`, zero copy: a receive token owns the `RxFrame` and lends smoltcp the frame inside the DMA buffer; a
+transmit token exists only while a transmit descriptor is free, and its `consume` builds the frame in a pool `TxFrame`
+and queues it; one `flush` per pass publishes the batch (one notification at most). Checksums in software, MTU 1514.
+`net::Stack` holds the device, the `Interface` (10.0.2.15/24, default route 10.0.2.2, seed from RDRAND, time from the
+TSC clock in µs) and a fixed `SocketSet` of 8 sockets with 64 KiB receive and transmit buffers each, in per-core memory
+allocated once and reused (no allocation after that). `Stack::poll` is one bounded pass: up to 64 received frames
+through smoltcp, the app's socket handlers, egress (at most 64 rounds, only when something happened or smoltcp's
+`poll_at` or the app's own deadline is due), one flush. Sockets are only lent (`App::poll` and `Stack::with_sockets`
+get a `SocketSet<'_>` of a lifetime they cannot name), so no socket outlives the stack whose per-core buffers it
+borrows. `net::Served` plugs a stack and its app into the reactor as the core's `DevicePoll`. The kernel's normal boot
+(`main.rs`) serves a TCP echo server on port 7 from the BSP (`net::echo`: 6 listening sockets, Nagle and delayed ACKs
+off, keep-alive 15 s, timeout 60 s, a connection with bytes waiting that moves none for 60 s is reset, sockets listen
+again after any close; once idle it prints its counters and the guest's time per pass with input), tested from the
+host by `cargo xtask e2e` through a `hostfwd` port. Planned: RESP2/RESP3 with the core string commands (4.4, 4.5), a
+queue pair and stack per core (4.3).
 
 ### Storage engine
 A per-core WAL with group commit, and an LSM tree: skiplist memtable, SSTables with bloom filters, manifest, leveled

@@ -20,7 +20,12 @@ const KERNEL_PACKAGE: &str = "SifrDB-kernel";
 
 /// Builds the kernel binary and its UEFI image; returns the image path.
 pub fn build(opts: &BuildOptions) -> Result<PathBuf> {
-    let artifacts = cargo_kernel(&["build"], opts, &Log::Terminal)?;
+    build_logged(opts, &Log::Terminal)
+}
+
+/// `build` with Cargo's diagnostics in `log`.
+pub fn build_logged(opts: &BuildOptions, log: &Log) -> Result<PathBuf> {
+    let artifacts = cargo_kernel(&["build"], opts, log)?;
     let mut bins = artifacts.into_iter().filter(|a| !a.test && a.kinds.iter().any(|k| k == "bin"));
     let kernel = bins.next().ok_or("cargo reported no kernel executable")?;
     if bins.next().is_some() {

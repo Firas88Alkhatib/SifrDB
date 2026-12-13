@@ -20,6 +20,10 @@ these issues are fixed before review instead of after it. Add an item when a rev
   make those operations `unsafe` with a contract.
 - Memory a device writes has no live CPU reference (`&`/`&mut`) while the device owns it: lend it (`into_raw`) or reach
   it only through raw pointers with volatile access; docs of every DMA handle say which.
+- A `'static` borrow made up over per-core memory that gets reused is never reachable as `&mut T<'static>` from safe
+  code (`mem::swap` moves it out): hand it out through higher-ranked lifetimes (closures, `'_` parameters).
+- Every hook that runs inside the run loop (mesh callback, task, device poll) refuses `block_on`, with an
+  expected-panic test.
 - Teardown undoes every enable that init did (bus master, MSI-X, decode), so a later init starts from the state its
   SAFETY comments assume.
 - A validator of a peer's protocol (a device's used ring) rejects every state the peer cannot legitimately complete,
@@ -68,6 +72,8 @@ these issues are fixed before review instead of after it. Add an item when a rev
   ordering: concurrent runs rewrite inputs while others read them.
 - Concurrent runs (two agents, parallel stages) never share writable files: per-run names for logs, OVMF vars, temp
   images.
+- A host-side service VM that never exits by itself is bound to the parent's life (PDEATHSIG or `timeout`), not only to
+  `Drop`: a killed xtask must not leave it running.
 
 ## Docs and hygiene
 - Roadmap "Done" notes: test counts and measured numbers match the code at commit time; no stale follow-ups (remove

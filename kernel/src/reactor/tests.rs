@@ -15,9 +15,9 @@ use core::{
 };
 
 use super::{
-    Elapsed, RequestError, SpawnError, SpawnOnError, TASK_SLOT, TASKS, block_on, halts, is_sleeping, kinds, live_tasks,
-    request, requests_in_flight, requests_served, sleep, sleep_until, spawn, spawn_on, stale_replies, timeout,
-    timers_armed,
+    DevicePoll, DevicePollError, Elapsed, RequestError, SpawnError, SpawnOnError, TASK_SLOT, TASKS, block_on,
+    device_polls, halts, is_sleeping, kinds, live_tasks, polls_device, request, requests_in_flight, requests_served,
+    set_device_poll, sleep, sleep_until, spawn, spawn_on, stale_replies, take_device_poll, timeout, timers_armed,
 };
 use crate::{
     cpu::{
@@ -1663,4 +1663,139 @@ fn a_busy_core_rings_the_doorbells_a_pass_owes_at_the_end_of_that_pass() {
     assert!(took < ns(Duration::from_millis(5)), "the doorbell waited for the busy core to sleep ({took} ns)");
     // Let CPU 2's task finish before the next test.
     assert!(spin_until(Duration::from_secs(1), || is_sleeping(2)), "CPU 2 never went idle");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Device polling (roadmap 4.2)
+
+/// A device that counts its polls in a static and reports "worked" as configured.
+struct CountingDevice {
+    polls: &'static AtomicU64,
+    worked: bool,
+}
+
+impl DevicePoll for CountingDevice {
+    fn poll(&mut self) -> bool {
+        bump_relaxed(self.polls);
+        self.worked
+    }
+}
+
+fn bump_relaxed(c: &AtomicU64) {
+    c.store(c.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+}
+
+static AP_DEVICE_POLLS: AtomicU64 = AtomicU64::new(0);
+
+/// On the target core: installs a `CountingDevice` that never reports work (an idle NIC). Returns 0 on success.
+fn install_idle_device(_: usize) -> u64 {
+    let device = alloc::boxed::Box::new(CountingDevice { polls: &AP_DEVICE_POLLS, worked: false });
+    match set_device_poll(device) {
+        Ok(()) => 0,
+        Err(refused) => 1 + refused.error as u64,
+    }
+}
+
+/// On the target core: removes its device. Returns 0 on success.
+fn remove_device(_: usize) -> u64 {
+    match take_device_poll() {
+        Ok(_) => 0,
+        Err(e) => 1 + e as u64,
+    }
+}
+
+/// A core with a device polls it on every pass and never halts, even when the device reports no work, while a core
+/// without one still sleeps; once the device is taken back, the core sleeps again and the device is no longer polled.
+#[test_case]
+fn a_core_with_a_device_busy_polls_it_while_the_others_still_sleep() {
+    if cores() < 3 {
+        return;
+    }
+    let (dev_core, idle_core) = (1, 2);
+    assert!(spin_until(Duration::from_secs(1), || is_sleeping(dev_core)), "CPU {dev_core} never went to sleep");
+    assert_eq!(run_on(dev_core, install_idle_device, 0), Ok(0), "install refused");
+    // A second device on the same core is refused.
+    assert_eq!(run_on(dev_core, install_idle_device, 0), Ok(1 + DevicePollError::Occupied as u64));
+    // The reactor's count first: it is bumped right after each poll, so it trails the device's by at most one.
+    let passes = device_polls(dev_core);
+    let polls = AP_DEVICE_POLLS.load(Ordering::Relaxed);
+    let halted = halts(dev_core);
+    // Well past `IDLE_POLL` of passes with nothing to do: it would have slept long before 100 000 polls.
+    let target = polls + 100_000;
+    assert!(
+        spin_until(Duration::from_secs(10), || AP_DEVICE_POLLS.load(Ordering::Relaxed) >= target),
+        "the device was polled only {} times",
+        AP_DEVICE_POLLS.load(Ordering::Relaxed) - polls
+    );
+    assert!(!is_sleeping(dev_core), "CPU {dev_core} sleeps with a device");
+    assert_eq!(halts(dev_core), halted, "CPU {dev_core} halted with a device");
+    assert!(device_polls(dev_core) + 1 >= passes + 100_000, "the reactor's count disagrees");
+    // Another core is unaffected: it sleeps.
+    assert!(spin_until(Duration::from_secs(1), || is_sleeping(idle_core)), "CPU {idle_core} stopped sleeping");
+    assert!(!polls_device(), "the BSP polls a device it was never given");
+
+    assert_eq!(run_on(dev_core, remove_device, 0), Ok(0), "removal refused");
+    assert_eq!(run_on(dev_core, remove_device, 0), Ok(1 + DevicePollError::NoDevice as u64));
+    assert!(spin_until(Duration::from_secs(1), || is_sleeping(dev_core)), "CPU {dev_core} never slept again");
+    let after = AP_DEVICE_POLLS.load(Ordering::Relaxed);
+    // While it sleeps, nothing polls the device; a message wakes it for a pass, which still doesn't.
+    let notes_before = notes(dev_core);
+    assert!(mesh::send(dev_core, note_message()).is_ok());
+    assert!(spin_until(Duration::from_secs(1), || notes(dev_core) > notes_before), "CPU {dev_core} lost a note");
+    assert_eq!(AP_DEVICE_POLLS.load(Ordering::Relaxed), after, "a removed device was polled");
+}
+
+static BSP_DEVICE_POLLS: AtomicU64 = AtomicU64::new(0);
+/// Results of the install and removal tried from inside `poll` (encoded `1 + error`, 0 = allowed).
+static IN_POLL_RESULTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A device that, on its first poll, tries to install another device and to remove itself.
+struct ReentrantDevice;
+
+impl DevicePoll for ReentrantDevice {
+    fn poll(&mut self) -> bool {
+        if BSP_DEVICE_POLLS.load(Ordering::Relaxed) == 0 {
+            let other = alloc::boxed::Box::new(CountingDevice { polls: &BSP_DEVICE_POLLS, worked: false });
+            let set = match set_device_poll(other) {
+                Ok(()) => 0,
+                Err(refused) => 1 + refused.error as u64,
+            };
+            let take = match take_device_poll() {
+                Ok(_) => 0,
+                Err(e) => 1 + e as u64,
+            };
+            IN_POLL_RESULTS[0].store(set, Ordering::Relaxed);
+            IN_POLL_RESULTS[1].store(take, Ordering::Relaxed);
+        }
+        bump_relaxed(&BSP_DEVICE_POLLS);
+        true
+    }
+}
+
+/// On the BSP, `block_on` polls the device while it runs, a timer still fires (the core busy-polls instead of
+/// sleeping until the deadline), a device cannot change itself from inside its `poll`, and the errors are distinct.
+#[test_case]
+fn block_on_polls_the_bsps_device_and_a_poll_cannot_install_or_remove_one() {
+    BSP_DEVICE_POLLS.store(0, Ordering::Relaxed);
+    IN_POLL_RESULTS.iter().for_each(|r| r.store(u64::MAX, Ordering::Relaxed));
+    assert_eq!(take_device_poll().err(), Some(DevicePollError::NoDevice));
+    assert!(set_device_poll(alloc::boxed::Box::new(ReentrantDevice)).is_ok());
+    assert!(polls_device());
+    let refused = set_device_poll(alloc::boxed::Box::new(ReentrantDevice)).expect_err("a second device");
+    assert_eq!(refused.error, DevicePollError::Occupied);
+    // Not polled outside `block_on` (the BSP runs no loop).
+    assert_eq!(BSP_DEVICE_POLLS.load(Ordering::Relaxed), 0);
+    let start = time::now();
+    block_on(sleep(Duration::from_millis(2)));
+    let took = time::now() - start;
+    assert!(took >= Duration::from_millis(2), "the timer fired early");
+    let polls = BSP_DEVICE_POLLS.load(Ordering::Relaxed);
+    assert!(polls >= 2, "the device was polled {polls} times in {took:?}");
+    assert_eq!(IN_POLL_RESULTS[0].load(Ordering::Relaxed), 1 + DevicePollError::InPoll as u64);
+    assert_eq!(IN_POLL_RESULTS[1].load(Ordering::Relaxed), 1 + DevicePollError::InPoll as u64);
+    assert!(take_device_poll().is_ok(), "the device was lost");
+    assert!(!polls_device());
+    // After removal, `block_on` no longer polls it.
+    block_on(sleep(Duration::from_millis(1)));
+    assert_eq!(BSP_DEVICE_POLLS.load(Ordering::Relaxed), polls);
 }
