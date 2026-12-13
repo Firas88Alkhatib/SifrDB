@@ -75,6 +75,8 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
 `e2e` and `ci` exist, `bench` and `fuzz` arrive with their milestones. Options: `--release` (optimized build) and
 `--features <list>` (kernel cargo features) for `build`/`run`/`qemu-test`; `--timeout <secs>` for `qemu-test`, `check`
 and `ci` (per QEMU test run, default 120); `--no-x2apic` for `run`/`qemu-test` hides x2APIC (tests the xAPIC path);
+`--hostfwd <port>` for `run` forwards host 127.0.0.1:<port> to the guest's echo server (10.0.2.15:7; try
+`nc 127.0.0.1 <port>`);
 `--filter <substring>` for `qemu-test`/`check` runs only kernel tests whose name contains it (passed to the kernel
 through QEMU `fw_cfg`, no rebuild; `harness = false` binaries boot only if their name contains it; 0 tests in total is
 an error). Every kernel build checks each function's stack frame against a 16 KiB budget (`xtask/src/frames.rs`,

@@ -42,6 +42,8 @@ options:
   --timeout <secs>    qemu-test, check, ci: kill a QEMU test run after this many seconds (default 120); e2e: wait
                       this long for the echo server to come up
   --no-x2apic         run, qemu-test: hide x2APIC from the guest CPU (the kernel then uses xAPIC MMIO)
+  --hostfwd <port>    run: forward 127.0.0.1:<port> on the host to the guest's TCP echo server (10.0.2.15:7), e.g.
+                      `cargo xtask run --hostfwd 5555`, then `nc 127.0.0.1 5555` and type a line
   --filter <substr>   qemu-test, check: run only the kernel tests whose full name contains <substr> (e.g.
                       `time::tests`), without rebuilding (passed through QEMU fw_cfg). A kernel/tests/*.rs executable
                       runs only if its name (e.g. `page_fault`) contains <substr>. Fails if nothing matches.
@@ -154,6 +156,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
                 timeout = Some(Duration::from_secs(secs));
             }
             "--no-x2apic" => qemu_opts.no_x2apic = true,
+            "--hostfwd" => {
+                let value = args.next().ok_or_else(|| format!("`--hostfwd` needs a port\n\n{USAGE}"))?;
+                let port: u16 = value
+                    .parse()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| format!("`--hostfwd` needs a TCP port 1-65535, got `{value}`"))?;
+                qemu_opts.hostfwd = Some(port);
+            }
             "--filter" => {
                 let value = args.next().ok_or_else(|| format!("`--filter` needs a value\n\n{USAGE}"))?;
                 qemu_test::check_filter(&value)?;
@@ -166,7 +177,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
 
     let (parsed, accepted): (Command, &[&str]) = match command.as_str() {
         "build" => (Command::Build(opts), &["--release", "--features"]),
-        "run" => (Command::Run(opts, qemu_opts), &["--release", "--features", "--no-x2apic"]),
+        "run" => (Command::Run(opts, qemu_opts), &["--release", "--features", "--no-x2apic", "--hostfwd"]),
         "test" => (Command::Test, &[]),
         "qemu-test" => (
             Command::QemuTest(opts, qemu_opts, filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)),
@@ -232,6 +243,12 @@ mod tests {
         );
         let no_x2apic = QemuOptions { no_x2apic: true, ..QemuOptions::default() };
         assert_eq!(parse("run --no-x2apic").unwrap(), Command::Run(DEBUG, no_x2apic));
+        let fwd = QemuOptions { hostfwd: Some(5555), ..QemuOptions::default() };
+        assert_eq!(parse("run --hostfwd 5555").unwrap(), Command::Run(DEBUG, fwd));
+        assert!(parse("run --hostfwd").unwrap_err().contains("`--hostfwd` needs a port"));
+        assert!(parse("run --hostfwd 0").unwrap_err().contains("1-65535"));
+        assert!(parse("run --hostfwd 70000").unwrap_err().contains("1-65535"));
+        assert!(parse("qemu-test --hostfwd 5555").unwrap_err().contains("does not apply to `qemu-test`"));
         assert_eq!(
             parse("qemu-test --no-x2apic").unwrap(),
             Command::QemuTest(DEBUG, no_x2apic, None, DEFAULT_TEST_TIMEOUT)
