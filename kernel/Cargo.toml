@@ -68,6 +68,18 @@ harness = false
 name = "mmio_unaligned"
 harness = false
 
+# Expected-panic test: rebuilding a lent DMA buffer twice (`DmaBuf::from_raw`) panics in debug builds; before
+# `init` the pools refuse with `NotReady`.
+[[test]]
+name = "dma_from_raw_twice"
+harness = false
+
+# Expected-panic test: `DmaBuf::from_raw` of an id that was never lent panics (debug: a live id, state check; release:
+# an index never carved).
+[[test]]
+name = "dma_from_raw_not_lent"
+harness = false
+
 [dependencies]
 bootloader_api = "0.11.17"
 spin = "0.12.3"
@@ -87,6 +99,8 @@ exec = { path = "../crates/exec" }
 # PCI logic (roadmap 3.1): header parsing, BAR sizing, capability walk, enumeration. Renamed so it doesn't clash with
 # the kernel's own `pci` module.
 pci_crate = { package = "pci", path = "../crates/pci" }
+# DMA buffer-pool logic (roadmap 3.2): size classes, chunk carving, owner free lists, lock-free remote returns.
+dma-pool = { path = "../crates/pool" }
 # Not a new crate: `buddy-slab-allocator` already depends on it. Without `smp` its `SpinRaw` locks (the heap's buddy
 # allocator and per-CPU slabs) compile to no-ops, which is only sound on one core (roadmap 1.3).
 ax-kspin = { version = "0.3.17", default-features = false, features = ["smp"] }

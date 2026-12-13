@@ -94,8 +94,7 @@ impl LLFreeFrameAllocator {
     /// Frees an order-`order` block from `allocate_order`.
     ///
     /// # Safety
-    /// `phys` must have been returned by `allocate_order(order)` and must no longer be in use.
-    #[cfg(test)]
+    /// `phys` must have been returned by `allocate_order(order)` and must no longer be in use (by the CPU or a device).
     pub unsafe fn deallocate_order(&self, phys: PhysAddr, order: usize) {
         let index = frame_index(phys.as_u64(), self.base_addr);
         self.inner.put(FrameId(index), self.request(order)).expect("LLFree rejected a frame free");

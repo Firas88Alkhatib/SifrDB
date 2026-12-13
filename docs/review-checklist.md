@@ -18,6 +18,8 @@ these issues are fixed before review instead of after it. Add an item when a rev
   key it on a counter the hardware wrapper bumps, never on a heuristic.
 - Safe APIs must not let a device write arbitrary memory (bus master, DMA address registers) or move a mapped BAR:
   make those operations `unsafe` with a contract.
+- Memory a device writes has no live CPU reference (`&`/`&mut`) while the device owns it: lend it (`into_raw`) or reach
+  it only through raw pointers with volatile access; docs of every DMA handle say which.
 - A spec formula encoded in both the code and its test fake (or taken from a crate) is checked against an independent
   implementation (Linux, FreeBSD), and QEMU's topology covers the non-trivial case (bridges, bus > 0, start bus > 0).
 - Code that only works on one core, or by coincidence (a selector value that happens to match, a dependency feature
@@ -49,6 +51,8 @@ these issues are fixed before review instead of after it. Add an item when a rev
   lock or ordering they test; prove it once by removing it.
 - Error, timeout and "not ready / before init" paths have tests. Permanent state in a shared test binary (poisoned
   slots) is isolated and documented.
+- An expected-panic test matches text unique to the check it targets, not a prefix shared with other panics of the same
+  function; removing the check must make it fail.
 - Timing bounds come from measurement under KVM and TCG; measurements are logged, not asserted tightly.
 
 ## Gates and tooling

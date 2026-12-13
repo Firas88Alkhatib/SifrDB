@@ -29,6 +29,8 @@ pub use cpu::{
     get_cpu_id, halt_loop,
     smp::call::{CallError, run_on, run_on_all},
 };
+/// DMA memory (roadmap 3.2): contiguous regions and per-core buffer pools.
+pub use memory::dma;
 
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
@@ -38,10 +40,11 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
 
 /// Brings up the boot CPU: serial, memory mapping, ACPI, the TSC clock, CPU map, frame allocator, heap and kernel stacks,
 /// per-CPU state (GDT/TSS, IDT, LAPIC, GS), the LAPIC timer calibration, PCIe enumeration (`pci`), then brings up every
-/// AP (the same per-core init, a "core ready" barrier and a TSC warp check), builds the ring mesh (`mesh`) and every
-/// core's reactor (`reactor`). When it returns, every AP runs its reactor loop (sleeping in `hlt` when idle; it serves
-/// cross-core calls, `run_on`, mesh messages and its tasks), every core can `mesh::send`, and interrupts are enabled on
-/// the boot CPU, which runs its own executor only inside `reactor::block_on`.
+/// AP (the same per-core init, a "core ready" barrier and a TSC warp check), builds every core's DMA buffer pools
+/// (`dma`), the ring mesh (`mesh`) and every core's reactor (`reactor`). When it returns, every AP runs its reactor
+/// loop (sleeping in `hlt` when idle; it serves cross-core calls, `run_on`, mesh messages and its tasks), every core can
+/// `mesh::send` and `dma::alloc`, and interrupts are enabled on the boot CPU, which runs its own executor only inside
+/// `reactor::block_on`.
 pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     drivers::serial::init();
     info!("SifrDB Kernel starting...");
@@ -63,6 +66,8 @@ pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     // Needs this core's LAPIC (IPIs), `busy_wait`, the stack allocator (`memory::init`) and the LAPIC timer frequency
     // (the APs use it and never recalibrate).
     cpu::smp::init()?;
+    // Needs every AP online (`run_on_all`): each core builds its own DMA buffer pools from LLFree.
+    memory::dma::init()?;
     // Needs every AP online (`run_on_all`): each core allocates its own inbound rings and handle set.
     mesh::init()?;
     // Needs the mesh (its run loop polls it) and every AP serving calls: each core builds its own reactor, then the

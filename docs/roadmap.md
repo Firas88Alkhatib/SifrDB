@@ -145,7 +145,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
     them on a core holding them would deadlock (no handler does today; `with_local_apic` runs with interrupts off, so it
     is not affected); `x2apic`'s `enable` unmasks LINT0/1 with vector 0 on every core (pre-existing); the real
     cross-core rings replace `run_on` on hot paths (2.1–2.2); re-run the warp check on hardware without a shared TSC
-    (and decide whether `now()` needs per-core offsets); 3.2/7.1: the `PerCpuSlab`s are packed next to each other in one
+    (and decide whether `now()` needs per-core offsets); 7.1: the `PerCpuSlab`s are packed next to each other in one
     boot allocation, so their locks share cache lines (false sharing): pad them or move to per-core arenas. 2.1: the
     `run_on` request line also holds the caller-only `busy`/`poisoned` flags, which the target's scans read along with
     `seq`; split them off (or drop `run_on` for the rings).
@@ -225,7 +225,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
   - Follow-ups: the APs' idle loop (`call::serve`) does not poll the mesh and nothing wakes a sleeping receiver: the
     reactor (2.3) polls and decides on a wakeup IPI (done in 2.3); the power-of-two inbound block wastes up to half (16
     KiB of 64 KiB at 4 cores, ~2 MiB of 4 MiB from 128 cores): free the tail frames or split into 2 MiB chunks; handle
-    sets come from the shared heap (core-local only by slab, not NUMA): move to per-core arenas (3.2/7.1); an idle
+    sets come from the shared heap (core-local only by slab, not NUMA): move to per-core arenas (7.1); an idle
     `poll` loads every inbound `tail` (`N−1` lines, shared while idle; a summary bitmap could cut that at high core
     counts); a `run_on` chain from a `poll` callback back to the polling core now times out (and poisons that slot)
     instead of running: the reactor (2.3) should make cross-core requests asynchronous over the mesh rather than
@@ -347,8 +347,61 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
     (extra host bridges, `_BBN`) and bridges the firmware left unprogrammed are not enumerated; `update_command` is a
     non-atomic read-modify-write (driver init only); `MAX_MMIO_MAPPINGS` (64) exhaustion is untested; the MAXPHYADDR
     bound is the architectural 52 bits, not CPUID 0x80000008.
-- [ ] **3.2 DMA memory**: physically contiguous buffers backed by huge pages, giving virtual↔physical addresses, buffer
+- [x] **3.2 DMA memory**: physically contiguous buffers backed by huge pages, giving virtual↔physical addresses, buffer
   pools per core. Tests: alignment, contiguity, pool exhaustion and reuse.
+  - Done: new no_std crate `crates/pool` (package `dma-pool`; in the ci no-std build, loom and miri lists, no `unsafe`):
+    `SizeClass` (2 KiB `Packet`: a 1514-byte frame + 12-byte virtio-net header; 4 KiB `Block`: an NVMe block, PRP entry
+    or PRP-list page), carving of 2 MiB chunks (buffer `i` at `i · size`, so aligned to its size and never across a
+    page), `BufId` (core 8 bits, class 2, index 22 in a `u32`), the owner's `Local` (LIFO stack of free indices: the
+    most recently freed buffer is the cache-warmest; a fresh chunk is handed out in address order; empty stack →
+    reclaim remote frees → grow one chunk up to the cap → `Exhausted`) and the `Shared` part (remote-free stack, chunk
+    table, per-buffer lifecycle state). Remote frees: a push-only lock-free stack per (owner, class) linked through a
+    per-buffer `u32` array, one Release CAS per free; the owner takes the whole stack with one Acquire swap when its
+    own stack runs dry. No ABA and no tag because the owner is the only consumer (a pop-one reclaim would be ABA-free
+    too; take-all is the cheaper choice). The head is alone on a 128-byte block, the read-only slice headers on the
+    next. Chosen over batching
+    through the mesh: a `Drop` can't fail or wait, a full ring would need this fallback anyway, and partial batches
+    need a flush hook in the reactor; over per-pair SPSC rings: `N²` rings of `cap` slots each. Costs 4 B per buffer.
+    Kernel (`kernel/src/memory/dma/`): `DmaRegion` (power-of-two LLFree block, len rounded to 4 KiB, `RegionAlign`
+    4 KiB or 2 MiB, zeroed, freed on drop, `leak` for device timeouts, `view`/`view_mut`/`ptr_at` for `unsafe trait
+    DmaPod` types, `phys_at`; `ZeroLength`/`TooLarge`/`OutOfMemory`); `dma::alloc(class) -> Result<DmaBuf, DmaError>`
+    (`NotReady`, `Exhausted`, `OutOfMemory` kept apart, per the review checklist, instead of `None`); `DmaBuf` (not
+    `Clone`; virt/phys/len/class/owner/id, byte views, drop returns it to its owner, `into_raw` → (phys, id) and
+    `unsafe from_raw(id)` on any core). Bus-master contract (`dma` module docs): a live handle's memory may only be
+    read by a device; memory a device writes is lent (`into_raw`) or, for a region, touched only through `ptr_at`
+    with volatile access. Remote frees find the owner through a static 128-byte-aligned `[AtomicPtr; MAX_CPUS]`
+    table; the window offset is cached in `CorePools`. Per-core caps 8 chunks per class (16 MiB, 8192 packets / 4096
+    blocks); chunks come from LLFree (`allocate::<Size2MiB>` on the owner core), zeroed once, never returned; `init`
+    carves the first chunk of each class, so the first `alloc` does not zero 2 MiB. `dma::init` (after `smp::init`)
+    builds each core's ~110 KiB metadata block on that core (one zeroed order-5 LLFree block: `Shared`s,
+    `CorePools`, then each array on its own 128-byte block; reached through the new `PerCPU.dma`). Debug builds track
+    each buffer's state (`Free`/`Live`/`Lent`) and panic on a double free, a `from_raw` of an id that is not lent, and
+    re-entry from an interrupt handler (`busy`). `LLFreeFrameAllocator::deallocate_order` is no longer test-only.
+    Tests: `crates/pool` 24 host tests (classes, carving of every slot, id packing, metadata errors, address-order
+    carving, exhaustion without calling `grow`, LIFO, `OutOfChunks` recovery, reclaim before growing, exact reclaim
+    counts, `phys_of`, state transitions, double free panics, 4-thread remote frees, `Shared` head layout, proptest
+    model with live-overlap, carving and count invariants), `tests/stress.rs` (3 freer threads vs an allocating owner,
+    every buffer back once), 3 loom models (concurrent gives vs reclaim; a reclaimed buffer is ordered after the
+    freer's write: fails with the swap or the CAS weakened to Relaxed); kernel `#[test_case]` 24 in
+    `memory/dma/tests.rs` (region order, sizes and
+    2 MiB alignment, contiguity by page-table walk and WB memory type, zeroing of recycled frames, LLFree ownership
+    and free on drop, views, errors, leak; buffers of both classes across two chunks: alignment, no page crossing, one
+    chunk, page-table contiguity, not heap, distinct; LIFO reuse; exhaustion at the cap on the BSP and an AP with no
+    heap allocation, then reuse; every core allocates its own; metadata per core, page-aligned, disjoint, heads apart
+    from `CorePools`; lend/rebuild round trip; remote frees from every core to every owner at once with exact counts;
+    `OutOfMemory` apart from `Exhausted`, a handle dropped on another core, a second `init` refused, `DmaPod`, huge
+    alignment, every frame of a region freed; measurements) and the expected-panic binaries `dma_from_raw_twice`
+    (`NotReady` before `init`; a second `from_raw` panics in debug) and `dma_from_raw_not_lent`. Measured (KVM
+    release, 4 vCPUs): local alloc+free 2.2 ns per pair (2.3 in batches of 256); remote free 29–34 ns per buffer with
+    three cores freeing to each owner at once (17 ns least contended), owner reclaim 1 ns per buffer; debug ~86 ns
+    local, ~115 ns remote.
+  - Follow-ups: chunks are never returned to LLFree (a pool only grows to its cap); no NUMA placement beyond LLFree's
+    per-core reservation; `DmaRegion` wastes up to half its block on non-power-of-two sizes (free the tail frames);
+    remote frees are one CAS each: the reactor already flushes at the end of every pass (doorbells, 2.3), so a
+    freer-side chain batch (link K indices locally, one CAS per chain, flushed at the end of the pass) is a cheap
+    option for 4.3 if measurements call for it; an interrupt
+    handler that drops a buffer is caught only in debug builds; caps are consts (size them from the queue depths in
+    4.3/5.2); the heap-allocator replacement (per-core arenas, the packed `PerCpuSlab` locks) is deferred to 7.1.
 
 ## M4 Network and first end-to-end
 

@@ -61,8 +61,20 @@ stacks 128 KiB, IST stacks 16 KiB). Low memory: before LLFree receives the rest,
 trampoline page (the lowest free page below 0xA0000, never page 0) and four transition page-table frames (the highest
 free pages below 4 GiB). Device MMIO (`vmm::map_mmio`, roadmap 3.1) lives in the upper half of the same level-4 entry:
 uncached (PCD | PWT, PAT entry 3, checked to be UC at boot), NX, 2 MiB pages where the range allows, never through the
-write-back physical-memory window; ECAM, BARs and the xAPIC page use it. Planned: DMA buffer pools backed by huge
-pages, per-core arenas (M3, M7).
+write-back physical-memory window; ECAM, BARs and the xAPIC page use it.
+
+DMA memory (`kernel/src/memory/dma/`, pool logic in `crates/pool`, package `dma-pool`, roadmap 3.2): x86 DMA is
+cache-coherent, so device memory is write-back RAM from LLFree reached through the window (never the heap).
+`DmaRegion` (rings, queues; cold path): one contiguous LLFree block, rounded to 4 KiB (the block is a power of two),
+4 KiB or 2 MiB aligned, zeroed, freed on drop, typed views for `DmaPod` types. `DmaBuf` (packets, blocks; hot path):
+per-core pools of two size classes, 2 KiB packets and 4 KiB blocks, carved from 2 MiB chunks (each buffer aligned to
+its size, so none crosses a page), chunks taken on demand up to a per-core cap (8 chunks = 16 MiB per class) and never
+returned. Each core's metadata (LIFO free stacks, chunk tables, remote-free links, debug lifecycle states; ~110 KiB) is
+one zeroed LLFree block allocated by that core at init, reached through `PerCPU.dma`; the remote-written parts sit on
+their own 128-byte blocks. Owner alloc/free: a pop/push, no atomics, no heap, no locks (~2.2 ns per pair, KVM
+release). A buffer dropped on another core goes back through the owner's lock-free stack (one CAS, no ABA: push-only,
+the owner takes the whole stack in one swap when its own stack runs dry). `into_raw`/`unsafe from_raw` lend a buffer to
+a device as (phys, `BufId`: core, class, index in a `u32`). Planned: per-core arenas for the heap (7.1).
 
 ### Concurrency
 Seastar-style shared-nothing ([ADR 0005](decisions/0005-concurrency-shared-nothing-seastar-style.md)). Each core owns a
@@ -133,7 +145,7 @@ compaction ([ADR 0002](decisions/0002-storage-per-core-wal-and-lsm.md)). No file
 |---|---|
 | `kernel/` | the bootable kernel (`x86_64-unknown-none`): lib `sifrdb_kernel` (`src/lib.rs`) + thin bin (`src/main.rs`); in-QEMU tests as `#[test_case]` in modules and `tests/*.rs` (`harness = false`) |
 | `xtask/` | host build, run, test, E2E and benchmark driver ([ADR 0008](decisions/0008-build-tooling-xtask.md)) |
-| `crates/*` | host-tested no_std crates: `timeconv`, `ring`, `exec`, `pci`; later `resp`, `wal`, `lsm`, `shard` |
+| `crates/*` | host-tested no_std: `timeconv`, `ring`, `exec`, `pci`, `pool`; later `resp`, `wal`, `lsm`, `shard` |
 | `bench/` | benchmark baseline ([ADR 0007](decisions/0007-performance-target.md)) |
 
 ## Decisions index

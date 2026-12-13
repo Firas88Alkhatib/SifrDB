@@ -14,7 +14,8 @@ the same per-core init on each (core-ready barrier, `smp::run_on` cross-core cal
 xtask, test harness, `cargo xtask ci`), M1 (1.1–1.3), 2.1 (`crates/ring`) and 2.2 (ring mesh, `kernel/src/mesh/`:
 `send`/`send_batch`/`poll` between cores) and 2.3 (per-core reactor, `kernel/src/reactor/`: run loop, `spawn`,
 `request`/`notify`, `sleep`/`timeout`) are done (M2 complete), and 3.1 (PCIe: ECAM from MCFG, bridge walk, BARs mapped
-uncached via `vmm::map_mmio`, `kernel/src/pci/`); next: roadmap 3.2.
+uncached via `vmm::map_mmio`, `kernel/src/pci/`) and 3.2 (DMA memory, `kernel/src/memory/dma/`: `DmaRegion`, per-core
+`DmaBuf` pools with lock-free remote free) are done (M3 complete); next: roadmap 4.1.
 
 ## How we work
 
@@ -53,7 +54,8 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
   host-tested; today `timeconv`, `ring` (package `spsc-ring`: the bounded lock-free SPSC ring for cross-core
   messages) and `exec` (the per-core executor core: inline task slots, wakers, remote-wake inbox, sleep/doorbell
   handshake, timer heap) and `pci` (config-space logic: header, BAR sizing, capabilities, ECAM addressing, bridge
-  walk); loom models under `--cfg loom`). The kernel is a library
+  walk) and `pool` (package `dma-pool`: DMA buffer pool logic, size classes, chunk carving, remote-free stack); loom
+  models under `--cfg loom`). The kernel is a library
   (`kernel/src/lib.rs`, crate `sifrdb_kernel`: all modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
   (`kernel/src/main.rs`). Kernel tests: `#[test_case]` unit tests inside the module they test (run by the lib's test
   binary); expected-panic and other own-entry-point tests in `kernel/tests/*.rs` with `harness = false`. Panic
@@ -116,5 +118,6 @@ exits 0. While iterating use `cargo xtask check` (seconds).
 
 ## Still open
 
-- Allocator details: whether to replace the pinned `buddy-slab-allocator` with per-core arenas (decide in 3.2 or 7.1).
+- Allocator details: whether to replace the pinned `buddy-slab-allocator` with per-core arenas (deferred to 7.1;
+  includes padding the PerCpuSlab locks).
 - Exact on-disk layout (LBA ranges per core, SSTable block size), decided in M5–M7.

@@ -39,11 +39,11 @@ const HARNESS_SELFTEST_FEATURE: &str = "harness-selftest-fail";
 
 /// Host crates with lock-free code: model-checked with loom (they support `cfg(loom)`) and run under miri. Each has a
 /// `tests/stress.rs`, which miri also runs with several scheduler seeds.
-const CONCURRENT_CRATES: &[&str] = &["spsc-ring", "exec"];
+const CONCURRENT_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool"];
 
 /// `no_std` crates the kernel uses (or will): built for the kernel's target, so a `std` use fails CI before the kernel
 /// depends on them.
-const NO_STD_CRATES: &[&str] = &["spsc-ring", "timeconv", "exec", "pci"];
+const NO_STD_CRATES: &[&str] = &["spsc-ring", "timeconv", "exec", "pci", "dma-pool"];
 
 /// The kernel's target triple.
 const KERNEL_TARGET: &str = "x86_64-unknown-none";

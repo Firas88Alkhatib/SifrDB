@@ -10,6 +10,7 @@ dependencies = [
  "ax-kspin",
  "bootloader_api",
  "buddy-slab-allocator",
+ "dma-pool",
  "exec",
  "llfree",
  "pci",
@@ -311,6 +312,14 @@ dependencies = [
  "block-buffer",
  "const-oid",
  "crypto-common",
+]
+
+[[package]]
+name = "dma-pool"
+version = "0.1.0"
+dependencies = [
+ "loom",
+ "proptest",
 ]
 
 [[package]]

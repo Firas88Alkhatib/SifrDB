@@ -48,6 +48,9 @@ pub struct PerCPU {
     /// This core's reactor (`reactor`), null until `reactor::init` builds it. Set once, by this core; read with one
     /// GS-relative load (`offset_of!`).
     pub(crate) reactor: Cell<*const crate::reactor::Reactor>,
+    /// This core's DMA buffer pools (`memory::dma`), null until `dma::init` builds them. Set once, by this core; read
+    /// with one GS-relative load (`offset_of!`).
+    pub(crate) dma: Cell<*const crate::memory::dma::CorePools>,
 }
 
 // The GS-relative accesses (`get_cpu_id`, `lapic::current_regs`, the timer handler) hard-code these layouts.
@@ -58,6 +61,7 @@ const _: () = assert!(offset_of!(PerCPU, call_ipis) % 8 == 0);
 const _: () = assert!(offset_of!(PerCPU, mesh) % 8 == 0 && size_of::<Cell<*const crate::mesh::LocalMesh>>() == 8);
 const _: () = assert!(offset_of!(PerCPU, wake_ipis) % 8 == 0);
 const _: () = assert!(offset_of!(PerCPU, reactor) % 8 == 0 && size_of::<Cell<*const crate::reactor::Reactor>>() == 8);
+const _: () = assert!(offset_of!(PerCPU, dma) % 8 == 0 && size_of::<Cell<*const crate::memory::dma::CorePools>>() == 8);
 
 /// Brings up this core's per-CPU state: IDT, LAPIC (mode decided here, once), GDT/TSS, GS; enables interrupts.
 ///
@@ -94,6 +98,7 @@ pub fn per_cpu_init() -> Result<(), &'static str> {
         lapic_borrowed: Cell::new(false),
         mesh: Cell::new(core::ptr::null()),
         reactor: Cell::new(core::ptr::null()),
+        dma: Cell::new(core::ptr::null()),
     }));
     set_gs_base(VirtAddr::from_ptr(static_per_cpu));
 

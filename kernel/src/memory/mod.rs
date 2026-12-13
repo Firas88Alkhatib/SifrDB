@@ -2,6 +2,7 @@ use bootloader_api::BootInfo;
 
 use crate::memory::boot_frame_allocator::BootFrameAllocator;
 pub mod boot_frame_allocator;
+pub mod dma;
 pub mod frame_allocator;
 mod heap_allocator;
 #[cfg(test)]
