@@ -61,11 +61,6 @@ const FAILED_LOG_TAIL: usize = 200;
 /// take about as long as 24 (measured: 10.5 s vs 10.2 s alone), and leave the CPUs to the test VMs.
 const LOOM_TEST_THREADS: usize = 4;
 
-/// Host CPUs left to loom and miri while `ci` boots test VMs next to them: loom's test threads, one per concurrent
-/// miri run (miri interprets on one thread), and one for xtask and Cargo. The VMs' timing tests (TSC/PM-timer/LAPIC
-/// calibrations, the TSC warp check) then never compete with loom or miri for a CPU.
-const RESERVED_FOR_LOOM_AND_MIRI: usize = LOOM_TEST_THREADS + MIRI_RUNS + 1;
-
 /// Number of `miri_runs`.
 const MIRI_RUNS: usize = 3;
 
@@ -403,6 +398,7 @@ pub fn run(timeout: Duration, full: bool, jobs: usize) -> bool {
 
     // loom and miri have their own target directories, so they don't wait for the main one's lock; they print once
     // the terminal stages are done.
+    let slots = vm_slots(jobs, !loom_crates.is_empty(), !miri_crates.is_empty());
     let terminal_done = Latch::default();
     thread::scope(|s| {
         let (scope, loom_crates, miri_crates) = (&scope, &loom_crates, &miri_crates);
@@ -426,11 +422,11 @@ pub fn run(timeout: Duration, full: bool, jobs: usize) -> bool {
             sequential("ci", &board, Stage::NoStdBuild, |log| {
                 check(no_std_build(NO_STD_CRATES).run(log), "a no_std crate failed to build")
             });
-            println!("\n==> ci: kernel-builds, then the QEMU stages ({} VMs at once)", vm_slots(jobs));
+            println!("\n==> ci: kernel-builds, then the QEMU stages ({slots} VMs at once)");
         }
         // A panic here leaves the remaining kernel stages unrecorded: the board reports them as failed.
         if let Err(e) = guarded(|| {
-            kernel_stages(&board, timeout, vm_slots(jobs));
+            kernel_stages(&board, timeout, slots);
             Ok(())
         }) {
             eprintln!("xtask: the kernel stages stopped: {e}");
@@ -465,8 +461,12 @@ fn list_or_none(crates: &[&str]) -> String {
     if crates.is_empty() { "none".to_owned() } else { crates.join(", ") }
 }
 
-fn vm_slots(jobs: usize) -> usize {
-    sched::vm_slots(jobs, RESERVED_FOR_LOOM_AND_MIRI)
+/// Test VMs at once. Host CPUs are left to loom and miri while `ci` boots test VMs next to them, only when they run:
+/// loom's test threads, one per concurrent miri run (miri interprets on one thread), and one for xtask and Cargo. The
+/// VMs' timing tests (TSC/PM-timer/LAPIC calibrations, the TSC warp check) then never compete with loom or miri.
+fn vm_slots(jobs: usize, loom: bool, miri: bool) -> usize {
+    let reserved = if loom { LOOM_TEST_THREADS } else { 0 } + if miri { MIRI_RUNS } else { 0 } + 1;
+    sched::vm_slots(jobs, reserved)
 }
 
 /// A one-way gate: `wait` blocks until it is opened.
@@ -1215,7 +1215,10 @@ mod tests {
         let dir = logs_dir();
         assert_eq!(dir.file_name().unwrap().to_str().unwrap(), std::process::id().to_string());
         assert_eq!(log_path(Stage::Loom), dir.join("loom.log"));
-        assert_eq!(RESERVED_FOR_LOOM_AND_MIRI, LOOM_TEST_THREADS + MIRI_RUNS + 1);
+        // Skipped loom/miri leave their CPUs to the VMs.
+        assert_eq!(vm_slots(24, true, true), sched::vm_slots(24, LOOM_TEST_THREADS + MIRI_RUNS + 1));
+        assert_eq!(vm_slots(24, false, false), sched::vm_slots(24, 1));
+        assert!(vm_slots(24, false, false) >= vm_slots(24, true, false));
         assert_eq!(miri_runs(&["x"], None, Path::new("/t")).len(), MIRI_RUNS);
     }
 }
