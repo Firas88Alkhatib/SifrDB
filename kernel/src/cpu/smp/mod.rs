@@ -69,8 +69,6 @@ const AP_TIMEOUT: Duration = Duration::from_millis(100);
 /// How long the APs may take, after the last one was started, to finish per-core init.
 const AP_INIT_TIMEOUT: Duration = Duration::from_secs(1);
 
-const IA32_PAT_MSR: u32 = 0x277;
-
 /// Physical memory reserved for the trampoline before LLFree takes the rest.
 struct LowMemory {
     trampoline: PhysAddr,
@@ -215,7 +213,7 @@ fn start_aps() -> Result<(), &'static str> {
         cr4: Cr4::read_raw(),
         efer: Efer::read_raw(),
         // SAFETY: IA32_PAT exists on every x86_64 CPU; reading it has no side effect.
-        pat: unsafe { Msr::new(IA32_PAT_MSR).read() },
+        pat: unsafe { Msr::new(crate::memory::vmm::IA32_PAT_MSR).read() },
         kernel_cr3: {
             let (frame, low_bits) = Cr3::read_raw();
             frame.start_address().as_u64() | u64::from(low_bits)

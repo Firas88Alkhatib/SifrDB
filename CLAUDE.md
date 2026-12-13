@@ -13,7 +13,8 @@ per-CPU data, TSC clock and LAPIC timer), then starts every AP (INIT-SIPI-SIPI t
 the same per-core init on each (core-ready barrier, `smp::run_on` cross-core calls, TSC warp check). M0 (workspace,
 xtask, test harness, `cargo xtask ci`), M1 (1.1–1.3), 2.1 (`crates/ring`) and 2.2 (ring mesh, `kernel/src/mesh/`:
 `send`/`send_batch`/`poll` between cores) and 2.3 (per-core reactor, `kernel/src/reactor/`: run loop, `spawn`,
-`request`/`notify`, `sleep`/`timeout`) are done (M2 complete); next: roadmap 3.1.
+`request`/`notify`, `sleep`/`timeout`) are done (M2 complete), and 3.1 (PCIe: ECAM from MCFG, bridge walk, BARs mapped
+uncached via `vmm::map_mmio`, `kernel/src/pci/`); next: roadmap 3.2.
 
 ## How we work
 
@@ -51,14 +52,17 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
 - Workspace: `kernel` (has `forced-target = "x86_64-unknown-none"`), `xtask` (host), `crates/*` (no_std logic crates,
   host-tested; today `timeconv`, `ring` (package `spsc-ring`: the bounded lock-free SPSC ring for cross-core
   messages) and `exec` (the per-core executor core: inline task slots, wakers, remote-wake inbox, sleep/doorbell
-  handshake, timer heap); loom models under `--cfg loom`). The kernel is a library
+  handshake, timer heap) and `pci` (config-space logic: header, BAR sizing, capabilities, ECAM addressing, bridge
+  walk); loom models under `--cfg loom`). The kernel is a library
   (`kernel/src/lib.rs`, crate `sifrdb_kernel`: all modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
   (`kernel/src/main.rs`). Kernel tests: `#[test_case]` unit tests inside the module they test (run by the lib's test
   binary); expected-panic and other own-entry-point tests in `kernel/tests/*.rs` with `harness = false`. Panic
   handlers print with `s_panic_println!`, which never waits on the serial lock. Root `cargo build/test` only
   touch host crates. **Never** build the kernel and host crates in one command (`--workspace`): Cargo merges their
   features (e.g. `bitflags/std`) and the kernel fails to build. Use `-p <package>` per package.
-- Dev machine: Linux under WSL2, with `/dev/kvm` and `qemu-system-x86_64`.
+- Dev machine: Linux under WSL2, with `/dev/kvm` and `qemu-system-x86_64` (built with libslirp: every VM gets
+  `-netdev user` for its virtio-net device; xtask checks once and fails clearly without it). Every VM also gets an
+  NVMe device (behind a PCIe root port, on a sparse image under `target/`).
 - rust-analyzer loads the root workspace and checks one package at a time (`.vscode/settings.json`).
 
 ## Commands

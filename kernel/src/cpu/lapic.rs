@@ -76,7 +76,12 @@ impl LapicRegs {
         // SAFETY: IA32_APIC_BASE (0x1B) exists on every CPU with a LAPIC (`new_lapic` just enabled it); reading it has
         // no side effect.
         let base = unsafe { Msr::new(IA32_APIC_BASE_MSR).read() };
-        if base & APIC_BASE_X2APIC_ENABLE != 0 { LapicRegs(0) } else { LapicRegs(get_lapic_virt().as_u64()) }
+        if base & APIC_BASE_X2APIC_ENABLE != 0 {
+            LapicRegs(0)
+        } else {
+            // `new_lapic` mapped the page before enabling the LAPIC, so this only reads the cached address.
+            LapicRegs(get_lapic_virt().expect("xAPIC register page not mapped").as_u64())
+        }
     }
 
     pub fn is_x2apic(self) -> bool {
@@ -93,8 +98,8 @@ impl LapicRegs {
             // 32 bits wide (except the ICR, not read here), so the truncation is lossless.
             unsafe { Msr::new(reg.msr).read() as u32 }
         } else {
-            // SAFETY: the caller guarantees xAPIC mode with the register page mapped at `self.0` (through the
-            // physical-memory window; the firmware MTRRs make it uncached); `reg.mmio` is a 16-byte aligned register.
+            // SAFETY: the caller guarantees xAPIC mode with the register page mapped uncached at `self.0`
+            // (`vmm::map_mmio`); `reg.mmio` is a 16-byte aligned register.
             unsafe { ((self.0 + reg.mmio) as *const u32).read_volatile() }
         }
     }
@@ -116,20 +121,28 @@ impl LapicRegs {
 
 static LAPIC_VIRT_ADDR: Once<VirtAddr> = Once::new();
 
-fn get_lapic_virt() -> VirtAddr {
-    *LAPIC_VIRT_ADDR.call_once(|| {
-        let binding = get_acpi().find_table::<Madt>().expect("Cannot read MADT table");
-        let madt = binding.get();
+/// Bytes of the xAPIC register page.
+const XAPIC_PAGE_SIZE: u64 = 4096;
 
-        let lapic_phys_addr = madt
-            .entries()
-            .find_map(|e| match e {
-                MadtEntry::LocalApicAddressOverride(o) => Some(o.local_apic_address),
-                _ => None,
-            })
-            .unwrap_or(madt.local_apic_address as u64);
-        memory::mapping::phys_to_virt(PhysAddr::new(lapic_phys_addr))
-    })
+/// The LAPIC's physical base from the MADT (the 64-bit override entry wins over the 32-bit header field).
+fn lapic_phys() -> Result<PhysAddr, &'static str> {
+    let binding = get_acpi().find_table::<Madt>().ok_or("Cannot read MADT table")?;
+    let madt = binding.get();
+    let lapic_phys_addr = madt
+        .entries()
+        .find_map(|e| match e {
+            MadtEntry::LocalApicAddressOverride(o) => Some(o.local_apic_address),
+            _ => None,
+        })
+        .unwrap_or(madt.local_apic_address as u64);
+    PhysAddr::try_new(lapic_phys_addr).map_err(|_| "MADT LAPIC address is not a physical address")
+}
+
+/// The virtual address of the xAPIC register page, mapped uncached by `vmm::map_mmio` (not through the WB
+/// physical-memory window) on the first call. Every core's LAPIC sits at the same physical address, so one mapping
+/// serves all.
+fn get_lapic_virt() -> Result<VirtAddr, &'static str> {
+    LAPIC_VIRT_ADDR.try_call_once(|| memory::vmm::map_mmio(lapic_phys()?, XAPIC_PAGE_SIZE)).copied()
 }
 
 /// Enables this core's LAPIC (x2APIC mode when CPUID reports it, which is how the `x2apic` crate decides) with the
@@ -139,14 +152,14 @@ pub fn new_lapic() -> Result<LapicState, &'static str> {
         .timer_vector(TIMER_VECTOR as usize)
         .error_vector(APIC_ERROR_VECTOR as usize)
         .spurious_vector(SPURIOUS_VECTOR as usize)
-        .set_xapic_base(get_lapic_virt().as_u64())
+        .set_xapic_base(get_lapic_virt()?.as_u64())
         // One-shot with a zero count: the timer is stopped until `LapicState::arm_oneshot`.
         .timer_initial(0)
         .timer_divide(TimerDivide::Div16)
         .timer_mode(TimerMode::OneShot)
         .build()?;
 
-    // SAFETY: the builder configured this core's LAPIC at its MADT base (mapped through the physical-memory window);
+    // SAFETY: the builder configured this core's LAPIC at its MADT base (mapped uncached by `get_lapic_virt`);
     // enabling it with interrupts off means no LAPIC interrupt arrives before the timer is masked again.
     without_interrupts(|| unsafe {
         // `enable` also unmasks the timer; mask it until something arms it.
@@ -466,6 +479,22 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { super::current_regs() }, stored);
         with_lapic(|lapic| assert_eq!(lapic.regs(), stored));
+    }
+
+    /// The xAPIC register page is mapped uncached outside the physical-memory window (roadmap 3.1), at the MADT's
+    /// physical address, and in xAPIC mode that mapping is what `PerCPU` and EOI use.
+    #[test_case]
+    fn xapic_page_is_mapped_uncached() {
+        let virt = super::get_lapic_virt().expect("LAPIC page not mapped");
+        let phys = super::lapic_phys().expect("no LAPIC address");
+        crate::memory::vmm::assert_uncached_mmio(virt, super::XAPIC_PAGE_SIZE);
+        assert_eq!(crate::memory::vmm::translate(virt).map(|t| t.0), Some(phys));
+        assert_ne!(virt, crate::memory::mapping::phys_to_virt(phys), "LAPIC reached through the window");
+        // SAFETY: tests run on the BSP after `per_cpu_init`.
+        let regs = unsafe { get_cpu_info() }.lapic_regs;
+        if !regs.is_x2apic() {
+            assert_eq!(regs.0, virt.as_u64());
+        }
     }
 
     /// With nothing in service the LAPIC ignores an EOI; this only shows the register write doesn't fault.

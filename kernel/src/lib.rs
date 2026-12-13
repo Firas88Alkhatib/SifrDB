@@ -20,6 +20,7 @@ mod acpi;
 mod cpu;
 mod memory;
 pub mod mesh;
+pub mod pci;
 pub mod reactor;
 pub mod testing;
 pub mod time;
@@ -36,11 +37,11 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
 };
 
 /// Brings up the boot CPU: serial, memory mapping, ACPI, the TSC clock, CPU map, frame allocator, heap and kernel stacks,
-/// per-CPU state (GDT/TSS, IDT, LAPIC, GS), the LAPIC timer calibration, then brings up every AP (the same per-core
-/// init, a "core ready" barrier and a TSC warp check), builds the ring mesh (`mesh`) and every core's reactor
-/// (`reactor`). When it returns, every AP runs its reactor loop (sleeping in `hlt` when idle; it serves cross-core
-/// calls, `run_on`, mesh messages and its tasks), every core can `mesh::send`, and interrupts are enabled on the boot
-/// CPU, which runs its own executor only inside `reactor::block_on`.
+/// per-CPU state (GDT/TSS, IDT, LAPIC, GS), the LAPIC timer calibration, PCIe enumeration (`pci`), then brings up every
+/// AP (the same per-core init, a "core ready" barrier and a TSC warp check), builds the ring mesh (`mesh`) and every
+/// core's reactor (`reactor`). When it returns, every AP runs its reactor loop (sleeping in `hlt` when idle; it serves
+/// cross-core calls, `run_on`, mesh messages and its tasks), every core can `mesh::send`, and interrupts are enabled on
+/// the boot CPU, which runs its own executor only inside `reactor::block_on`.
 pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     drivers::serial::init();
     info!("SifrDB Kernel starting...");
@@ -56,6 +57,9 @@ pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     cpu::per_cpu::per_cpu_init()?;
     // Needs this core's LAPIC (`per_cpu_init`) and the TSC frequency.
     time::init_lapic_timer()?;
+    // Needs `vmm` (uncached ECAM and BAR mappings), ACPI (MCFG) and the clock (it logs its cost). Before the APs
+    // start: nothing else may touch configuration space while BARs are sized.
+    pci::init()?;
     // Needs this core's LAPIC (IPIs), `busy_wait`, the stack allocator (`memory::init`) and the LAPIC timer frequency
     // (the APs use it and never recalibrate).
     cpu::smp::init()?;
@@ -75,6 +79,8 @@ bootloader_api::entry_point!(test_kernel_start, config = &BOOTLOADER_CONFIG);
 #[cfg(test)]
 fn test_kernel_start(boot_info: &'static mut BootInfo) -> ! {
     init(boot_info).unwrap_or_else(|e| panic!("init failed: {e}"));
+    // Before any test touches a device: what `init` left in configuration space.
+    pci::tests::snapshot_after_init();
     test_main();
     // `test_runner` already exits; this covers a harness that returns.
     testing::exit_qemu(testing::QemuExitCode::Success)

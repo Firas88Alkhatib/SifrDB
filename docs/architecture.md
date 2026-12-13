@@ -59,7 +59,10 @@ stacks (`memory/vmm.rs`) live in the first empty higher-half level-4 entry (one 
 boot): bump-allocated, 4 KiB pages from LLFree mapped RW + NX, each with an unmapped 4 KiB guard page below it (AP
 stacks 128 KiB, IST stacks 16 KiB). Low memory: before LLFree receives the rest, the boot allocator reserves the AP
 trampoline page (the lowest free page below 0xA0000, never page 0) and four transition page-table frames (the highest
-free pages below 4 GiB). Planned: DMA buffer pools backed by huge pages, per-core arenas (M3, M7).
+free pages below 4 GiB). Device MMIO (`vmm::map_mmio`, roadmap 3.1) lives in the upper half of the same level-4 entry:
+uncached (PCD | PWT, PAT entry 3, checked to be UC at boot), NX, 2 MiB pages where the range allows, never through the
+write-back physical-memory window; ECAM, BARs and the xAPIC page use it. Planned: DMA buffer pools backed by huge
+pages, per-core arenas (M3, M7).
 
 ### Concurrency
 Seastar-style shared-nothing ([ADR 0005](decisions/0005-concurrency-shared-nothing-seastar-style.md)). Each core owns a
@@ -105,8 +108,16 @@ live in the loop; the BSP runs it inside `block_on`. API: `spawn`, `spawn_on`, `
 pipelining.
 
 ### Drivers
-PCIe through ECAM (ACPI MCFG). NVMe with an I/O queue pair per core, and modern virtio-net with a queue pair per core.
-Polled, with no interrupts on the hot path ([ADR 0003](decisions/0003-devices-nvme-and-virtio-net-polled.md)).
+PCIe through ECAM (ACPI MCFG). Built today (roadmap 3.1, logic in `crates/pci`, kernel side in `kernel/src/pci/`):
+the BSP maps each MCFG region's window uncached (MCFG's base is bus 0's address, also for regions starting at a
+higher bus), walks it from its first bus following PCI-to-PCI bridges, and probes every function once (header, BAR
+sizing with decode off, MSI-X and virtio capabilities) into a read-only `'static` device table, before the APs start.
+Drivers take a `&'static Device`, map BARs with `map_bar` (UC, mapped once), use `Mmio::reg` handles (checked once,
+then one volatile access) on the hot path, enable memory decode, and bus mastering through an `unsafe` call (no
+IOMMU); configuration space is read-only except through an `unsafe` escape hatch. QEMU VMs get an NVMe controller
+behind a PCIe root port (bus 1) and a modern-only virtio-net device. Planned: NVMe with
+an I/O queue pair per core, and modern virtio-net with a queue pair per core. Polled, with no interrupts on the hot
+path ([ADR 0003](decisions/0003-devices-nvme-and-virtio-net-polled.md)).
 
 ### Network and protocol
 smoltcp, one instance per core ([ADR 0004](decisions/0004-network-stack-smoltcp.md)). RESP2/RESP3 with the core string
@@ -122,7 +133,7 @@ compaction ([ADR 0002](decisions/0002-storage-per-core-wal-and-lsm.md)). No file
 |---|---|
 | `kernel/` | the bootable kernel (`x86_64-unknown-none`): lib `sifrdb_kernel` (`src/lib.rs`) + thin bin (`src/main.rs`); in-QEMU tests as `#[test_case]` in modules and `tests/*.rs` (`harness = false`) |
 | `xtask/` | host build, run, test, E2E and benchmark driver ([ADR 0008](decisions/0008-build-tooling-xtask.md)) |
-| `crates/*` | host-tested no_std crates: `timeconv`, `ring` (`spsc-ring`), `exec`; later `resp`, `wal`, `lsm`, `shard` |
+| `crates/*` | host-tested no_std crates: `timeconv`, `ring`, `exec`, `pci`; later `resp`, `wal`, `lsm`, `shard` |
 | `bench/` | benchmark baseline ([ADR 0007](decisions/0007-performance-target.md)) |
 
 ## Decisions index

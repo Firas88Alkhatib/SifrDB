@@ -20,7 +20,8 @@ fn read_mem<T>(address: usize) -> T {
     let ptr = phys_to_virt_mut::<T>(PhysAddr::new(address as u64));
     // SAFETY: the physical-memory window maps this range (otherwise the access page-faults), and the firmware-provided
     // address names a device or memory register of type `T` (see above). MMIO is reached through the window's
-    // write-back mapping; it is uncached only because the firmware's MTRRs mark device ranges UC (roadmap 3.1).
+    // write-back mapping and is uncached only because the firmware's MTRRs mark device ranges UC: an AML region can be
+    // RAM or MMIO, so it can't simply use `vmm::map_mmio` (a UC alias of WB RAM). Drivers use `map_mmio`.
     unsafe { ptr.read_volatile() }
 }
 fn write_mem<T>(address: usize, value: T) {

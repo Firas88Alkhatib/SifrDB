@@ -16,6 +16,10 @@ these issues are fixed before review instead of after it. Add an item when a rev
   Stacked Borrows (the `&mut self` protector): expose a `&self` shutdown, and miri-test re-entry.
 - A software cache of hardware state (e.g. the LAPIC's armed deadline) is invalidated by every writer of that state:
   key it on a counter the hardware wrapper bumps, never on a heuristic.
+- Safe APIs must not let a device write arbitrary memory (bus master, DMA address registers) or move a mapped BAR:
+  make those operations `unsafe` with a contract.
+- A spec formula encoded in both the code and its test fake (or taken from a crate) is checked against an independent
+  implementation (Linux, FreeBSD), and QEMU's topology covers the non-trivial case (bridges, bus > 0, start bus > 0).
 - Code that only works on one core, or by coincidence (a selector value that happens to match, a dependency feature
   that is off), gets a compile-time or runtime assertion.
 

@@ -43,7 +43,7 @@ const CONCURRENT_CRATES: &[&str] = &["spsc-ring", "exec"];
 
 /// `no_std` crates the kernel uses (or will): built for the kernel's target, so a `std` use fails CI before the kernel
 /// depends on them.
-const NO_STD_CRATES: &[&str] = &["spsc-ring", "timeconv", "exec"];
+const NO_STD_CRATES: &[&str] = &["spsc-ring", "timeconv", "exec", "pci"];
 
 /// The kernel's target triple.
 const KERNEL_TARGET: &str = "x86_64-unknown-none";

@@ -299,9 +299,54 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
 
 ## M3 PCI and memory for DMA
 
-- [ ] **3.1 PCIe**: ECAM from ACPI MCFG, device enumeration, BAR sizing and uncached mapping. Tests: the NVMe and
+- [x] **3.1 PCIe**: ECAM from ACPI MCFG, device enumeration, BAR sizing and uncached mapping. Tests: the NVMe and
   virtio-net devices are found under QEMU.
   Follow-up from 0.4: map device MMIO (BARs, LAPIC) uncached explicitly instead of relying on the firmware MTRRs.
+  - Done: `crates/pci` (package `pci`, kernel dependency `pci_crate`; no_std, no `unsafe`): `ConfigSpace` /
+    `ConfigAccess` traits, `EcamRegion` (MCFG's base is the ECAM address of bus 0 even when the start bus is not 0, as
+    in Linux `pci_mmconfig_alloc`/`pci_dev_base` and FreeBSD `pcie_cfgregopen`: address `base + (bus << 20 | dev << 15
+    | fn << 12)`, window `[base + (start << 20), base + ((end + 1) << 20))`), `ecam_regions` (MCFG entries → regions;
+    bad bus range, misaligned or > 2^52 base, overlap and too many entries are errors), `Header`, BAR decode and
+    sizing (Linux `probe.c`: decode off, all ones, restore, size = lowest writable bit; 64-bit BARs, I/O BARs with
+    hardwired upper bits, reserved types; host bridges keep decode on, as Linux's `mmio_always_on`), the capability
+    walk (stops at pointers below 0x40 and at revisited offsets, so ≤ 48 entries), `MsixCap`, `VirtioCap` (length and
+    BAR checked), `probe`, `walk` (bridges, breadth-first, each bus once), `scan_buses` (brute force) and `probe_all`
+    (walk + probe into a bounded table, `Err(TableFull)` without probing the excess). `memory/vmm.rs`: `map_mmio(phys,
+    len)` in the upper half (256 GiB) of the claimed level-4 entry, PCD | PWT + NX (PAT entry 3; `init` fails unless
+    it is UC), 2 MiB pages for the 2 MiB-aligned middle of large ranges (virtual ≡ physical mod 2 MiB; split and
+    placement are pure functions with a property test), a 4 KiB unmapped gap after each mapping, idempotent for
+    ranges inside an earlier one (64 remembered). The xAPIC register page now goes through it (was the WB
+    physical-memory window). `kernel/src/pci/`: `init` (BSP, before the APs) maps each MCFG window, `probe_all`s it
+    from its first bus into a `'static` table (exact length, ≤ 256 functions, more fails `init`), logs one INFO line
+    per function; `devices()`, `find`, `Device::map_bar` (UC, once per BAR, `&'static Mmio` with bounds-checked
+    accessors and `Mmio::reg::<T>` handles: checked once, then branch-free volatile `read`/`write`), `enable_memory`,
+    `unsafe enable_bus_master` (no IOMMU: every DMA address must be owned memory), read-only `config()` and `unsafe
+    config_raw()` (never move a BAR after `map_bar`). The walk is used because a full scan of q35's 256 buses costs
+    ~67 ms (8192 MMIO exits) against ~0.7 ms; `init` takes ~7 ms under KVM (mapping plus BAR sizing exits). xtask
+    adds to every VM a PCIe root port with `-device nvme,serial=sifr0` behind it (bus 1) on `target/nvme-test.img`
+    (64 MiB, created once by atomic rename, `snapshot=on`) and `virtio-net-pci,disable-legacy=on` on user
+    networking (xtask checks once that QEMU has `-netdev user`, i.e. libslirp); the boot disk has `bootindex=0`, so
+    OVMF no longer tries the NVMe first (single-test VM 2.8–4.7 s → 2.5 s).
+    Tests: `crates/pci` 52 host tests over a fake config space with write masks and RW1C status bits (proptests: BAR
+    layouts against a model with restore checks, arbitrary capability bytes terminate, walk equals scan on random
+    bridge trees, ECAM addresses absolute and distinct; MCFG conversion errors; `probe_all` overflow); kernel
+    `#[test_case]`: 19 in `pci/tests.rs` (NVMe 1b36:0010 class 01.08.02 on bus 1 behind the root port 1b36:000c whose
+    secondary bus matches, 64-bit power-of-two BAR0, CAP/VS through the UC mapping (VS 1.4.0), the same CAP on every
+    core; virtio-net 1af4:1041 class 02.00.00 with caps 1–4 inside memory BARs, `num_queues` 3, VERSION_1; MSI-X inside
+    a BAR; host bridge 8086:29c0 at 00:00.0; BARs aligned and disjoint; re-probe restores registers; a boot snapshot
+    shows `init` left command and BAR registers as assigned; walk = full scan = raw ECAM scan = table, crossing the
+    bridge; a region with start bus 1 reads the real bus 1; `Mmio` bounds at the last byte and `Mmio::reg` handles;
+    ECAM and BAR pages UC, NX, outside the window), 7 MMIO tests in `vmm` (idempotence, 2 MiB/4 KiB split against a
+    model and a 3000-case property test, gaps, halves, overlap, PAT entry 3 UC on every core), the xAPIC page mapping
+    in `lapic`, and expected-panic binaries `mmio_out_of_bounds` and `mmio_unaligned`.
+  - Follow-ups: report upstream that the `acpi` crate's `PciConfigRegions::physical_address` (6.1.1) subtracts the
+    start bus from the MCFG base (wrong for start bus ≠ 0; we don't use it); the physical-memory window still maps
+    MMIO holes below 4 GiB as WB (harmless while nothing accesses them through it, and the MTRRs make them UC; a
+    strict fix unmaps or remaps those ranges); AML `SystemMemory` accesses still use the window (RAM or MMIO is
+    unknown there); prefetchable BARs could be mapped WC; root buses not reachable from an MCFG region's first bus
+    (extra host bridges, `_BBN`) and bridges the firmware left unprogrammed are not enumerated; `update_command` is a
+    non-atomic read-modify-write (driver init only); `MAX_MMIO_MAPPINGS` (64) exhaustion is untested; the MAXPHYADDR
+    bound is the architectural 52 bits, not CPUID 0x80000008.
 - [ ] **3.2 DMA memory**: physically contiguous buffers backed by huge pages, giving virtual↔physical addresses, buffer
   pools per core. Tests: alignment, contiguity, pool exhaustion and reuse.
 

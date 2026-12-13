@@ -162,6 +162,33 @@ fn ovmf() -> Result<&'static (PathBuf, PathBuf)> {
     fetched.as_ref().map_err(|e| e.clone().into())
 }
 
+/// Checks once per xtask process that this QEMU has user networking (`-netdev user`, built only with libslirp; some
+/// distribution builds leave it out), so a missing backend is a clear error instead of a QEMU start-up failure.
+fn user_networking() -> Result<()> {
+    static CHECK: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    CHECK
+        .get_or_init(|| {
+            let out = Command::new("qemu-system-x86_64")
+                .args(["-netdev", "help"])
+                .output()
+                .map_err(|e| format!("running qemu-system-x86_64 -netdev help: {e}"))?;
+            if has_user_netdev(&String::from_utf8_lossy(&out.stdout)) {
+                Ok(())
+            } else {
+                Err("qemu-system-x86_64 has no `-netdev user` backend (built without libslirp): install a QEMU with \
+                     user networking (e.g. Debian/Ubuntu `qemu-system-x86`, which links libslirp)"
+                    .to_owned())
+            }
+        })
+        .clone()
+        .map_err(Into::into)
+}
+
+/// Whether `qemu-system-x86_64 -netdev help` output lists the `user` backend (one backend name per line).
+fn has_user_netdev(help: &str) -> bool {
+    help.lines().any(|l| l.trim() == "user")
+}
+
 /// What a test run passes to the kernel through fw_cfg.
 #[derive(Clone, Copy)]
 struct TestArgs<'a> {
@@ -178,6 +205,7 @@ impl Vm {
     /// `test`: a test run (gets the probe and, if any, the filter through fw_cfg); `None` for `run`.
     fn new(image: &Path, opts: QemuOptions, test: Option<TestArgs>) -> Result<Vm> {
         let (code, vars_template) = ovmf()?;
+        user_networking()?;
         // OVMF writes to its variable store, so each run gets a fresh, writable copy of its own (see `vars_path`).
         remove_stale_vars(image);
         static RUNS: AtomicU32 = AtomicU32::new(0);
@@ -191,7 +219,7 @@ impl Vm {
         if accel == Accel::Tcg && forced.is_none() {
             eprintln!("xtask: /dev/kvm is not usable, falling back to TCG (slow)");
         }
-        vm.command.args(qemu_args(accel, opts, code, &vm.vars, image));
+        vm.command.args(qemu_args(accel, opts, code, &vm.vars, image, &nvme_image()?));
         if let Some(test) = test {
             vm.command.args(fw_cfg_string_args(TEST_PROBE_FW_CFG, probe_value(test.filter.is_some())));
             if let Some(filter) = test.filter {
@@ -208,8 +236,34 @@ impl Drop for Vm {
     }
 }
 
+/// Size of the NVMe test disk (sparse: it takes no space until written, and with `snapshot=on` it never is).
+const NVME_IMAGE_SIZE: u64 = 64 << 20;
+
+/// The NVMe controller's backing image, `target/nvme-test.img`: 64 MiB of zeros, created on first use. Concurrent runs
+/// stay safe: a missing or wrong-sized file is replaced by renaming a complete file of this process's own over it
+/// (atomic; every candidate is identical zeros, and a QEMU that already opened the old file keeps it), and QEMU opens
+/// it read-only (`snapshot=on`), so no run ever writes it.
+fn nvme_image() -> Result<PathBuf> {
+    let path = target_dir().join("nvme-test.img");
+    if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == NVME_IMAGE_SIZE) {
+        return Ok(path);
+    }
+    static TEMPS: AtomicU32 = AtomicU32::new(0);
+    let temp =
+        target_dir().join(format!("nvme-test.img.tmp.{}-{}", process::id(), TEMPS.fetch_add(1, Ordering::Relaxed)));
+    let made = fs::create_dir_all(target_dir())
+        .and_then(|()| fs::File::create(&temp))
+        .and_then(|file| file.set_len(NVME_IMAGE_SIZE))
+        .and_then(|()| fs::rename(&temp, &path));
+    if let Err(e) = made {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("creating the NVMe test image {}: {e}", path.display()).into());
+    }
+    Ok(path)
+}
+
 /// The QEMU arguments shared by `run` and `qemu-test`.
-fn qemu_args(accel: Accel, opts: QemuOptions, ovmf_code: &Path, vars: &Path, image: &Path) -> Vec<String> {
+fn qemu_args(accel: Accel, opts: QemuOptions, ovmf_code: &Path, vars: &Path, image: &Path, nvme: &Path) -> Vec<String> {
     let mut args: Vec<String> =
         ["-machine", "q35", "-m", "4G", "-smp", "4", "-display", "none", "-no-reboot"].map(str::to_owned).to_vec();
     // Serial and the QEMU monitor share stdio (Ctrl-A C switches, Ctrl-A X quits), as with `-nographic`, but with
@@ -225,10 +279,31 @@ fn qemu_args(accel: Accel, opts: QemuOptions, ovmf_code: &Path, vars: &Path, ima
     args.push(format!("if=pflash,format=raw,file={}", vars.display()));
     // `snapshot=on`: guest writes go to a temporary overlay and the image is only opened for reading, so concurrent
     // runs of the same image don't fight over QEMU's write lock (and a run can't modify the image).
+    // `bootindex=0` on the boot disk (the image on q35's AHCI port 0): OVMF boots it first instead of trying the NVMe
+    // controller (which is earlier in PCI order) and failing.
     args.push("-drive".to_owned());
-    args.push(format!("format=raw,snapshot=on,file={}", image.display()));
+    args.push(format!("if=none,id=boot0,format=raw,snapshot=on,file={}", image.display()));
+    args.extend(["-device", "ide-hd,drive=boot0,bus=ide.0,bootindex=0"].map(str::to_owned));
     // Lets the kernel end the run with an exit code (see `Outcome`).
     args.extend(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"].map(str::to_owned));
+    // The devices the database drives (ADR 0003): an NVMe controller on a small scratch disk (`snapshot=on`, as
+    // above: writes go to a temporary overlay) behind a PCIe root port (so enumeration crosses a bridge: the NVMe
+    // sits on bus 1), and a modern-only virtio-net device on QEMU user networking.
+    args.push("-drive".to_owned());
+    args.push(format!("if=none,id=nvm0,format=raw,snapshot=on,file={}", nvme.display()));
+    args.extend(
+        [
+            "-device",
+            "pcie-root-port,id=rp0,bus=pcie.0,chassis=1,slot=1",
+            "-device",
+            "nvme,serial=sifr0,drive=nvm0,bus=rp0",
+            "-netdev",
+            "user,id=n0",
+            "-device",
+            "virtio-net-pci,netdev=n0,disable-legacy=on",
+        ]
+        .map(str::to_owned),
+    );
     args
 }
 
@@ -375,16 +450,70 @@ mod tests {
             Path::new("/o/code.fd"),
             Path::new("/t/k.img.vars.7.fd"),
             Path::new("/t/k.img"),
+            Path::new("/t/nvme-test.img"),
         );
         assert_eq!(
             args.join(" "),
             "-machine q35 -m 4G -smp 4 -display none -no-reboot -chardev stdio,id=con,mux=on,signal=on \
              -serial chardev:con -mon chardev=con -accel kvm -cpu host,+invtsc,-x2apic \
-             -drive if=pflash,format=raw,readonly=on,file=/o/code.fd -drive if=pflash,format=raw,file=/t/k.img.vars.7.fd \
-             -drive format=raw,snapshot=on,file=/t/k.img -device isa-debug-exit,iobase=0xf4,iosize=0x04"
+             -drive if=pflash,format=raw,readonly=on,file=/o/code.fd \
+             -drive if=pflash,format=raw,file=/t/k.img.vars.7.fd \
+             -drive if=none,id=boot0,format=raw,snapshot=on,file=/t/k.img \
+             -device ide-hd,drive=boot0,bus=ide.0,bootindex=0 -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+             -drive if=none,id=nvm0,format=raw,snapshot=on,file=/t/nvme-test.img \
+             -device pcie-root-port,id=rp0,bus=pcie.0,chassis=1,slot=1 -device nvme,serial=sifr0,drive=nvm0,bus=rp0 \
+             -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-legacy=on"
         );
-        let default = qemu_args(Accel::Tcg, QemuOptions::default(), Path::new("c"), Path::new("v"), Path::new("i"));
+        let default = qemu_args(
+            Accel::Tcg,
+            QemuOptions::default(),
+            Path::new("c"),
+            Path::new("v"),
+            Path::new("i"),
+            Path::new("n"),
+        );
         assert!(default.join(" ").contains("-accel tcg -cpu max -drive"));
+    }
+
+    #[test]
+    fn nvme_image_is_zeros_of_the_right_size_and_reused() {
+        use std::io::{Seek, SeekFrom};
+        let path = nvme_image().unwrap();
+        assert_eq!(path, target_dir().join("nvme-test.img"));
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.len(), NVME_IMAGE_SIZE);
+        // Its first and last 4 KiB read as zeros (QEMU only opens it read-only, so nothing writes it).
+        let mut file = fs::File::open(&path).unwrap();
+        for at in [0, NVME_IMAGE_SIZE - 4096] {
+            let mut buf = [0xAAu8; 4096];
+            file.seek(SeekFrom::Start(at)).unwrap();
+            file.read_exact(&mut buf).unwrap();
+            assert!(buf.iter().all(|&b| b == 0), "nonzero bytes at {at:#x}");
+        }
+        // Concurrent callers all end with the same complete file.
+        let paths: Vec<PathBuf> = (0..4)
+            .map(|_| thread::spawn(|| nvme_image().map_err(|e| e.to_string())))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap())
+            .collect();
+        assert!(paths.iter().all(|p| *p == path));
+        assert_eq!(fs::metadata(&path).unwrap().len(), NVME_IMAGE_SIZE);
+        // No temporary file left behind by this process.
+        let prefix = format!("nvme-test.img.tmp.{}-", process::id());
+        let leftovers = fs::read_dir(target_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn user_netdev_is_detected_from_the_help_list() {
+        assert!(has_user_netdev("Available netdev backend types:\nsocket\nstream\nuser\nl2tpv3\n"));
+        assert!(!has_user_netdev("Available netdev backend types:\nsocket\ntap\nvhost-user\n"));
+        assert!(!has_user_netdev(""));
     }
 
     #[test]

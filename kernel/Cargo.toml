@@ -59,6 +59,15 @@ harness = false
 name = "block_on_in_poll"
 harness = false
 
+# Expected-panic tests: an `Mmio` access past the end of a BAR, and an unaligned one, panic in the bounds check.
+[[test]]
+name = "mmio_out_of_bounds"
+harness = false
+
+[[test]]
+name = "mmio_unaligned"
+harness = false
+
 [dependencies]
 bootloader_api = "0.11.17"
 spin = "0.12.3"
@@ -75,6 +84,9 @@ timeconv = { path = "../crates/timeconv" }
 spsc-ring = { path = "../crates/ring" }
 # The executor core of the reactor (roadmap 2.3): task table, wakers, remote-wake inbox, doorbell flag, timer heap.
 exec = { path = "../crates/exec" }
+# PCI logic (roadmap 3.1): header parsing, BAR sizing, capability walk, enumeration. Renamed so it doesn't clash with
+# the kernel's own `pci` module.
+pci_crate = { package = "pci", path = "../crates/pci" }
 # Not a new crate: `buddy-slab-allocator` already depends on it. Without `smp` its `SpinRaw` locks (the heap's buddy
 # allocator and per-CPU slabs) compile to no-ops, which is only sound on one core (roadmap 1.3).
 ax-kspin = { version = "0.3.17", default-features = false, features = ["smp"] }
