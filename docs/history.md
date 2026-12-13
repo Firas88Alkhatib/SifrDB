@@ -1,0 +1,610 @@
+# SifrDB task history
+
+Full notes of finished roadmap tasks, moved out of [roadmap.md](roadmap.md) so that file stays short. Each task's
+design decisions, measurements and **follow-ups** are here; follow-ups name the task that should pick them up, so
+grep this file for a task's ID (e.g. `4.3`) before starting it.
+
+## M0 Foundation (complete)
+
+### 0.1 Workspace and xtask skeleton
+
+- [x] **0.1 Workspace and xtask skeleton**
+  - Root `Cargo.toml` becomes a workspace (`kernel`, `xtask`; `crates/*` added later). Remove root `build.rs`,
+    `src/main.rs` and the `bindeps` artifact dependency.
+  - `cargo xtask build` builds the kernel for `x86_64-unknown-none` and creates `target/.../uefi.img` with the
+    `bootloader` crate. `cargo xtask run` boots it headless (`-nographic`, serial to stdio, KVM, q35, OVMF fetched by
+    `ovmf-prebuilt`).
+  - Accept: `cargo xtask run` shows "SifrDB Kernel starting..." on the terminal; xtask is clippy-clean (the kernel's
+    existing clippy warnings moved to 0.4).
+  - Done: the kernel uses `forced-target` (nightly `per-package-target`). Lint each package on its own
+    (`cargo clippy -p xtask`, `cargo clippy -p SifrDB-kernel`): a `--workspace` build merges host features (e.g.
+    `bitflags/std`) into the kernel and fails.
+  - Tests: none beyond the boot smoke check (the harness arrives in 0.2).
+### 0.2 In-QEMU test harness
+
+- [x] **0.2 In-QEMU test harness**
+  - Done: `kernel/src/testing.rs` runner + isa-debug-exit; `cargo xtask qemu-test` finds test binaries from cargo JSON,
+    times out, and decodes exits in `qemu::Outcome`.
+  - `#[test_case]` runner prints each test name and its result over serial; exits through `isa-debug-exit` (success/failure
+    codes); panic in a test exits with failure; a QEMU timeout in xtask.
+  - `cargo xtask qemu-test` builds the kernel test binary, wraps it in an image, runs it, and maps the exit code.
+  - Accept: a passing and a deliberately failing sample test both produce the right exit status.
+  - From the 0.1 review: find kernel binaries from cargo's JSON output (`executable` of `compiler-artifact`), since test
+    binaries land in `deps/<name>-<hash>`; decode the isa-debug-exit code (`(value << 1) | 1`) in one place shared by
+    `run` and `qemu-test`.
+### 0.3 First kernel tests
+
+- [x] **0.3 First kernel tests**
+  - Done: the kernel is a lib (`sifrdb_kernel`: modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
+    (`test = false`). Unit tests are `#[test_case]` in the module they test (lib test binary); expected-panic tests are
+    `kernel/tests/*.rs` with `harness = false` (cargo reports them with `kind: ["test"]`, `profile.test: true`, so
+    xtask needed no change). Panic handlers print through `s_panic_println!` (raw COM1 writes with bounded waits, no lock); fatal
+    exception handlers `panic!` with CPU, error code, CR2 and stack frame instead of halting.
+  - Harness work first (from the 0.2 review): make the panic path never deadlock on the serial lock (try-lock, then
+    fall back to a raw COM1 writer); make the page-fault and double-fault handlers panic instead of `halt_loop()` so
+    tests report instead of timing out; add expected-panic support (a separate `harness = false` test binary needs a
+    `lib.rs` split; check cargo still reports `profile.test: true` for it).
+  - Heap Box/Vec allocation, frame allocation (4 KiB and 2 MiB alignment, free and reuse), CPU map contents, GS
+    `get_cpu_id`, breakpoint exception returns, page-fault handler reached (expected-panic test).
+### 0.4 `cargo xtask ci` and cleanup
+
+- [x] **0.4 `cargo xtask ci` and cleanup**
+  - Done: `cargo xtask test` (host members from `cargo metadata`, kernel excluded) and `cargo xtask ci` (stages fmt,
+    clippy per package, host-tests, qemu-tests, qemu-tests-release, harness-selftest; continues past failures, prints
+    a summary table). Kernel clippy-clean with `-D warnings`; the GDT is ring 0 only (no user segments, TSS at 0x18,
+    checked against GDTR and the busy TSS descriptor). Unused vectors 33/35 and the commented-out scheduler stubs
+    were removed. `get_cpu_info()` returns `&PerCPU` (was an aliasable `&mut`); EOI writes the LAPIC register directly.
+  - `ci` = fmt check, clippy (`-D warnings`, one invocation per package), host tests, QEMU tests.
+    `ci` also runs `qemu-test --features harness-selftest-fail` and requires it to fail, so a harness that always
+    reports success is caught.
+  - Make the kernel clippy-clean (10 existing warnings: unused vectors, `GDT` acronym, needless casts, ...), and fix
+    the other small issues found in M0 (each listed in the commit). (`kernal_start` was renamed in 0.3.)
+### Tooling: faster validation loop
+
+- [x] **Tooling: faster validation loop** (2026-12-12, not a numbered task)
+  - `ci` runs loom and miri (its three runs at once, each with its own target dir) in the background from the start,
+    fmt/clippy/host-tests/no-std-build in order on the terminal, then a `kernel-builds` stage (debug, release,
+    self-test variants) and one pool of QEMU runs for the four QEMU stages (`SIFRDB_JOBS` CPUs, default all; 4 per VM).
+    Concurrent stages log to `target/xtask-logs/<stage>.log` and print one block each; the summary keeps a fixed order
+    and shows wall time. Warm: about 113 s before, about 21 s after.
+  - `cargo xtask check`: fmt, clippy, host tests, debug QEMU tests (about 6 s warm). `qemu-test` boots its VMs in
+    parallel and reuses up-to-date UEFI images.
+  - `qemu-test`/`check --filter <s>`: xtask passes `-fw_cfg name=opt/sifrdb/test-filter,string=<s>`; the runner
+    (`kernel/src/testing.rs`, reader in `kernel/src/drivers/fw_cfg.rs`) runs only tests whose full name contains `<s>`
+    and prints `test result: ok. N passed; M filtered out`. A `kernel/tests/*.rs` binary boots only if its name contains
+    `<s>`. A filter that matches no test anywhere fails.
+  - xtask no longer passes `cargo run`'s `CARGO_PKG_*`/`CARGO_MANIFEST_*` variables to its cargo children (they made
+    `ring`'s build script rerun, so every `cargo xtask` after a `ci` recompiled xtask's dependencies).
+
+## M1 Time and SMP
+
+### 1.1 Clock
+
+- [x] **1.1 Clock**: TSC frequency from CPUID 0x15/0x16, or calibrated against the ACPI PM timer/HPET; monotonic
+  `now()`; LAPIC timer calibration. Tests: monotonicity, a 10 ms busy-wait measured within tolerance.
+  Follow-ups from 0.4: decide x2APIC vs xAPIC once per core so EOI is a single WRMSR on the hot path; keep per-core
+  timer state in an `UnsafeCell` behind an `unsafe fn` (interrupts disabled, current core only) to reach the x2apic
+  crate's `&mut self` operations; strengthen the EOI test with a self-IPI once IPIs exist.
+  - Done: `kernel/src/time/` (`tsc::read` = `lfence; rdtsc`, `pm_timer`, `now()`, `busy_wait`, `Instant`) and the host
+    crate `crates/timeconv` (division-free `Scale` mul/shift, `Instant`, PM-timer wrap, median). TSC Hz source order:
+    hypervisor leaf 0x40000010 (trusted only for the `KVMKVMKVM`, `VMwareVMware` and `TCGTCGTCGTCG` signatures, as in
+    Linux), CPUID 0x15, PM-timer calibration (median of 5 × 50 ms; rejected on HW_REDUCED_ACPI); `init` fails if none
+    works. CPUID 0x16 is only logged (it is the nominal base frequency, not the TSC frequency).
+    KVM runs with `-cpu host,+invtsc` (QEMU then also provides 0x40000010: TSC 1996206 kHz, LAPIC 1 GHz); TCG falls
+    back to the PM timer. LAPIC timer Hz is measured once on the BSP (median of 3 × 10 ms, divide 16) and stored
+    globally; the leaf value is used only if it agrees within 2%. `PerCPU` stores the APIC mode (`LapicRegs`, read from
+    IA32_APIC_BASE) and EOI reads it with one GS-relative load; `LapicState` (crate `LocalApic`, LVT cache) is behind
+    `unsafe per_cpu::with_local_apic(closure)` (interrupts off; a debug-build flag catches re-entry). One-shot arming
+    uses TSC-deadline when supported, else a count; the timer vector's handler counts with one GS-relative `add`.
+    `LapicState::write_icr(dest, low)` writes the ICR correctly in both modes (ready for 1.2). `SIFRDB_ACCEL=kvm|tcg`
+    forces the accelerator.
+  - Follow-ups: HPET as another calibration source (hardware-reduced ACPI has no PM timer); per-core TSC offset check
+    once APs run (1.3; all vCPUs share one TSC under KVM); a callback/reactor hook for timer interrupts (2.3: done, the
+    reactor arms the one-shot and the handler only counts); the `x2apic` crate's `send_ipi_self` writes to MMIO offset
+    0xFFFF in xAPIC mode and `send_ipi` puts the xAPIC destination in the wrong ICR bits, so IPIs (1.2) must use
+    `LapicState::write_icr`, not the crate.
+### 1.2 AP trampoline
+
+- [x] **1.2 AP trampoline**: INIT-SIPI-SIPI, real mode → long mode trampoline below 1 MiB, a stack per AP (guard page).
+  Also give the IST stacks (double fault etc., `cpu/gdt.rs`) guard pages: today they come from the heap, so an overflow
+  during panic formatting silently corrupts the heap (0.3 review).
+  Tests: every AP reaches Rust code and reports its APIC ID.
+  - Done: `kernel/src/cpu/smp/` starts the APs one at a time from `lib::init` (after `init_lapic_timer`) with
+    `LapicState::write_icr` (INIT, 10 ms, SIPI, 200 µs, a second SIPI only if the trampoline has not set `started`,
+    then 100 ms for `ready` or an `Err`). The trampoline (`smp/trampoline.rs`, AT&T `global_asm!`) is copied into a
+    page below 0xA0000 taken by `BootFrameAllocator::alloc_below` before LLFree exists; a parameter block at offset
+    0x800 carries the GDT, far pointers, the BSP's CR0/CR4/EFER/PAT, CR3s, stack, entry and CPU index. The AP switches
+    modes on transition page tables (4 frames, the highest free ones below 4 GiB via `alloc_top_below`: a copy of the
+    active tables along the path to the trampoline page, sharing every other mapping, plus its identity map), reloads
+    GDTR with the GDT's physical-memory-window address and calls `ap_entry`, which loads the kernel CR3, points GS at
+    its CPU-map entry, records its APIC ID and RSP, sets `ready` (release) and halts. `memory/vmm.rs` claims a free
+    higher-half level-4 entry and maps guarded stacks (4 KiB guard unmapped, RW + NX pages from LLFree, bump
+    allocated): 128 KiB per AP and the 16 KiB IST stacks (the heap version is gone). Verified under KVM (x2APIC and
+    xAPIC) and TCG.
+  - Follow-ups: start the APs in parallel (one INIT-SIPI-SIPI broadcast or overlapping waits) to cut the ~10 ms per AP
+    boot cost; the APs' missing GDT and IDT (an NMI would triple-fault) were resolved in 1.3; a huge page on the
+    trampoline's path in the active tables could be split instead of refused; `LapicState::write_icr` panics (and leaves
+    the debug `lapic_borrowed` flag set) if an xAPIC never accepts an IPI; the 5 reserved low pages are never reclaimed.
+    `cargo xtask ci` runs the debug QEMU tests a second time with x2APIC hidden (`--no-x2apic`), so the xAPIC IPI path
+    is covered.
+### 1.3 Per-core init on APs
+
+- [x] **1.3 Per-core init on APs**: GDT/TSS/IDT/LAPIC/GS on every AP, a "core ready" barrier. Tests: every core's
+  `get_cpu_id` is unique and matches the CPU map; heap and frame allocation work concurrently on all cores.
+  - Done: `ap_entry` records its APIC ID, releases the trampoline block (so the BSP starts the next AP meanwhile), then
+    runs `set_cpu_id` + the same `per_cpu_init` as the BSP (LAPIC in this core's mode, GDT/TSS with guarded IST stacks,
+    GS → its own `PerCPU`, interrupts on; the LAPIC timer frequency stays the BSP's calibration). The IDT is loaded
+    first, every gate names `gdt::KERNEL_CODE_SELECTOR` (0x08) explicitly, and the trampoline GDT is now [null, 64-bit
+    code 0x08, data 0x10, 32-bit code 0x18], so an exception on an AP before its own GDT is loaded is delivered and
+    reported (checked once with a temporary `int3` there); the IST vectors (NMI, #DF, #MC) stay fatal until `gdt.load()`
+    (no TSS yet). Each AP reports in a cache-line `ApStatus` (`Offline`/`Started`/`Ready`/`Failed` + a `&'static str`);
+    `smp::init` waits for all (1 s), else `Err` naming the CPU and APIC ID. Ready APs idle in `call::serve` (`cli`,
+    scan, `sti; hlt`). Cross-core calls `run_on(cpu, fn(usize) -> u64, arg)` and `run_on_all`: one two-cache-line slot
+    per (target, caller) pair (request line written by the caller, response line by the target; no CAS, no lock),
+    release/acquire sequence numbers, one fixed IPI on `CALL_VECTOR` (0x30; the handler counts in `PerCPU.call_ipis` and
+    EOIs), 5 s timeout (then that slot is poisoned). A waiting serving AP keeps running calls to itself, so A ↔ B and A
+    → B → A complete; a nested call to a target the same core is already waiting on is `Busy`. An AP marks itself online
+    for calls before it reports `Ready`. The BSP never serves: `run_on(0)` from an AP is `Offline`, `run_on_all` from an
+    AP skips it. `LapicState::send_ipi` added. TSC warp check (`smp/tsc_sync.rs`, like Linux `check_tsc_warp` but
+    lock-free with `fetch_max`): all cores for 5 ms; measured 0 ticks under KVM (x2APIC and xAPIC) and TCG; tolerance 1
+    µs, above it `init` warns and `time::now()` is per-core monotonic only; a 50 ms artificial skew on CPU 1 is detected
+    (test). Boot: "3 APs ready in ~32 ms" (KVM). **SMP-unsafe heap fixed**: `buddy-slab-allocator`'s `ax-kspin`
+    `SpinRaw` locks are no-ops without the `smp` feature; the kernel now enables `ax-kspin/smp` (direct dependency only
+    for the feature, same version), and a compile-time assert (`size_of::<SpinRaw<()>>() > 0`) fails the build without
+    it. Verified: with the feature removed (and the assert disabled), `heap_works_concurrently_on_every_core` failed 3
+    of 3 runs under KVM.
+  - Follow-ups: the BSP does not serve calls; a parked failed AP still runs on the trampoline's GDT if it failed before
+    `per_cpu_init` loaded its own; the heap's `SpinRaw` locks don't disable interrupts, and the serial and `vmm`
+    `spin::Mutex`es don't either (serial printing does), so an interrupt handler that allocates, maps or logs through
+    them on a core holding them would deadlock (no handler does today; `with_local_apic` runs with interrupts off, so it
+    is not affected); `x2apic`'s `enable` unmasks LINT0/1 with vector 0 on every core (pre-existing); the real
+    cross-core rings replace `run_on` on hot paths (2.1–2.2); re-run the warp check on hardware without a shared TSC
+    (and decide whether `now()` needs per-core offsets); 7.1: the `PerCpuSlab`s are packed next to each other in one
+    boot allocation, so their locks share cache lines (false sharing): pad them or move to per-core arenas. 2.1: the
+    `run_on` request line also holds the caller-only `busy`/`poisoned` flags, which the target's scans read along with
+    `seq`; split them off (or drop `run_on` for the rings).
+
+## M2 Per-core runtime
+
+### 2.1 `crates/ring`
+
+- [x] **2.1 `crates/ring`**: bounded lock-free SPSC with cache-line padding and batch push/pop. Tests: host unit,
+  proptest, loom, miri.
+  - Done: `Ring<T, N>` (no_std, no alloc): `N` slots inline as `UnsafeCell<MaybeUninit<T>>`, `N` a power of two
+    (compile-time assert, so the mask is a constant), all `N` slots usable. Free-running `usize` `tail`/`head` (wrap at
+    `usize::MAX`), each alone on a 128-byte-aligned block (x86's spatial prefetcher pulls 128-byte line pairs, so 64
+    would still couple them); the split flag sits in the producer's block, so the slots start at offset 256 and a
+    64-byte message fills exactly one line. `split(&self)` (an atomic flag, once) returns the only `Producer` and
+    `Consumer`: `Send` (if `T` is), not `Clone`, not `Sync` (compile-fail doctests). Each handle keeps its own index and
+    a cached copy of the other side's (Rigtorp-style, but in the handle, so in the owning core's memory, not in the
+    ring). An operation for `k` items loads the other side's index (Acquire) only if the cache shows fewer than
+    `min(k, N)` (so `consume(usize::MAX, ..)` does not reload when the cache covers the ring), at most once per call;
+    publishing is one Release store per call. Batch counts are clamped to `N`, so the slot-range bounds checks fold
+    away. API: `try_push`/`try_pop`, `push_slice` (`T: Copy`, `copy_nonoverlapping` in up to two runs), `push_iter`
+    (takes an item only when it has a slot), `pop_batch(&mut [MaybeUninit<T>])`, `pop_slice` (`T: Copy`),
+    `consume(max, FnMut(T))`. `consume` and `push_iter` publish through a drop guard, so a panicking callback/iterator
+    causes no double drop or loss. `len`/`is_empty`/`is_full`/`capacity` on the ring and on both handles. `const fn
+    new()` (statics) and `init_in_place(&mut MaybeUninit<Self>)` (writes only the indices: no stack copy of the slots).
+    `Drop` drops `head..tail`. Loom: `cfg(loom)` swaps atomics and `UnsafeCell` in `src/sync.rs` (`with`/`with_mut`
+    API on both). Tests: 26 unit tests and 4 proptests (op sequences vs a bounded `VecDeque` at N = 1, 2, 8 and with
+    owned items counting drops; random start index incl. near the wrap), 8 doctests (7 compile-fail), 3 + 9 loom
+    models (exhaustive; external API in `tests/loom.rs`, wrap starts, `pop_batch`, split races, `len` bounds in
+    `src/loom_tests.rs`; ~11 s), 3 two-thread stress tests (2 M items debug, 20 M release, 2 000 under miri), all but
+    proptest under miri with Stacked and Tree Borrows, and the stress tests with 4 scheduler seeds. Mutation check
+    (test-engineer): weakening every Acquire/Release, a second `split`, `len` load order and clamp, off-by-ones, wrap
+    arithmetic, refresh logic and the drop guards are each caught. New `ci` stages: `no-std-build` (`cargo build
+    --target x86_64-unknown-none` for `ci::NO_STD_CRATES`: `spsc-ring`, `timeconv`), `loom` (`--cfg loom` appended to
+    `RUSTFLAGS`, `cargo test --release --tests`, own `target/loom`) and `miri` (three runs, flags appended to
+    `MIRIFLAGS`) for `ci::CONCURRENT_CRATES` (`spsc-ring`). Loom is a `[target.'cfg(loom)'.dependencies]` entry (the
+    library's `sync` module needs it; a dev-dependency is invisible to the library), proptest a dev-dependency (`std`
+    feature only). The package is `spsc-ring` (directory `crates/ring`): the crypto `ring` is in `Cargo.lock` (through
+    xtask's dependencies) and `cargo test -p xtask -p ring` fails as ambiguous.
+  - Follow-ups: 2.2 decides where the N×N rings live (one heap block per receiving core keeps a core's inbound rings
+    together) and the message type; no codegen/throughput benchmark yet (perf-analyst from M4). Carried from 1.3: the
+    `run_on` request line also holds the caller-only `busy`/`poisoned` flags, which the target's scans read along with
+    `seq`; split them off, or drop `run_on` from the hot paths once the rings carry the messages (2.2).
+### 2.2 Ring mesh
+
+- [x] **2.2 Ring mesh**: a ring for every ordered pair of cores (N×N), set up in the kernel. Tests: cross-core
+  ping-pong, all-to-all message count.
+  - Note from 2.1: each core keeps its `Producer`/`Consumer` handles in its own memory (they write their index and
+    cached index on every operation), never in an array shared between cores.
+  - Done: `kernel/src/mesh/` (`spsc-ring` is now a kernel path dependency). `Message` is `repr(C, align(64))`, 64 bytes
+    (`kind: u32`, `flags: u32`, `tag: u64`, `payload: [u64; 6]`; the source is implied by the ring), `Copy`;
+    `RING_CAPACITY` 256, so a ring is 16 640 B and the mesh `N·(N−1)·(256 + 64·256)` B (195 KiB at 4 cores, 64 MiB at
+    64). `mesh::init` runs after `smp::init` in two `run_on_all` steps: (1) each core allocates its own handle set (one
+    128-byte-aligned heap allocation: header, `N−1` producers, `N−1` consumers, `N−1` staged producers) and its
+    inbound block (one LLFree `allocate_order` block on that core, so from its reservation; power-of-two: 64 KiB at
+    4 cores, 1 MiB at 64, 4 MiB for 128–253 cores, 8 MiB up to 256 (`MAX_CPUS`)), builds the rings with
+    `init_in_place`, splits them, keeps the consumers and stages the producers; (2) each core moves the producer for
+    each destination from that destination's staging area into its own set (every set is written only by its owner)
+    and stores the set's address in `PerCPU.mesh`. The hot path reads a never-rewritten `READY` flag (own 128-byte
+    line) and `PerCPU.mesh` with one GS-relative `mov`. `send(dst, msg) -> Result<(), SendError>` (`Full`,
+    `NoSuchCore` for self or ≥ N, `NotReady` before `init`; each hands the message back, `into_inner`);
+    `send_batch(dst, &[Message]) -> Result<usize, BatchError>` (`Ok(0)` for a full ring, `NoSuchCore`/`NotReady`);
+    never a panic. `poll(max, f)` starts at the ring after the last one it took messages from and takes one `consume`
+    batch per ring (one `head` publish), so every non-empty ring is served within `N−1` calls. Producers and consumers
+    are borrowed separately, so a `poll` callback may `send` (replies). `poll` marks its consumers busy in every
+    build: a nested `poll` panics in debug builds and returns 0 in release builds; and while a core is inside `poll`,
+    its `run_on` waits do not serve incoming calls (`mesh::polling_here`, checked in `call::Calls::wait`), so a call
+    can never nest a `poll` (a call chain back to the polling core waits until `poll` returns, i.e. times out). A
+    debug flag (`sending`) catches a `send` from a handler that interrupted a `send`. Tests: 22 `#[test_case]` in
+    `mesh/tests.rs` (layout and block order; topology: one distinct ring per ordered pair, consecutive in the
+    receiver's block, block LLFree-allocated and outside the heap, GS reaches each core's own set, sets share no
+    128-byte block with each other or a ring, each producer feeds exactly its pair's ring; error variants on the BSP
+    and every AP; ping-pong BSP↔AP and AP↔AP; all-to-all with per-pair sequence numbers; backpressure and
+    `send_batch` partial counts; round-robin order, one batch per ring and fairness on every core; replies and
+    forwards from `poll` callbacks, also through full rings; a 130-core-sized order-10 block; a call to a polling core
+    deferred until `poll` returns; two measurements) and `kernel/tests/mesh_reentry.rs` (before `init` every call is
+    refused with `NotReady`; a nested `poll` panics in debug builds and returns 0 in release builds).
+    Measured, CPU 1 ↔ CPU 2 (receiver checks every message): KVM release ping-pong median 90 ns, p99 130 ns, ~208 M
+    msgs/s one-way in batches of 32; KVM debug ~270 ns median, ~76 M msgs/s; TCG ~3.5 µs, ~4 M msgs/s (vCPUs are not
+    pinned under WSL2, so these vary).
+  - Follow-ups: the APs' idle loop (`call::serve`) does not poll the mesh and nothing wakes a sleeping receiver: the
+    reactor (2.3) polls and decides on a wakeup IPI (done in 2.3); the power-of-two inbound block wastes up to half (16
+    KiB of 64 KiB at 4 cores, ~2 MiB of 4 MiB from 128 cores): free the tail frames or split into 2 MiB chunks; handle
+    sets come from the shared heap (core-local only by slab, not NUMA): move to per-core arenas (7.1); an idle
+    `poll` loads every inbound `tail` (`N−1` lines, shared while idle; a summary bitmap could cut that at high core
+    counts); a `run_on` chain from a `poll` callback back to the polling core now times out (and poisons that slot)
+    instead of running: the reactor (2.3) should make cross-core requests asynchronous over the mesh rather than
+    `run_on` (done in 2.3: `reactor::request`); still open from 1.3/2.1: the `run_on` request line holds the caller-only
+    `busy`/`poisoned` flags next to `seq` (`run_on` is now off the message path, so this only costs control calls).
+### 2.3 Reactor
+
+- [x] **2.3 Reactor**: a polling run loop per core and a minimal async executor (no hot-path allocation). Tests: task
+  wake/poll order, cross-core request/response future.
+  - Done: new no_std crate `crates/exec` (in the ci no-std build, loom and miri lists): `Executor<R, TASKS, SLOT>`
+    (pinned; futures stored inline in fixed slots, `spawn` refuses with `Full`/`TooBig` and hands the future back;
+    intrusive FIFO ready queue; a task woken during its own poll runs once more after the others; free list LIFO;
+    `shutdown` drops pending tasks through `&self`, so their `Drop` may wake or spawn), wakers are one `u64` word (core
+    8 bits, slot 16, generation 40; no allocation, `Send + Sync`, a stale generation is a no-op, a slot at the last
+    generation is retired), local wakes touch no atomics, remote wakes go through a lock-free two-level bitmap `Inbox`
+    with a per-slot `fetch_max` generation; `SleepFlag` is the Dekker sleep/doorbell protocol (owner: swap, full fence,
+    re-check; waker: publish, full fence, load, swap: at most one doorbell per announced sleep, none while the owner
+    runs; `publish_fence` + `needs_doorbell_fenced` batch it); `TimerHeap` is an indexed binary min-heap on `(deadline,
+    seq)` (FIFO ties, O(log n) cancel, `next_deadline`). Kernel `kernel/src/reactor/`: one `Reactor` per core (one heap
+    allocation by that core, reached through `PerCPU.reactor`, ≈ 171 KiB at 256 tasks × 512 B, 256 timers, 128 requests
+    in flight); each pass serves `run_on` calls, one mesh batch (64), due timers and at most 64 tasks, then rings the
+    doorbells it owes: sends and remote wakes inside a pass only mark the destination, and the pass ends with one fence
+    and one load of each marked core's sleep flag (`WAKE_VECTOR` 0x31 IPI only to a core that announced a sleep);
+    outside a pass (`run_on` bodies and waits, the BSP outside `block_on`, raw mesh users) each send checks at once.
+    Idle passes poll for 100 µs, then the core sleeps (flush, `cli`, announce, re-check, LAPIC one-shot for the next
+    timer, `sti; hlt`); the one-shot is re-armed unless the deadline, the timer-interrupt count and
+    `LapicState::timer_epoch` (bumped by every arm/disarm/calibration) are unchanged. A source's ring is read only while
+    no reply to it is deferred, at most as many messages as the ring back has room for (at least one) within the
+    deferred queue's room (`mesh::poll_limited`; the sleep re-check uses the same limit, `mesh::has_pending`), so a peer
+    that stops reading stalls only its own traffic and the core sleeps with a 50 µs retry timer. APs enter the loop from
+    `call::serve` after `reactor::init`; the BSP drives its executor in `block_on`. Requests: `request(dst, msg)` is a
+    future (pending table keyed by a generation-tagged `tag`, only a reply from `dst` completes it; reply or
+    `NoHandler`/`NoSuchCore`/`Busy`; every request gets exactly one answer, `FLAG_NO_REPLY` if the handler has no reply;
+    a dropped request keeps its entry, abandoned, until its answer is read, and a late reply is counted and dropped);
+    handlers are a static `kind → fn` table and run inside the mesh poll (unknown one-way kinds are counted);
+    `notify(dst, msg)` sends one-way. Reply room (pair-deadlock fix): requests and `notify` send only while the ring has
+    more than half its slots free (else `Full`), and answers are bounded by the requester's `PENDING` = half a ring of
+    entries, so an answer always fits and two cores can't each wait for the other to read (raw `mesh::send` users are
+    outside this; the deferred queue and read limit cover them). `sleep`, `sleep_until`,
+    `timeout`; `spawn`, `spawn_on` (through `run_on`). `memory::heap_allocator` counts allocations per core under
+    `cfg(test)`. `spsc-ring` gained `Producer::free` and `Consumer::available` (cache-first, like the batch operations).
+    Tests: `crates/exec` 23 unit tests + 2 proptests (executor and timer heap against models), a 4-thread lost-wakeup
+    stress test, 6 loom models (remote wake vs sleep, ≤ 1 doorbell per announce with two wakers, no doorbell while
+    running, stale vs current generation, waker clone/wake/drop across threads, Release-store publishes with one batched
+    fence; preemption bound 2; ci's loom stage 20 s; removing either fence fails them), miri (Stacked + Tree Borrows;
+    stage 23 s), 12 doctests (the `compile_fail` limits and `!Send`/`!Sync`/`!Unpin`); kernel `reactor/tests.rs` 32
+    `#[test_case]` (order, wakes and stale wakers on every core; `spawn_on`; table limits without allocation; requests,
+    errors, timeouts, late and forged replies, replies from the wrong core, a full pending table; all-to-all storms; no
+    allocation on the request path; doorbells, lost-wakeup sweeps across the sleep transition (single sends, batches,
+    remote wakes), one doorbell per batch, none to a busy core; a stalled peer stalls only its own traffic and the core
+    still halts; two cores flooding each other with `notify` still answer each other's requests (fails without the
+    reply room); a `run_on` wait and the end of a busy pass ring the doorbells the pass owes; timers: never early,
+    order, dropped timers, re-arming after an earlier deadline or after another LAPIC arming; measurements; the
+    lost-wakeup sweeps run 6000 hand-offs in release, 1500 in debug) and 3 expected-panic binaries (`block_on` nested,
+    from a task, from inside a mesh poll callback). The kernel test runner prints each test's wall time (`[ok] (x
+    ms)`).
+    Measured (KVM, 4 vCPUs, unpinned under WSL2, so noisy; release): request/response CPU 1 → CPU 2 median 160–170 ns,
+    p99 ~300 ns; 32 tasks pipelining 28.8–30.5 M req/s with per-pass doorbells (26.8–27.0 M with a check per send); raw
+    mesh ping-pong median 90 ns (unchanged from 2.2), one-way ~220 M msgs/s; debug request median ~480 ns, ~5 M req/s;
+    waking a halted AP by a message ~50–55 µs (WSL2 nested-virt IPI-to-halted-vCPU cost); sleep lateness worst ~130–240
+    µs (same cause).
+  - Follow-ups: the BSP joins the reactor for good (today only inside `block_on`); handlers are synchronous fns
+    (async handlers, or spawning per request, when the KV needs I/O); a deferred reply (and a ring skipped for it)
+    retries every 50 µs from the loop instead of on ring space; a `Request` that finds its ring full yields and
+    retries (busy, no backoff); `Sleep` cancels its timer on drop but leaves a stale LAPIC arming to fire (one
+    spurious wake); tests that use the raw mesh detach the reactors (`reactor::detach_mesh`); a remote wake touches
+    three inbox lines plus a `fetch_max` loop (fine for now); `TimerId` generations are `u32` and wrap (a stale
+    cancel after 2^32 reuses of one slot hits the new timer; untested); the `cli` before `announce` is not testable
+    by mutation (it matters only for an IPI in the ~100 ns between the re-check and `hlt`); the inbox's summary
+    ordering is only loom-checkable (x86's locked RMWs hide a weaker ordering); the three-thread loom models do not
+    finish unbounded (bound 2); `read_limit` caps one-way messages by the room back too (a source flooding one-way
+    messages while the ring back is full is read one message per pass).
+
+## M3 PCI and memory for DMA
+
+### 3.1 PCIe
+
+- [x] **3.1 PCIe**: ECAM from ACPI MCFG, device enumeration, BAR sizing and uncached mapping. Tests: the NVMe and
+  virtio-net devices are found under QEMU.
+  Follow-up from 0.4: map device MMIO (BARs, LAPIC) uncached explicitly instead of relying on the firmware MTRRs.
+  - Done: `crates/pci` (package `pci`, kernel dependency `pci_crate`; no_std, no `unsafe`): `ConfigSpace` /
+    `ConfigAccess` traits, `EcamRegion` (MCFG's base is the ECAM address of bus 0 even when the start bus is not 0, as
+    in Linux `pci_mmconfig_alloc`/`pci_dev_base` and FreeBSD `pcie_cfgregopen`: address `base + (bus << 20 | dev << 15
+    | fn << 12)`, window `[base + (start << 20), base + ((end + 1) << 20))`), `ecam_regions` (MCFG entries → regions;
+    bad bus range, misaligned or > 2^52 base, overlap and too many entries are errors), `Header`, BAR decode and
+    sizing (Linux `probe.c`: decode off, all ones, restore, size = lowest writable bit; 64-bit BARs, I/O BARs with
+    hardwired upper bits, reserved types; host bridges keep decode on, as Linux's `mmio_always_on`), the capability
+    walk (stops at pointers below 0x40 and at revisited offsets, so ≤ 48 entries), `MsixCap`, `VirtioCap` (length and
+    BAR checked), `probe`, `walk` (bridges, breadth-first, each bus once), `scan_buses` (brute force) and `probe_all`
+    (walk + probe into a bounded table, `Err(TableFull)` without probing the excess). `memory/vmm.rs`: `map_mmio(phys,
+    len)` in the upper half (256 GiB) of the claimed level-4 entry, PCD | PWT + NX (PAT entry 3; `init` fails unless
+    it is UC), 2 MiB pages for the 2 MiB-aligned middle of large ranges (virtual ≡ physical mod 2 MiB; split and
+    placement are pure functions with a property test), a 4 KiB unmapped gap after each mapping, idempotent for
+    ranges inside an earlier one (64 remembered). The xAPIC register page now goes through it (was the WB
+    physical-memory window). `kernel/src/pci/`: `init` (BSP, before the APs) maps each MCFG window, `probe_all`s it
+    from its first bus into a `'static` table (exact length, ≤ 256 functions, more fails `init`), logs one INFO line
+    per function; `devices()`, `find`, `Device::map_bar` (UC, once per BAR, `&'static Mmio` with bounds-checked
+    accessors and `Mmio::reg::<T>` handles: checked once, then branch-free volatile `read`/`write`), `enable_memory`,
+    `unsafe enable_bus_master` (no IOMMU: every DMA address must be owned memory), read-only `config()` and `unsafe
+    config_raw()` (never move a BAR after `map_bar`). The walk is used because a full scan of q35's 256 buses costs
+    ~67 ms (8192 MMIO exits) against ~0.7 ms; `init` takes ~7 ms under KVM (mapping plus BAR sizing exits). xtask
+    adds to every VM a PCIe root port with `-device nvme,serial=sifr0` behind it (bus 1) on `target/nvme-test.img`
+    (64 MiB, created once by atomic rename, `snapshot=on`) and `virtio-net-pci,disable-legacy=on` on user
+    networking (xtask checks once that QEMU has `-netdev user`, i.e. libslirp); the boot disk has `bootindex=0`, so
+    OVMF no longer tries the NVMe first (single-test VM 2.8–4.7 s → 2.5 s).
+    Tests: `crates/pci` 52 host tests over a fake config space with write masks and RW1C status bits (proptests: BAR
+    layouts against a model with restore checks, arbitrary capability bytes terminate, walk equals scan on random
+    bridge trees, ECAM addresses absolute and distinct; MCFG conversion errors; `probe_all` overflow); kernel
+    `#[test_case]`: 19 in `pci/tests.rs` (NVMe 1b36:0010 class 01.08.02 on bus 1 behind the root port 1b36:000c whose
+    secondary bus matches, 64-bit power-of-two BAR0, CAP/VS through the UC mapping (VS 1.4.0), the same CAP on every
+    core; virtio-net 1af4:1041 class 02.00.00 with caps 1–4 inside memory BARs, `num_queues` 3, VERSION_1; MSI-X inside
+    a BAR; host bridge 8086:29c0 at 00:00.0; BARs aligned and disjoint; re-probe restores registers; a boot snapshot
+    shows `init` left command and BAR registers as assigned; walk = full scan = raw ECAM scan = table, crossing the
+    bridge; a region with start bus 1 reads the real bus 1; `Mmio` bounds at the last byte and `Mmio::reg` handles;
+    ECAM and BAR pages UC, NX, outside the window), 7 MMIO tests in `vmm` (idempotence, 2 MiB/4 KiB split against a
+    model and a 3000-case property test, gaps, halves, overlap, PAT entry 3 UC on every core), the xAPIC page mapping
+    in `lapic`, and expected-panic binaries `mmio_out_of_bounds` and `mmio_unaligned`.
+  - Follow-ups: report upstream that the `acpi` crate's `PciConfigRegions::physical_address` (6.1.1) subtracts the
+    start bus from the MCFG base (wrong for start bus ≠ 0; we don't use it); the physical-memory window still maps
+    MMIO holes below 4 GiB as WB (harmless while nothing accesses them through it, and the MTRRs make them UC; a
+    strict fix unmaps or remaps those ranges); AML `SystemMemory` accesses still use the window (RAM or MMIO is
+    unknown there); prefetchable BARs could be mapped WC; root buses not reachable from an MCFG region's first bus
+    (extra host bridges, `_BBN`) and bridges the firmware left unprogrammed are not enumerated; `update_command` is a
+    non-atomic read-modify-write (driver init only); `MAX_MMIO_MAPPINGS` (64) exhaustion is untested; the MAXPHYADDR
+    bound is the architectural 52 bits, not CPUID 0x80000008.
+### 3.2 DMA memory
+
+- [x] **3.2 DMA memory**: physically contiguous buffers backed by huge pages, giving virtual↔physical addresses, buffer
+  pools per core. Tests: alignment, contiguity, pool exhaustion and reuse.
+  - Done: new no_std crate `crates/pool` (package `dma-pool`; in the ci no-std build, loom and miri lists, no `unsafe`):
+    `SizeClass` (2 KiB `Packet`: a 1514-byte frame + 12-byte virtio-net header; 4 KiB `Block`: an NVMe block, PRP entry
+    or PRP-list page), carving of 2 MiB chunks (buffer `i` at `i · size`, so aligned to its size and never across a
+    page), `BufId` (core 8 bits, class 2, index 22 in a `u32`), the owner's `Local` (LIFO stack of free indices: the
+    most recently freed buffer is the cache-warmest; a fresh chunk is handed out in address order; empty stack →
+    reclaim remote frees → grow one chunk up to the cap → `Exhausted`) and the `Shared` part (remote-free stack, chunk
+    table, per-buffer lifecycle state). Remote frees: a push-only lock-free stack per (owner, class) linked through a
+    per-buffer `u32` array, one Release CAS per free; the owner takes the whole stack with one Acquire swap when its
+    own stack runs dry. No ABA and no tag because the owner is the only consumer (a pop-one reclaim would be ABA-free
+    too; take-all is the cheaper choice). The head is alone on a 128-byte block, the read-only slice headers on the
+    next. Chosen over batching
+    through the mesh: a `Drop` can't fail or wait, a full ring would need this fallback anyway, and partial batches
+    need a flush hook in the reactor; over per-pair SPSC rings: `N²` rings of `cap` slots each. Costs 4 B per buffer.
+    Kernel (`kernel/src/memory/dma/`): `DmaRegion` (power-of-two LLFree block, len rounded to 4 KiB, `RegionAlign`
+    4 KiB or 2 MiB, zeroed, freed on drop, `leak` for device timeouts, `view`/`view_mut`/`ptr_at` for `unsafe trait
+    DmaPod` types, `phys_at`; `ZeroLength`/`TooLarge`/`OutOfMemory`); `dma::alloc(class) -> Result<DmaBuf, DmaError>`
+    (`NotReady`, `Exhausted`, `OutOfMemory` kept apart, per the review checklist, instead of `None`); `DmaBuf` (not
+    `Clone`; virt/phys/len/class/owner/id, byte views, drop returns it to its owner, `into_raw` → (phys, id) and
+    `unsafe from_raw(id)` on any core). Bus-master contract (`dma` module docs): a live handle's memory may only be
+    read by a device; memory a device writes is lent (`into_raw`) or, for a region, touched only through `ptr_at`
+    with volatile access. Remote frees find the owner through a static 128-byte-aligned `[AtomicPtr; MAX_CPUS]`
+    table; the window offset is cached in `CorePools`. Per-core caps 8 chunks per class (16 MiB, 8192 packets / 4096
+    blocks); chunks come from LLFree (`allocate::<Size2MiB>` on the owner core), zeroed once, never returned; `init`
+    carves the first chunk of each class, so the first `alloc` does not zero 2 MiB. `dma::init` (after `smp::init`)
+    builds each core's ~110 KiB metadata block on that core (one zeroed order-5 LLFree block: `Shared`s,
+    `CorePools`, then each array on its own 128-byte block; reached through the new `PerCPU.dma`). Debug builds track
+    each buffer's state (`Free`/`Live`/`Lent`) and panic on a double free, a `from_raw` of an id that is not lent, and
+    re-entry from an interrupt handler (`busy`). `LLFreeFrameAllocator::deallocate_order` is no longer test-only.
+    Tests: `crates/pool` 24 host tests (classes, carving of every slot, id packing, metadata errors, address-order
+    carving, exhaustion without calling `grow`, LIFO, `OutOfChunks` recovery, reclaim before growing, exact reclaim
+    counts, `phys_of`, state transitions, double free panics, 4-thread remote frees, `Shared` head layout, proptest
+    model with live-overlap, carving and count invariants), `tests/stress.rs` (3 freer threads vs an allocating owner,
+    every buffer back once), 3 loom models (concurrent gives vs reclaim; a reclaimed buffer is ordered after the
+    freer's write: fails with the swap or the CAS weakened to Relaxed); kernel `#[test_case]` 24 in
+    `memory/dma/tests.rs` (region order, sizes and
+    2 MiB alignment, contiguity by page-table walk and WB memory type, zeroing of recycled frames, LLFree ownership
+    and free on drop, views, errors, leak; buffers of both classes across two chunks: alignment, no page crossing, one
+    chunk, page-table contiguity, not heap, distinct; LIFO reuse; exhaustion at the cap on the BSP and an AP with no
+    heap allocation, then reuse; every core allocates its own; metadata per core, page-aligned, disjoint, heads apart
+    from `CorePools`; lend/rebuild round trip; remote frees from every core to every owner at once with exact counts;
+    `OutOfMemory` apart from `Exhausted`, a handle dropped on another core, a second `init` refused, `DmaPod`, huge
+    alignment, every frame of a region freed; measurements) and the expected-panic binaries `dma_from_raw_twice`
+    (`NotReady` before `init`; a second `from_raw` panics in debug) and `dma_from_raw_not_lent`. Measured (KVM
+    release, 4 vCPUs): local alloc+free 2.2 ns per pair (2.3 in batches of 256); remote free 29–34 ns per buffer with
+    three cores freeing to each owner at once (17 ns least contended), owner reclaim 1 ns per buffer; debug ~86 ns
+    local, ~115 ns remote.
+  - Follow-ups: chunks are never returned to LLFree (a pool only grows to its cap); no NUMA placement beyond LLFree's
+    per-core reservation; `DmaRegion` wastes up to half its block on non-power-of-two sizes (free the tail frames);
+    remote frees are one CAS each: the reactor already flushes at the end of every pass (doorbells, 2.3), so a
+    freer-side chain batch (link K indices locally, one CAS per chain, flushed at the end of the pass) is a cheap
+    option for 4.3 if measurements call for it; an interrupt
+    handler that drops a buffer is caught only in debug builds; caps are consts (size them from the queue depths in
+    4.3/5.2); the heap-allocator replacement (per-core arenas, the packed `PerCpuSlab` locks) is deferred to 7.1.
+
+## M4 Network and first end-to-end
+
+### 4.1 virtio-net init (single queue)
+
+- [x] **4.1 virtio-net init (single queue)**: feature negotiation, virtqueues, raw frame TX/RX. Tests: ARP reply under
+  QEMU.
+  - Done: new no_std crate `crates/virtio` (package `virtio-core`; in the ci no-std build and miri lists, not loom):
+    `transport` (`CommonCfg` trait, `struct virtio_pci_common_cfg` offsets const-checked against the spec's table,
+    3.1.1 steps: `reset` with a caller deadline, `negotiate` (ACKNOWLEDGE, DRIVER, both feature halves, FEATURES_OK
+    read back), `disable_config_msix`, `queue_size` (min(device, ours) rounded down to a power of two, 0 = missing),
+    `enable_queue` (64-bit addresses low half first, `queue_msix_vector = NO_VECTOR` read back, `queue_enable` last),
+    `driver_ok` (status read back), `read_config` (`config_generation` loop), `notify_offset` (checked against the
+    capability; multiplier 0 allowed); every failure after the reset sets FAILED), `queue` (`RingLayout`: descriptor
+    table, avail, used on its own line, then the driver's slots and free-id stack, all in one zeroed block;
+    `SplitQueue` of single-descriptor buffers: LIFO free ids, `push` without publishing, `publish` = one Release store
+    of `avail.idx` + `SeqCst` fence + `used.flags` check, `pop_used` loads `used.idx` once per batch (Acquire) and
+    validates every entry: `IndexOverrun` past the published count (nothing consumed), `BadId`, `NotOutstanding`,
+    `Unpublished` (a pushed descriptor not yet published: a per-slot flag set by `publish`, not a position window,
+    which an out-of-order device holding one buffer while newer ones cycle would trip), `BadLen` (token returned);
+    `drain_outstanding` after a reset) and `net` (`NetHdr` 12 bytes, feature bits,
+    `SUPPORTED = VERSION_1 | MAC | STATUS`, `REQUIRED = VERSION_1 | MAC`, runt padding to 60, receive length rules).
+    Kernel `kernel/src/drivers/virtio_net/`: `init` (lazy: boot does not wait for the device; ~0.6 ms under KVM)
+    claims the device (`AlreadyClaimed` for a second instance), maps the COMMON/NOTIFY/DEVICE structures (length and
+    BAR bounds checked), clears bus mastering, resets, negotiates, sets up queues 0/1 (256 each) in `DmaRegion`s, reads
+    the MAC (non-zero unicast, else `BadMac`), enables bus mastering (new safe `pci::Device::disable_bus_master` is
+    its counterpart), posts 256 receive buffers, DRIVER_OK, then the first notify. Failures before bus mastering free
+    what they allocated (the device cannot have written it).
+    `QueuePair` (`Send`, not `Sync`): `receive`/`receive_batch` → `RxFrame` (owns its `DmaBuf`, frame at offset 12;
+    refill from the polling core's pool when a quarter of the ring is free or a poll finds nothing), `TxFrame::new`
+    (zeroed header, frame written in place), `send` (pads runts, lends the buffer; `TxFull` hands the frame back),
+    `flush` (one publish and at most one notify per batch, then reclaim), `reclaim_tx`, `tx_free` (room after
+    reclaiming, for a smoltcp `TxToken`), stats (pool shortages counted once per shortage). Device protocol errors
+    → `Device(UsedError)` once, then `Broken`. `Drop` resets the device, clears bus mastering and returns every lent
+    buffer and both rings, or leaks them if the reset does not complete. Distinct `NetError` variants for retry
+    (`TxFull`, `Dma(Exhausted)`), caller bugs (`FrameTooLong`) and device faults.
+    Tests: `crates/virtio` 37 unit tests over a strict fake common configuration that models the status/feature
+    handshake (QEMU's offer → exactly `VERSION_1 | MAC | STATUS`, missing VERSION_1/MAC, FEATURES_OK refused, reset
+    delay and timeout, queue sizes, write order with `queue_enable` last and DRIVER_OK after every queue, sticky MSI-X,
+    DEVICE_NEEDS_RESET after DRIVER_OK, generation retries, notify bounds, header/layout sizes), `tests/queue.rs` 23
+    tests against a simulated device that reads the rings at spec-computed offsets (publish visibility, NO_NOTIFY, full
+    ring, out-of-order and partial completion, LIFO reuse, one `used.idx` load per batch, overrun, bad id, double
+    completion, unpublished completion (also across the index wrap, and a long-held descriptor still believed), bad
+    length, drain, 16-bit index wrap, a proptest model), `tests/stress.rs` 2 tests (driver and device threads, 2 M
+    buffers in release: under miri it catches the `avail.idx` Release or `used.idx` Acquire weakened to Relaxed; the
+    notification store-buffering race: removing `publish`'s `SeqCst` fence or weakening it to `AcqRel` fails under miri
+    within 10 rounds on seeds 0..6; miri runs 40 rounds); kernel `#[test_case]` 19 in `drivers/virtio_net/tests.rs`: ARP
+    request for 10.0.2.2 gets the reply with every field checked (skipping other frames, deadline polling), MAC non-zero
+    unicast and equal to the device configuration across a reset, features exactly `VERSION_1 | MAC | STATUS` with
+    status `0x0F` and link up, queue sizes and a full receive ring, second instance refused until the first is dropped,
+    drop resets (status 0), clears bus mastering and returns every buffer then re-init works, runt padding (a dirtied
+    buffer's tail is zero and the descriptor covers 72 bytes; slirp answers), `FrameTooLong`, `TxFull` with the frame
+    back and recovery after flush, 768 ARP round trips in batches of 32 (both rings wrap, the receive ring stays full),
+    a received frame dropped on another core reaches its owner's remote-free stack, completed transmit buffers return to
+    the pool, refill through an exhausted pool (one shortage counted once) and recovery, an injected used-ring violation
+    breaks the pair until re-init, a frame outliving the device, refill policy (single free descriptor, every quarter in
+    a burst), `tx_free`, and measurements. Measured (KVM release, 4 vCPUs, 4096 60-byte frames in batches of 32):
+    transmit 180–290 ns per frame in the driver (`TxFrame::new`, send, flush) and 475–790 ns per frame device-bound
+    (until QEMU completed them all; 117–127 notifications in 128 flushes); empty receive poll 3 ns; receive 19–21 ns per
+    frame (`receive_batch` with frames waiting, including the refill). 768 ARP round trips needed 1 receive notification
+    and 24 transmit notifications.
+  - Follow-ups: MSI-X interrupts for an idle core (polled only now; ADR 0003); one queue pair per core with `MQ` and
+    the control queue in 4.3 (`QueuePair` is already per-owner; `init` is single-device, single-instance; per-core
+    pairs need a `take_queues()`/return split so every pair is back in `VirtioNet` before its `Drop` resets the
+    device);
+    `EVENT_IDX` and packed rings only if measurements call for them; the notification fence is miri-checked but not
+    loom-modelled (no loom model of the device); `fence(SeqCst)` (mfence) could become a locked RMW (`xchg` of
+    `avail.idx`) if profiling shows it, once the miri fence-mutation test is shown to still catch a weakened one;
+    a device that bus-masters before `init` claims it (firmware-left bus mastering on an unclaimed device) is not
+    stopped (enumeration does not clear it); a failed `init` after bus mastering whose reset times out leaks its
+    rings; `RxFrame` → `TxFrame` reuse of a buffer for echo replies is left to 4.2.
+### 4.2 smoltcp adapter + TCP echo
+
+- [x] **4.2 smoltcp adapter + TCP echo**: E2E over QEMU user networking with hostfwd. Tests: E2E echo.
+  - Done: smoltcp 0.14 in the kernel only (`default-features = false`, `medium-ethernet`, `proto-ipv4`, `socket-tcp`,
+    `socket-tcp-reno`; no `alloc`/`log`; its const configuration stays at the defaults, set by features if ever needed).
+    `kernel/src/net/`: `device::NetDevice` (the smoltcp `Device` over the 4.1 `QueuePair`, owning the `VirtioNet`):
+    `receive` reserves the reply's transmit descriptor first (`tx_free`; `None` otherwise, counted in `rx_held`) and its
+    `RxToken` owns the `RxFrame` (smoltcp reads the frame in the DMA buffer, after the 12-byte header);
+    `TxToken::consume` takes a `TxFrame` from this core's pool, smoltcp writes into it, `send` queues it; one `flush`
+    per pass publishes (one notification at most); a frame with no pool buffer is written to a scratch buffer and
+    dropped (`tx_no_buffer`; tokens cannot fail); a queue-pair error is kept (`error()`) and stops the adapter.
+    Capabilities: Ethernet, MTU 1514, checksums `Both` (software), `max_burst_size` `None` (the 256-buffer receive ring
+    holds more than a 64 KiB window, so smoltcp need not clamp its window). `announce` sends an ARP request for the
+    gateway straight to the device and watches for the reply (slirp learns our MAC from it). `net::Stack`: device,
+    `Interface` (our MAC, 10.0.2.15/24, default route 10.0.2.2, seed from RDRAND with 10 retries or the TSC, `Instant` =
+    TSC clock in µs) and a `SocketSet` over per-core `StackMemory` (8 socket slots, 64 KiB receive and transmit buffer
+    each, 1 MiB; one heap allocation per core on first use, reused by later stacks; a second stack on a core is `Busy`;
+    sockets are removed before the claim is released). `Stack::poll` is one bounded pass: at most 64 frames through
+    `poll_ingress_single`, the `App` (socket handlers) when a frame arrived, the stack is dirty (the app did something,
+    egress sent something, the owner touched the sockets) or a deadline is due, egress (`poll_egress`, at most 64
+    rounds) under the same condition, one flush, then `poll_at` recomputed only if something happened; deadlines are
+    smoltcp's `poll_at` and the app's own `App::poll_at`. Reactor: `reactor::DevicePoll` + `set_device_poll` /
+    `take_device_poll` (a `Box<dyn DevicePoll>` per core; `Occupied`, `InPoll` from inside the device's own poll,
+    `NoDevice`, `NotReady`): polled once per pass, last in the batched part (after the tasks, so what they queue goes
+    out in the same pass), and a core with a device never sleeps (its `sleep` returns at once); cores without one pay
+    one `Cell` load per pass. `net::Served` (stack + app) is the `DevicePoll`. `net::echo`: 6 sockets listening on port
+    7, Nagle and delayed ACK off, keep-alive 15 s, timeout 60 s; per socket and pass a pure `step` (listen again when
+    closed, echo `min(received, room, 16 KiB)`, close in CLOSE-WAIT once drained): `peek_slice` into a bounce buffer,
+    `send_slice` (fits the room), then dequeue exactly what was queued (no byte lost; one bounce copy because smoltcp
+    cannot lend a socket's two buffers at once); a connection with bytes waiting that changes nothing for `STALL` (60 s,
+    as long as the retransmission timeout) is reset (a peer gone with both windows at zero is otherwise kept alive by
+    window probes; a live client that stops reading that long is reset too). `Echo::new` checks for room first and
+    removes what it added if it fails. Socket access is lent, never handed out as `'static`: `App::poll` gets a `&mut
+    SocketSet<'_>` and the owner uses `Stack::with_sockets` / `with_context_and_sockets` (closures over any lifetime) or
+    the read-only `sockets()`, so no `tcp::Socket` borrowing this core's buffers can outlive its stack (the next stack
+    reuses them); the drop removes whatever is left in the set. Errors are distinct: `Busy`, `NoMemory`, `NoSocket`,
+    `Device`, `NoArpReply` (the ARP watch is stopped then), `NoCoreSlot`, `Listen`, `Reactor`. `reactor::block_on` from
+    inside a device poll panics (it could never sleep and, on an AP, spun for ever). The stack counts its passes with
+    input and their time from the pass start to the flush (one TSC read more on those passes only); the echo server
+    prints `echo: report: …` once traffic stopped for 500 ms (the serial port never delays a reply), and the e2e reads
+    it to log the guest's share of a round trip. `main.rs` always runs `echo::serve_forever` on the BSP after `init`:
+    device, stack, echo, announce (waits up to 2 s for the gateway's reply), `set_device_poll`, prints `echo: listening
+    on 10.0.2.15:7`, then `block_on(pending)`. xtask: `QemuOptions::hostfwd` (adds
+    `hostfwd=tcp:127.0.0.1:PORT-10.0.2.15:7` to the existing `-netdev user`), `qemu::Service` (a VM that runs until
+    killed: output collected by reader threads, `wait_for(marker)`, stopped with SIGTERM (SIGKILL after 5 s) and reaped
+    on drop; QEMU runs under `timeout --foreground --kill-after=5 <boot timeout + 300 s>`, so a killed xtask cannot
+    orphan it, and Ctrl-C reaches it through the terminal's process group), `image::build_logged`, and `cargo xtask e2e
+    [--timeout <secs>]` (new): builds the release image, picks a free port (bind 127.0.0.1:0, release; another port if
+    QEMU reports the forward failed, 3 tries), waits for the marker, then from the host: a small echo; 2000 round trips
+    of 32 B; 1 MiB of seeded xorshift bytes written and read at once with the FIN right behind the last byte,
+    byte-exact; 4 waves of 5 connections echoing 64 KiB each at once; a client that sends 128 KiB, checks the first
+    echoed KiB and closes with the rest unread; all 6 server sockets held open at once (fails if a socket leaked); a
+    reconnect after a close. Connections are opened one at a time, each proven by echoing a probe byte (slirp listens
+    with a backlog of 1: connects at once overflowed it and cost 1 s SYN retries); one the guest refused (all sockets
+    busy) is retried for up to 30 s, counted in the log. `ci` gets an `e2e` stage: the release image is built in
+    `kernel-builds`, the stage runs next to the QEMU pool (its own VM, not counted against the pool's slots) and must
+    report its served connections. Command table for CLAUDE.md: `cargo xtask e2e` = "build the release image, boot it
+    with 127.0.0.1:<free port> forwarded to the guest's echo server (10.0.2.15:7), run the host checks; logs RTT and
+    throughput" (option `--timeout <secs>`: wait this long for the marker); `ci` adds the `e2e` stage.
+    Tests: kernel `#[test_case]` 29 in `net/tests.rs` (adapter: capabilities, receive token in place, transmit tokens in
+    place with one flush per batch, exact lengths up to the MTU and nothing queued above it, a full ring refuses tokens
+    and a `TxFull` inside a token only drops and counts, an empty pool drops into scratch, a held frame is not lost, a
+    full-MTU frame both ways; stack: smoltcp resolves the gateway and a connect to closed host port 1 is reset in order
+    (frame tap), announce, a missing ARP reply ends the watch, RX budget per pass, smoltcp's and the app's deadlines
+    drive passes without input, a device fault stops the adapter and a new stack starts clean, memory claims (one per
+    core, `NoMemory` released), sockets run out and come back, an app removing sockets does not break the drop,
+    `remove_socket`, a failed `Echo::new` leaves no listener, passes with input record their time; echo settings,
+    `step`, `stall`, clock and seed, idle pass cost), 7 in `net/echo/tests.rs` (the echo app against smoltcp clients on
+    a simulated wire and fake clock: tiny buffers, bounce-sized chunks, empty connections, more clients than sockets,
+    the `STALL` reaper end to end, a vanished peer, idle and slow readers never reaped), 2 in `reactor/tests.rs`
+    (busy-polling AP next to a sleeping one, `Occupied`/`NoDevice`; the BSP's `block_on` polls the device, `InPoll`);
+    own-entry-point `device_poll_not_ready` and expected-panic `block_on_in_device_poll` (on an AP); xtask unit tests:
+    e2e 8 (free ports, failed-forward detection, percentiles, seeded payloads, the guest report's format, constants
+    shared with the kernel, `open`/`echo_on` against host servers), qemu (hostfwd argument, marker search, a service's
+    kill and reap, `timeout` wrapping: the command ends at its lifetime on its own and when the service stops), ci (e2e
+    build and summary line).
+    Measured (KVM, release guest, debug xtask client, the final `cargo xtask ci` run with every stage in parallel): idle
+    stack pass with the echo app 20 ns (debug 50 ns); E2E small round trip median 173 µs, p99 266 µs (a quiet machine:
+    median ~99 µs, p99 ~254 µs); of that, the guest's own pass (first frame taken to flush) averages 11.6 µs over the
+    run's 4122 passes with input (6.9 µs on the quiet run; the mean includes the bulk passes of up to 64 frames, max 424
+    µs), so slirp and the host stack take the rest (logged, not asserted); 1 MiB echoed in 24 ms under ci load (8.7 ms
+    quiet, ~115 MiB/s each way); an `e2e` run takes ~4.5 s after the build (the marker after ~2.3 s, the checks ~0.5 s,
+    then up to ~1 s for the guest's report after 500 ms idle).
+  - Stack fix (after 0c36558): `cargo xtask run` (debug) double-faulted on the BSP: `serve_forever` reserved 115 KiB of
+    stack in debug (55 KiB release) moving `Stack`/`Echo` (with a 16 KiB bounce buffer and a 1.5 KiB scratch frame
+    inside) by value, on the bootloader's 80 KiB default stack, and `e2e` booted only the release image. Now the large
+    buffers live on the heap (`net::zeroed_array`, allocated zeroed in place), so `Stack` is 1176 B, `Echo` 304 B,
+    `Served<Echo>` 1480 B (kernel test asserts ≤ 2 KiB each); the setup runs in its own `inline(never)` frame
+    (`echo::start`, 13 KiB debug / 4.6 KiB release, released before the reactor loop) and `serve_forever` keeps 328 B
+    (debug) under the loop for ever. `BOOTLOADER_CONFIG.kernel_stack_size` = `AP_STACK_SIZE` (128 KiB): every core has
+    the same stack. `xtask/src/frames.rs` reads every function's prologue (`llvm-objdump` from `llvm-tools-preview`,
+    inline stack probes included) and fails any kernel build (`build`, `run`, `e2e`, `ci`) with a frame over 16 KiB
+    (largest now: 12.4 KiB, the IDT's `Once` init in debug). `cargo xtask e2e` and the `ci` stage boot the debug and the
+    release image at once (debug: RTT median ~170 µs, 1 MiB in ~30 ms, guest pass mean ~66 µs; e2e wall time ~5.7 s,
+    about unchanged in ci). Open: `cargo xtask run` killed by SIGTERM (not Ctrl-C) leaves its QEMU running, now a
+    busy-polling guest at 100% of a host CPU; bind it to the parent's life like `e2e`.
+  - Follow-ups: one queue pair, stack and device poll per core (4.3; `Stack` is already per core and refuses a second
+    one); the slirp/smoltcp half-close interaction: after the peer's FIN, slirp (BSD-derived) sets FIN again on every
+    ACK until its FIN is acknowledged, and smoltcp's acceptability test (RFC 9293, FIN not counted) drops those segments
+    with their ACK field, so data still in flight waits one RTO (1 s; seen in about one of five half-closed 64 KiB
+    echoes before the client was changed to close after the echo); Linux peers send plain ACKs (check with tap in 4.3,
+    report upstream if it shows there); libslirp 4.9.1 aborts QEMU (`soread: Assertion 'buf_len != 0' failed`) when a
+    client stops reading until every buffer between it and the guest is full, so the e2e mid-stream client is bounded to
+    128 KiB and the `STALL` reaper is tested end to end only on the simulated wire (`net/echo/tests.rs`), not over
+    slirp; the e2e's port-retry loop (another port when QEMU cannot bind the one picked) is untested (needs a
+    port-picker hook); measure the worst pass time with a device on every core (4.3); `EVENT_IDX` (4.1) if the transmit
+    notification cost shows in profiles (an instrumented run sent 2457 notifications for 7797 frames: about one per pass
+    that sent); RX budget, egress rounds and socket counts are consts (size with 4.5/4.6 benchmarks); the echo bounce
+    copy (16 KiB per socket per pass) goes away with in-place parsing in 4.5; the BSP busy-polls forever in the normal
+    boot (fine for a dedicated VM, ADR 0003; MSI-X for idle cores is a 4.1 follow-up); `NetDevice` keeps the first
+    queue-pair error but nothing restarts the device yet.

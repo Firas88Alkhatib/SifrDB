@@ -8,35 +8,40 @@ Phase 1 is a Redis-compatible key-value store; Phase 2 is relational SQL. Archit
 [docs/architecture.md](docs/architecture.md).
 Decisions: [docs/decisions/](docs/decisions/). Progress and next task: [docs/roadmap.md](docs/roadmap.md).
 
-Status: the boot CPU comes up (UEFI, serial, ACPI/MADT, CPU map, LLFree frames, per-CPU slab heap, GDT/IDT/LAPIC, GS
-per-CPU data, TSC clock and LAPIC timer), then starts every AP (INIT-SIPI-SIPI trampoline, guarded stacks) and runs
-the same per-core init on each (core-ready barrier, `smp::run_on` cross-core calls, TSC warp check). M0 (workspace,
-xtask, test harness, `cargo xtask ci`), M1 (1.1–1.3), 2.1 (`crates/ring`) and 2.2 (ring mesh, `kernel/src/mesh/`:
-`send`/`send_batch`/`poll` between cores) and 2.3 (per-core reactor, `kernel/src/reactor/`: run loop, `spawn`,
-`request`/`notify`, `sleep`/`timeout`) are done (M2 complete), and 3.1 (PCIe: ECAM from MCFG, bridge walk, BARs mapped
-uncached via `vmm::map_mmio`, `kernel/src/pci/`) and 3.2 (DMA memory, `kernel/src/memory/dma/`: `DmaRegion`, per-core
-`DmaBuf` pools with lock-free remote free) are done (M3 complete), and 4.1 (polled virtio-net, one queue pair, split
-ring, raw frames, `kernel/src/drivers/virtio_net/`) and 4.2 (smoltcp per core over it, TCP echo on port 7,
-`kernel/src/net/`, reactor device-poll hook, `cargo xtask e2e`); next: roadmap 4.3.
+Status: M0–M3 and 4.1–4.2 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA pools, polled virtio-net,
+smoltcp TCP echo with `cargo xtask e2e`); next: roadmap 4.3. Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work
 
 Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code and **every needed test**.
 
 ### Task loop
-1. Take the next unchecked task in [docs/roadmap.md](docs/roadmap.md). Restate its scope and acceptance criteria. Use
-   `spec-researcher` first when the task touches hardware or a protocol. List any new crate and why.
-2. `kernel-implementer`: tests first, then the code; iterates with `cargo xtask check`, ends with `cargo xtask ci`.
-3. In parallel: `test-engineer` (tests from the acceptance criteria and the spec, edge cases and races, a mutation
-   check that each important test can fail; test code only) and `code-reviewer` (the implementation). Code bugs and
-   review blockers go back to step 2 in one fix round; weak or missing tests to `test-engineer`. Small fixes get the
-   orchestrator's own check instead of a second full review. A finding of a new, recurring kind is added to
-   [docs/review-checklist.md](docs/review-checklist.md).
-4. `cargo xtask ci` must exit 0 (the orchestrator runs it before the commit). `validator` only when the task touches
-   timing, SMP or concurrency (repeated runs, TCG). After 3 failed fix attempts, stop and ask the author.
+Each task gets a **tier** in its plan, by risk:
+- **High**: `unsafe`, lock-free code, drivers, SMP, memory layout. Full loop below.
+- **Medium**: host-crate logic with proptest/fuzz (e.g. RESP, shard routing). Step 3 is one `code-reviewer` that also
+  lists missing tests; the implementer writes them in the fix round. No `test-engineer`.
+- **Low**: tooling, docs, xtask options. The implementer (or the orchestrator for a few lines) and the orchestrator's
+  own check; no reviewer.
+
+1. Take the next unchecked task in [docs/roadmap.md](docs/roadmap.md) (follow-ups naming it: grep
+   [docs/history.md](docs/history.md)). Restate its scope, acceptance criteria and tier. Use `spec-researcher` first
+   when the task touches hardware or a protocol. List any new crate and why.
+2. `kernel-implementer`: tests first, then the code; iterates with `cargo xtask check` and the stages its change
+   touches; never the full `ci`.
+3. In parallel (high tier): `test-engineer` (criteria coverage, edge cases, races, at most 8 mutation checks; test code
+   only) and `code-reviewer`. Code bugs and review blockers go back to step 2 in one fix round; weak or missing tests
+   to `test-engineer`. Small fixes get the orchestrator's own check instead of a second review. A finding of a new,
+   recurring kind is added to [docs/review-checklist.md](docs/review-checklist.md).
+4. The orchestrator runs `cargo xtask ci` once, before the commit; it must exit 0 (loom/miri run only for changed
+   crates; `ci --full` at the end of every milestone and whenever unsure). `validator` only for timing, SMP or
+   concurrency (repeated runs, TCG). After 3 failed fix attempts, stop and ask the author.
 5. `perf-analyst` for tasks that touch the hot path (M4 on).
-6. One commit for the task, directly on `main`, with the roadmap box ticked. Report to the author, then **wait for
-   the go-ahead** before starting the next task.
+6. One commit for the task, directly on `main`, with the roadmap box ticked and the task's notes (design, numbers,
+   follow-ups) added to [docs/history.md](docs/history.md); the roadmap line links to them. Report to the author, then
+   **wait for the go-ahead** before starting the next task.
+
+Agent reports stay short (implementer and test-engineer under 300 words, reviewer under 500, file:line, no restating
+the brief); briefs to agents point to files instead of pasting them.
 
 ### Rules
 - Refactoring existing code is allowed, inside a task.
@@ -74,7 +79,9 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
 `cargo xtask` ([ADR 0008](docs/decisions/0008-build-tooling-xtask.md)); `build`, `run`, `test`, `qemu-test`, `check`,
 `e2e` and `ci` exist, `bench` and `fuzz` arrive with their milestones. Options: `--release` (optimized build) and
 `--features <list>` (kernel cargo features) for `build`/`run`/`qemu-test`; `--timeout <secs>` for `qemu-test`, `check`
-and `ci` (per QEMU test run, default 120); `--no-x2apic` for `run`/`qemu-test` hides x2APIC (tests the xAPIC path);
+and `ci` (per QEMU test run, default 120); `--full` for `ci` runs loom and miri for every crate (default: only crates
+under `crates/` with uncommitted changes, or all when the toolchain, lockfile, workspace manifest or `ci` code
+changed); `--no-x2apic` for `run`/`qemu-test` hides x2APIC (tests the xAPIC path);
 `--hostfwd <port>` for `run` forwards host 127.0.0.1:<port> to the guest's echo server (10.0.2.15:7; try
 `nc 127.0.0.1 <port>`);
 `--filter <substring>` for `qemu-test`/`check` runs only kernel tests whose name contains it (passed to the kernel
@@ -96,7 +103,7 @@ exits 0. While iterating use `cargo xtask check` (seconds).
 | `cargo xtask e2e` | end-to-end tests: boots the debug and release images with a hostfwd port to the guest's echo server (port 7), waits for its serial marker, checks echoes from the host (small, 1 MiB byte-exact, more clients than sockets, abandoned stream) and logs RTT/throughput; later redis-cli and crash/restart |
 | `cargo xtask bench` | benchmarks against `bench/baseline.json` |
 | `cargo xtask fuzz` | cargo-fuzz targets |
-| `cargo xtask ci` | the gate: fmt check, clippy `-D warnings` (one run per package), host tests, `x86_64-unknown-none` build of the no_std crates, loom and miri (Stacked + Tree Borrows, many seeds) for the lock-free crates, QEMU tests (debug, `--release`, debug with `--no-x2apic`, and a filtered run whose counts must add up), harness self-test (must fail), e2e; every unfiltered run must report its test counts with 0 filtered out; independent stages run in parallel (loom/miri alongside, then a pool of QEMU runs; ~20 s warm); every stage runs, then a summary table with wall time; exit 1 if any failed |
+| `cargo xtask ci` | the gate: fmt check, clippy `-D warnings` (one run per package), host tests, `x86_64-unknown-none` build of the no_std crates, loom and miri (Stacked + Tree Borrows, many seeds) for the changed lock-free crates (all with `--full`; a skipped stage shows as `skip` with its reason), QEMU tests (debug, `--release`, debug with `--no-x2apic`, and a filtered run whose counts must add up), harness self-test (must fail), e2e; every unfiltered run must report its test counts with 0 filtered out; independent stages run in parallel (loom/miri alongside, then a pool of QEMU runs; ~20 s warm); every stage runs, then a summary table with wall time; exit 1 if any failed |
 
 ## Code style
 

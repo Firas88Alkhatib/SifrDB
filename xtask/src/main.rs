@@ -1,5 +1,6 @@
 //! Host-side build driver for SifrDB (ADR 0008). Invoked as `cargo xtask <command>`.
 
+mod changes;
 mod ci;
 mod e2e;
 mod frames;
@@ -42,6 +43,8 @@ options:
   --timeout <secs>    qemu-test, check, ci: kill a QEMU test run after this many seconds (default 120); e2e: wait
                       this long for the echo server to come up
   --no-x2apic         run, qemu-test: hide x2APIC from the guest CPU (the kernel then uses xAPIC MMIO)
+  --full              ci: run loom and miri for every crate (default: only for the crates under crates/ with
+                      uncommitted changes, or all when the toolchain, lockfile, workspace manifest or ci code changed)
   --hostfwd <port>    run: forward 127.0.0.1:<port> on the host to the guest's TCP echo server (10.0.2.15:7), e.g.
                       `cargo xtask run --hostfwd 5555`, then `nc 127.0.0.1 5555` and type a line
   --filter <substr>   qemu-test, check: run only the kernel tests whose full name contains <substr> (e.g.
@@ -76,7 +79,7 @@ enum Command {
     QemuTest(BuildOptions, QemuOptions, Option<String>, Duration),
     Check(Option<String>, Duration),
     E2e(Duration),
-    Ci(Duration),
+    Ci(Duration, bool),
     Help,
 }
 
@@ -119,7 +122,7 @@ fn execute(command: Command) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Check(filter, timeout) => Ok(exit_code(ci::check_gate(filter.as_deref(), timeout, sched::jobs()?))),
-        Command::Ci(timeout) => Ok(exit_code(ci::run(timeout, sched::jobs()?))),
+        Command::Ci(timeout, full) => Ok(exit_code(ci::run(timeout, full, sched::jobs()?))),
         Command::Help => {
             println!("{USAGE}");
             Ok(ExitCode::SUCCESS)
@@ -139,6 +142,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
     let mut timeout = None;
     let mut qemu_opts = QemuOptions::default();
     let mut filter = None;
+    let mut full = false;
     let mut given = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -156,6 +160,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
                 timeout = Some(Duration::from_secs(secs));
             }
             "--no-x2apic" => qemu_opts.no_x2apic = true,
+            "--full" => full = true,
             "--hostfwd" => {
                 let value = args.next().ok_or_else(|| format!("`--hostfwd` needs a port\n\n{USAGE}"))?;
                 let port: u16 = value
@@ -184,7 +189,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
             &["--release", "--features", "--timeout", "--no-x2apic", "--filter"],
         ),
         "check" => (Command::Check(filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout", "--filter"]),
-        "ci" => (Command::Ci(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout"]),
+        "ci" => (Command::Ci(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT), full), &["--timeout", "--full"]),
         "e2e" => (Command::E2e(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout"]),
         "help" | "-h" | "--help" => (Command::Help, &[]),
         other => return Err(format!("unknown command `{other}`\n\n{USAGE}").into()),
@@ -227,7 +232,9 @@ mod tests {
             Command::QemuTest(DEBUG, QemuOptions::default(), None, DEFAULT_TEST_TIMEOUT)
         );
         assert_eq!(parse("check").unwrap(), Command::Check(None, DEFAULT_TEST_TIMEOUT));
-        assert_eq!(parse("ci").unwrap(), Command::Ci(DEFAULT_TEST_TIMEOUT));
+        assert_eq!(parse("ci").unwrap(), Command::Ci(DEFAULT_TEST_TIMEOUT, false));
+        assert_eq!(parse("ci --full").unwrap(), Command::Ci(DEFAULT_TEST_TIMEOUT, true));
+        assert!(parse("check --full").unwrap_err().contains("`--full` does not apply to `check`"));
         assert_eq!(parse("e2e").unwrap(), Command::E2e(DEFAULT_TEST_TIMEOUT));
         assert_eq!(parse("e2e --timeout 30").unwrap(), Command::E2e(Duration::from_secs(30)));
         assert!(parse("e2e --release").unwrap_err().contains("`--release` does not apply to `e2e`"));
@@ -253,7 +260,7 @@ mod tests {
             parse("qemu-test --no-x2apic").unwrap(),
             Command::QemuTest(DEBUG, no_x2apic, None, DEFAULT_TEST_TIMEOUT)
         );
-        assert_eq!(parse("ci --timeout 9").unwrap(), Command::Ci(Duration::from_secs(9)));
+        assert_eq!(parse("ci --timeout 9").unwrap(), Command::Ci(Duration::from_secs(9), false));
     }
 
     #[test]

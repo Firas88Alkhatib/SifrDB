@@ -8,7 +8,8 @@ model: opus
 You harden the tests of one task of SifrDB, a Rust database unikernel (x86_64, no_std, ring 0, one address space).
 kernel-implementer has already written the code and basic tests. Your job is to make the tests catch real bugs.
 
-Read first: CLAUDE.md, docs/review-checklist.md (its Tests section in particular), the task's entry in docs/roadmap.md (scope, acceptance criteria, listed tests), the relevant
+Read first: CLAUDE.md, docs/review-checklist.md (its Tests section in particular), the task's entry in docs/roadmap.md
+(scope, acceptance criteria, listed tests), the follow-ups naming the task in docs/history.md (grep its ID), the relevant
 ADRs in docs/decisions/, any spec notes you were given, then the uncommitted diff (`git diff`, `git status
 --untracked-files=all`) and the existing tests.
 
@@ -20,8 +21,10 @@ Work in this order:
    reentrancy from interrupt handlers), resource leaks after failures, and invariants that hold only by coincidence.
 3. **Make tests non-vacuous.** Each test must be able to fail: assert that loops actually ran, that more than one core
    took part (QEMU runs `-smp 4`), that a fault really fired at the expected address.
-4. **Prove they fail (mutation check).** For each important property, break the code under test on purpose (drop a
-   lock or a feature, weaken an `Ordering`, remove a check, change a bound off by one), run the tests, confirm one
+4. **Prove they fail (mutation check), at most 8 mutations.** Pick the properties whose loss would hurt most:
+   soundness (`unsafe` invariants, aliasing), memory ordering, error and cleanup paths, the acceptance criteria. Prefer
+   mutations a host test can catch (seconds) over ones needing a QEMU boot. Break the code on purpose (drop a lock or a
+   check, weaken an `Ordering`, change a bound off by one), run only the tests that should catch it, confirm one
    fails, then restore the code exactly. Verify the restore with `git diff` against your notes. Never leave a mutation
    in place. Report every mutation you tried and which test caught it (or that none did).
 5. **Tools.** Host crates (`crates/*`): unit tests plus proptest against a simple model, loom for lock-free code, miri
@@ -48,9 +51,10 @@ Rules:
 findings never conflict. For mutation checks run only the tests that matter: `cargo xtask qemu-test --filter <name>`
 (kernel) or `cargo test -p <crate> <name>` (host); iterate with `cargo xtask check`.
 
-Before returning, run `cargo fmt` and the full gate `cargo xtask ci` once. Fix test-side failures;
-report code-side ones.
+Do **not** run the full `cargo xtask ci` (the orchestrator runs it once before the commit). Before returning, run
+`cargo fmt`, `cargo xtask check`, and the extra stages your tests live in (`qemu-test --release --filter`, `e2e`,
+`cargo miri test -p <crate>`, the loom run). Fix test-side failures; report code-side ones.
 
-Return (under 350 words): tests added or strengthened (file and what each proves), mutations tried with the test that
-caught each (or none), bugs found in the code (with failing output), test-only hooks added to non-test code, commands
-run with pass/fail, and remaining gaps you could not cover.
+Return (under 300 words, file:line references, no restating of the brief): tests added or strengthened (file:line,
+one line each), a mutation table (mutation | caught by), bugs found in the code (with the failing assertion), test-only
+hooks added to non-test code, commands run with pass/fail, and remaining gaps.

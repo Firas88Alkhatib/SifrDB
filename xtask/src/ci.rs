@@ -28,7 +28,7 @@ use std::{
 };
 
 use crate::{
-    BuildOptions, Profile, Result, e2e, image,
+    BuildOptions, Profile, Result, changes, e2e, image,
     output::{self, Log},
     qemu::QemuOptions,
     qemu_test::{self, Job},
@@ -223,6 +223,8 @@ struct StageReport {
     name: &'static str,
     result: StageResult,
     elapsed: Duration,
+    /// Set when the stage did not run because nothing it checks changed (`changes::Scope`): the reason.
+    skipped: Option<String>,
 }
 
 /// Collects stage results from any thread, and hands them back in the declared stage order.
@@ -240,7 +242,16 @@ impl Board {
         let i = self.stages.iter().position(|&s| s == stage).expect("recorded a stage that is not on the board");
         let mut reports = self.reports.lock().unwrap_or_else(|p| p.into_inner());
         assert!(reports[i].is_none(), "stage {} recorded twice", stage.name());
-        reports[i] = Some(StageReport { name: stage.name(), result, elapsed });
+        reports[i] = Some(StageReport { name: stage.name(), result, elapsed, skipped: None });
+    }
+
+    /// Records `stage` as skipped (passed without running) with the reason, which the summary prints.
+    fn skip(&self, stage: Stage, reason: String) {
+        let i = self.stages.iter().position(|&s| s == stage).expect("skipped a stage that is not on the board");
+        let mut reports = self.reports.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(reports[i].is_none(), "stage {} recorded twice", stage.name());
+        reports[i] =
+            Some(StageReport { name: stage.name(), result: Ok(()), elapsed: Duration::ZERO, skipped: Some(reason) });
     }
 
     /// Every stage's report in declared order; a stage that never recorded (a bug, or a panicked thread) fails.
@@ -254,6 +265,7 @@ impl Board {
                     name: stage.name(),
                     result: Err("did not run".to_owned()),
                     elapsed: Duration::ZERO,
+                    skipped: None,
                 })
             })
             .collect()
@@ -366,20 +378,43 @@ fn captured(board: &Board, stage: Stage, f: impl FnOnce(&Log) -> StageResult, pr
 
 /// `cargo xtask ci`: every stage (see the module docs), then the summary. Returns whether all stages passed. `jobs` is
 /// the CPU budget (`sched::jobs`).
-pub fn run(timeout: Duration, jobs: usize) -> bool {
+pub fn run(timeout: Duration, full: bool, jobs: usize) -> bool {
     let start = Instant::now();
     let board = Board::new(&CI_STAGES);
     // Looked up once; if it fails, the stages that need it fail with the reason.
     let members = workspace::members().map_err(|e| e.to_string());
     remove_stale_logs();
-    println!("xtask: loom and miri run in the background from the start (logs in {})", logs_dir().display());
+    let root = crate::workspace_root();
+    let scope = changes::scope(&root, full);
+    let (loom_crates, miri_crates) = match &members {
+        Ok(m) => {
+            (scope.select(&crate_dirs(CONCURRENT_CRATES, m, &root)), scope.select(&crate_dirs(MIRI_CRATES, m, &root)))
+        }
+        // Unknown members: run everything, so nothing is skipped by mistake.
+        Err(_) => (CONCURRENT_CRATES.to_vec(), MIRI_CRATES.to_vec()),
+    };
+    println!(
+        "xtask: loom and miri: {}; loom: {}, miri: {} (logs in {})",
+        scope.describe(),
+        list_or_none(&loom_crates),
+        list_or_none(&miri_crates),
+        logs_dir().display()
+    );
 
     // loom and miri have their own target directories, so they don't wait for the main one's lock; they print once
     // the terminal stages are done.
     let terminal_done = Latch::default();
     thread::scope(|s| {
-        s.spawn(|| captured(&board, Stage::Loom, loom_stage, &terminal_done));
-        s.spawn(|| captured(&board, Stage::Miri, miri_stage, &terminal_done));
+        let (scope, loom_crates, miri_crates) = (&scope, &loom_crates, &miri_crates);
+        let (shared, terminal) = (&board, &terminal_done);
+        s.spawn(move || match loom_crates.is_empty() {
+            true => shared.skip(Stage::Loom, format!("no loom crate changed ({})", scope.describe())),
+            false => captured(shared, Stage::Loom, |log| loom_stage(log, loom_crates), terminal),
+        });
+        s.spawn(move || match miri_crates.is_empty() {
+            true => shared.skip(Stage::Miri, format!("no miri crate changed ({})", scope.describe())),
+            false => captured(shared, Stage::Miri, |log| miri_stage(log, miri_crates), terminal),
+        });
         {
             // Opens the latch even if a stage panics, so the background threads can't wait forever.
             let _open = terminal_done.opener();
@@ -405,6 +440,29 @@ pub fn run(timeout: Duration, jobs: usize) -> bool {
     let reports = board.into_reports();
     print!("\n{}", format_summary("ci", &reports, start.elapsed()));
     reports.iter().all(|r| r.result.is_ok())
+}
+
+/// `names` with their workspace-relative directories (`crates/ring` for `spsc-ring`); a name that is not a member keeps
+/// an empty directory, which no change selects (`changes::Scope::Full` still selects it).
+fn crate_dirs<'a>(names: &[&'a str], members: &Members, root: &Path) -> Vec<(&'a str, String)> {
+    names
+        .iter()
+        .map(|&name| {
+            let dir = members
+                .host
+                .iter()
+                .find(|p| p.name == name)
+                .and_then(|p| {
+                    p.manifest_path.parent()?.strip_prefix(root).ok().map(|d| d.to_string_lossy().replace('\\', "/"))
+                })
+                .unwrap_or_default();
+            (name, dir)
+        })
+        .collect()
+}
+
+fn list_or_none(crates: &[&str]) -> String {
+    if crates.is_empty() { "none".to_owned() } else { crates.join(", ") }
 }
 
 fn vm_slots(jobs: usize) -> usize {
@@ -641,19 +699,19 @@ fn no_std_build(crates: &[&str]) -> CargoRun {
     CargoRun { args, env: Vec::new() }
 }
 
-fn loom_stage(log: &Log) -> StageResult {
-    let run = loom_run(CONCURRENT_CRATES, &target_dir().join("loom"), env_var("RUSTFLAGS").as_deref());
+fn loom_stage(log: &Log, crates: &[&str]) -> StageResult {
+    let run = loom_run(crates, &target_dir().join("loom"), env_var("RUSTFLAGS").as_deref());
     check(run.run(log), "a loom test failed")
 }
 
 /// The miri runs, concurrently, each into its own log (`miri-<n>.log`); then their logs go into the stage's log, in run
 /// order.
-fn miri_stage(log: &Log) -> StageResult {
+fn miri_stage(log: &Log, crates: &[&str]) -> StageResult {
     // Builds miri's sysroot (`~/.cache/miri`) once, before the concurrent runs, so a cold cache is never built by three
     // processes at once.
     let setup = CargoRun { args: vec!["miri".to_owned(), "setup".to_owned()], env: Vec::new() };
     check(setup.run(log), "`cargo miri setup` failed")?;
-    let runs = miri_runs(MIRI_CRATES, env_var("MIRIFLAGS").as_deref(), &target_dir());
+    let runs = miri_runs(crates, env_var("MIRIFLAGS").as_deref(), &target_dir());
     debug_assert_eq!(runs.len(), MIRI_RUNS);
     let results = sched::parallel_map(&runs, runs.len(), |i, run| {
         let sub =
@@ -803,12 +861,18 @@ fn format_summary(gate: &str, reports: &[StageReport], total: Duration) -> Strin
     // `write!` to a `String` cannot fail.
     let _ = writeln!(out, "  {:<width$}  {:<6}  {:>7}", "stage", "result", "seconds");
     for r in reports {
-        let result = if r.result.is_ok() { "ok" } else { "FAILED" };
+        let result = match (&r.result, &r.skipped) {
+            (Err(_), _) => "FAILED",
+            (Ok(()), Some(_)) => "skip",
+            (Ok(()), None) => "ok",
+        };
         let _ = writeln!(out, "  {:<width$}  {result:<6}  {:>7.1}", r.name, r.elapsed.as_secs_f64());
     }
     for r in reports {
         if let Err(reason) = &r.result {
             let _ = writeln!(out, "  {}: {reason}", r.name);
+        } else if let Some(reason) = &r.skipped {
+            let _ = writeln!(out, "  {}: skipped: {reason} (`cargo xtask ci --full` runs it)", r.name);
         }
     }
     let failed = reports.iter().filter(|r| r.result.is_err()).count();
@@ -945,11 +1009,12 @@ mod tests {
     #[test]
     fn summary_lists_every_stage_and_the_failure_reasons() {
         let reports = [
-            StageReport { name: "fmt", result: Ok(()), elapsed: Duration::from_millis(300) },
+            StageReport { name: "fmt", result: Ok(()), elapsed: Duration::from_millis(300), skipped: None },
             StageReport {
                 name: "qemu-tests-release",
                 result: Err("a kernel test executable did not report success".to_owned()),
                 elapsed: Duration::from_secs(12),
+                skipped: None,
             },
         ];
         assert_eq!(

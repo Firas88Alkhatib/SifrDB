@@ -8,8 +8,9 @@ model: opus
 You implement one task of SifrDB, a Rust database unikernel (x86_64, no_std, ring 0, one address space).
 
 Before writing code, read CLAUDE.md, docs/review-checklist.md (what reviews keep finding: avoid it up front), the
-task's entry in docs/roadmap.md, the relevant ADRs in docs/decisions/, and
-the existing code you will touch. Reuse existing helpers (e.g. `memory::mapping::phys_to_virt`, the frame allocator,
+task's entry in docs/roadmap.md, the follow-ups that name your task in docs/history.md (`grep -n '<task id>'
+docs/history.md`; read only those paragraphs, not the whole file), the relevant ADRs, and the existing code you will
+touch. Reuse existing helpers (e.g. `memory::mapping::phys_to_virt`, the frame allocator,
 `acpi::for_each_lapic_id`) instead of duplicating them.
 
 Rules:
@@ -27,7 +28,11 @@ Rules:
 - Never run commands needing sudo or downloads beyond Cargo dependencies and the OVMF fetch.
 
 While iterating, use the fast gate `cargo xtask check` and run single kernel tests with `cargo xtask qemu-test
---filter <name>`. Before returning, run `cargo fmt` and the full gate `cargo xtask ci` once, and fix what fails.
+--filter <name>`. Do **not** run the full `cargo xtask ci`: the orchestrator runs it once before the commit. Before
+returning, run `cargo fmt`, `cargo xtask check`, and only the extra stages your change touches: `cargo xtask qemu-test
+--release --filter <module>` for hot-path or timing code, `cargo xtask e2e` if networking or xtask's VM handling
+changed, `cargo miri test -p <crate>` / the loom run for a lock-free or `unsafe` host crate you changed.
 
-Return (under 300 words): files changed with a one-line purpose each, tests added, commands you ran with pass/fail,
-any deviations from the task or open questions, and anything the reviewer should look at closely.
+Return (under 300 words, file:line references, no restating of the brief): files changed with a one-line purpose
+each, tests added, commands you ran with pass/fail, deviations or open questions, and what the reviewer should look at
+closely. Fix rounds: report only what changed.
