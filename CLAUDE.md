@@ -8,8 +8,8 @@ Phase 1 is a Redis-compatible key-value store; Phase 2 is relational SQL. Archit
 [docs/architecture.md](docs/architecture.md).
 Decisions: [docs/decisions/](docs/decisions/). Progress and next task: [docs/roadmap.md](docs/roadmap.md).
 
-Status: M0–M3 and 4.1–4.2 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA pools, polled virtio-net,
-smoltcp TCP echo with `cargo xtask e2e`); next: roadmap 4.3. Per-task details: [docs/history.md](docs/history.md).
+Status: M0–M3 and 4.1, 4.2, 4.4 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA pools, polled
+virtio-net, smoltcp TCP echo with `cargo xtask e2e`, `crates/resp`); next: roadmap 4.5 (4.3 multiqueue moved after it). Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work
 
@@ -62,7 +62,7 @@ the brief); briefs to agents point to files instead of pasting them.
   messages) and `exec` (the per-core executor core: inline task slots, wakers, remote-wake inbox, sleep/doorbell
   handshake, timer heap) and `pci` (config-space logic: header, BAR sizing, capabilities, ECAM addressing, bridge
   walk) and `pool` (package `dma-pool`: DMA buffer pool logic, size classes, chunk carving, remote-free stack) and `virtio` (package `virtio-core`: virtio-pci init steps, split
-  virtqueue, net header); loom models under `--cfg loom`). The kernel is a library
+  virtqueue, net header) and `resp` (zero-copy RESP2/RESP3 request parser and reply encoder); loom models under `--cfg loom`). The kernel is a library
   (`kernel/src/lib.rs`, crate `sifrdb_kernel`: all modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
   (`kernel/src/main.rs`). Kernel tests: `#[test_case]` unit tests inside the module they test (run by the lib's test
   binary); expected-panic and other own-entry-point tests in `kernel/tests/*.rs` with `harness = false`. Panic

@@ -608,3 +608,72 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     copy (16 KiB per socket per pass) goes away with in-place parsing in 4.5; the BSP busy-polls forever in the normal
     boot (fine for a dedicated VM, ADR 0003; MSI-X for idle cores is a 4.1 follow-up); `NetDevice` keeps the first
     queue-pair error but nothing restarts the device yet.
+
+### 4.4 `crates/resp`
+
+- [x] **4.4 `crates/resp`**: zero-copy RESP2/RESP3 parser and encoder. Tests: host unit, proptest round-trip, fuzz
+  target (deferred to `cargo xtask fuzz`).
+  - Done: new no_std crate `crates/resp` (package `resp`; no dependencies, no `unsafe`; in the ci no-std build list, not
+    loom/miri). Parser: `parse(input, &Limits, scratch, argv: &mut [Arg]) -> Result<Parsed, ProtoError>` (`Parsed` is
+    three words), stateless and restartable: `Incomplete { min_len }` (nothing consumed; the request needs at least
+    `min_len` bytes, e.g. the whole frame once a `$len` header is in, so a large bulk string is parsed once, not once
+    per segment), `Command { argc, consumed }` (arguments in `argv[..argc]`), `Empty { consumed }` (`*0`, `*-1`, blank
+    inline lines). Every decision depends only on the bytes up to it, so a prefix gives `Incomplete` or the whole
+    input's result. `Arg`: a byte range of the input or (top bit) of the scratch buffer, read with `Arg::get(input,
+    scratch)`; offsets rather than slices so the caller reuses one array (1024 for MSET/DEL) across requests with no
+    per-call memset (an array of slices would tie it to one request's scratch borrow, and a by-value `[&[u8]; 1024]` was
+    a 16 KiB result). The input must be contiguous: 4.5 linearizes a request that wraps its receive ring, keeps
+    `max_frame` ≤ that buffer and treats `min_len` > capacity as an error. Multibulk (Redis `processMultibulkBuffer`):
+    header lines end at the first `\r` (within `max_inline`), counts and lengths parsed like `string2ll` (no `+`, no
+    leading zeros, no `-0`, ≤ 20 bytes, i64 overflow checked per digit), count > `i32::MAX` invalid, ≤ 0 empty; bulk
+    data is a range of the input; a fast path for 1–18-digit canonical headers falls back to the general path for
+    anything else. Inline (`processInlineBuffer` + `sdssplitargs`): the `\n` (or a NUL: error) among the first
+    `max_inline` bytes, one `\r` stripped, C `isspace` between tokens, unquoted tokens end at space/tab/CR/LF only,
+    quotes may start mid-token, `\xHH` and `\n\r\t\b\a` in double quotes, only `\'` in single quotes, a closing quote
+    followed by non-space or an unterminated quote is `unbalanced quotes`. Arguments that are one run of input bytes
+    (unquoted, or quoted without escapes) are input ranges; others are unescaped into the caller's scratch buffer, back
+    to back (`max_inline` bytes always suffice). `ProtoError`: one variant per Redis message with its exact `Protocol
+    error: ...` text (`ExpectedDollar` maps CR/LF to a space like Redis, other non-printable bytes to `?`), plus
+    SifrDB's `ExpectedCrlf` (Redis skips two bytes unchecked), `TooManyArgs` (`max_args` or `argv.len()`), `FrameTooBig`
+    (`max_frame`, checked on announced lengths with checked arithmetic) and `ScratchTooSmall` (caller bug); the caller
+    replies `-ERR <text>` and closes. `Limits::DEFAULT`: 16 MiB bulk, 1024 args, 64 KiB inline (Redis
+    `PROTO_INLINE_MAX_SIZE`), 32 MiB frame (Redis: 512 MiB / 1 GiB query buffer). RESP3 streamed types (`$?`, `*?`) are
+    protocol errors. Encoder: `Encoder::new(&mut [u8], Proto)`, each call writes one whole element or nothing (`NoRoom {
+    needed }` = the element's size), `Overflow` for sizes beyond `usize` (RESP2 map of more than `usize::MAX / 2`
+    pairs), `mark`/`rollback` for aggregates; simple/error reject CR/LF (`InvalidText`), integers formatted on the
+    stack, bulk, streamed bulk (`bulk_header(len)`, `raw` chunks, `bulk_end`), null/null_array, array, boolean, double,
+    big number (validated `-?[0-9]+`), bulk error, verbatim (`len` counts `fmt:`; the format must be 3 bytes without
+    CR/LF/`:`), map, set, attribute, push. RESP2 forms (from Redis behaviour, to verify E2E in 4.5): null → `$-1` (`*-1`
+    for `null_array`), bool → `:1`/`:0`, double, big number and verbatim → bulk (verbatim without `fmt:`), bulk error →
+    simple error, map → flat array of `2n`, set and push → array, attribute → `NotInResp2`. Doubles (`format_double`,
+    one function): `nan` for every NaN, `inf`/`-inf`, otherwise core's shortest round-trip `Display` (`1.0` → `1`,
+    `-0.0` → `-0`, never an exponent; ≤ 352 bytes): valid RESP3 and read back exactly, but not byte-identical to Redis's
+    `fpconv_dtoa` for very large or small magnitudes, where Redis uses an exponent. Tests: 55 host tests: `num` 4
+    (string2ll accept/reject table, integer digits vs core, double texts, extreme doubles read back without the
+    fallback); `parse` 1 differential proptest (4096 cases: the header fast path against `line_end` + `parse_i64` with
+    signs, leading zeros, 1–21 digits, odd line ends and `max_inline` 1..25; it fails with the line-limit check removed
+    or the 18-digit cap raised to 19); `tests/parse.rs` 31 (zero-copy ranges, `argv` reused across requests, 1024
+    arguments with the result size pinned, binary bulk with CR/LF/NUL, `$0`, `*0`/`*-1`, canonical-number table for both
+    headers, overflow lengths, `$-1`, `expected '$'`, CRLF strictness, `min_len` at each prefix of a request,
+    pipelining, every limit incl. the fast path's line limit and 18/19 digits, argument capacity, zero limits, inline
+    whitespace/quoting/escapes/mid-token quotes/unbalanced cases, a `\x41` escape split at every byte, NUL, inline size,
+    scratch, exact error texts); `tests/encode.rs` 9 (exact bytes of every type in both versions, CR/LF, big-number and
+    verbatim-format rejection, a 1 MiB bulk streamed through a 16 KiB buffer decodes as one, RESP2 map count overflow,
+    `NoRoom` at every short size leaves the buffer untouched, rollback, a nested RESP3 reply decoded); `tests/prop.rs`
+    10 proptests (512 cases each: multibulk round trip, every split point with honest hints, a pipelined mixed stream
+    fed in random chunks honouring `min_len`, exact `consumed`, arbitrary bytes and protocol fragments under default and
+    tight limits: no panic, progress, prefixes agree with the whole, `Incomplete` holds up to `min_len`; inline quoting
+    round trip with bare/single/double/mid-token styles and random escapes; random reply trees encode and decode back
+    (strict test-only RESP3 decoder in `tests/common`) in RESP3 and RESP2 forms; all-or-nothing under random buffer
+    sizes; doubles read back bit-exact). Mutation checks (each fails the suite): bulk CRLF checking only the CR; the
+    fast header accepting `\r` without `\n`; no per-digit overflow check; no `i32::MAX` count bound; no closing-quote
+    check; the fast path ignoring the line limit; `min_len` one too high (caught by the pipelined-stream and soup
+    properties); no frame check; run concatenation across a skipped quote (inline property); inline too-big at a wrong
+    size (three properties). Measured (host, release, `tests/bench.rs`, ignored by default): with a 1024-slot `argv`:
+    parse `SET key value` 9.1 ns, `GET key` 7.1 ns (multibulk; 12–16 ns before the fast path), `GET key` inline 12 ns;
+    encode a 64-byte bulk reply 5.4 ns, `+OK` 2.9 ns.
+  - Follow-ups: a fuzz target for `parse` and the decoder side when `cargo xtask fuzz` lands; RESP2 fallbacks and
+    `HELLO` switching verified E2E against redis-cli in 4.5/M8; a `-ERR` writer for `ProtoError` (Display into the
+    encoder; CR/LF sanitizing of client text in errors) and request linearization over the receive ring in 4.5; Redis's
+    unauthenticated multibulk limit (`*` > 10 before AUTH) when AUTH exists; inline parsing rescans the line on every
+    partial arrival (bounded by `max_inline`).

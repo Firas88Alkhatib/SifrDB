@@ -52,6 +52,10 @@ these issues are fixed before review instead of after it. Add an item when a rev
   request, clamped to capacity).
 - Large state is built in its final home (heap, allocated in place), never moved through a stack frame; every function
   stays within the xtask frame budget (16 KiB).
+- Fixed-capacity results returned by value: check `size_of` and per-call initialisation at the capacity production uses,
+  not the one the benchmark uses.
+- Every accepted input size has an output path: a limit on what we accept (e.g. 16 MiB values) needs a matching
+  streaming path on the reply side.
 - Make bounds visible to LLVM (`min(N)`, masks) so the hot path has no panic branch.
 
 ## Tests

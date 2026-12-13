@@ -1,0 +1,13 @@
+[package]
+name = "resp"
+description = "SifrDB's RESP2/RESP3 wire protocol: zero-copy request parser (multibulk and inline) and reply encoder"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }

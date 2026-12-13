@@ -49,7 +49,7 @@ const MIRI_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool", "virtio-core"];
 
 /// `no_std` crates the kernel uses (or will): built for the kernel's target, so a `std` use fails CI before the kernel
 /// depends on them.
-const NO_STD_CRATES: &[&str] = &["spsc-ring", "timeconv", "exec", "pci", "dma-pool", "virtio-core"];
+const NO_STD_CRATES: &[&str] = &["spsc-ring", "timeconv", "exec", "pci", "dma-pool", "virtio-core", "resp"];
 
 /// The kernel's target triple.
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
@@ -997,6 +997,8 @@ mod tests {
     fn every_loom_crate_also_runs_under_miri() {
         assert!(CONCURRENT_CRATES.iter().all(|c| MIRI_CRATES.contains(c)));
         assert!(MIRI_CRATES.contains(&"virtio-core") && NO_STD_CRATES.contains(&"virtio-core"));
+        // `resp` has no `unsafe` and no shared memory: built for the kernel target, not run under miri.
+        assert!(NO_STD_CRATES.contains(&"resp") && !MIRI_CRATES.contains(&"resp"));
     }
 
     #[test]
