@@ -134,7 +134,7 @@ impl Sim {
             watch: [watch; ECHO_SOCKETS],
             next_stall: None,
             stats: EchoStats::default(),
-            bounce: [0; CHUNK],
+            bounce: crate::net::zeroed_array::<CHUNK>(),
         });
         let mut client_sockets = SocketSet::new(leak_storage(clients));
         let clients = (0..clients)

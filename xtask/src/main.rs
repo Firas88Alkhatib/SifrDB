@@ -2,6 +2,7 @@
 
 mod ci;
 mod e2e;
+mod frames;
 mod image;
 mod output;
 mod qemu;
@@ -110,15 +111,9 @@ fn execute(command: Command) -> Result<ExitCode> {
             Ok(exit_code(qemu_test::run(&opts, qemu_opts, filter.as_deref(), timeout, workers)?.passed()))
         }
         Command::E2e(timeout) => {
-            let n = e2e::run(timeout, &output::Log::Terminal)?;
-            println!(
-                "e2e: ok: {} connections, RTT median {} us, p99 {} us, 1 MiB in {:.1} ms, guest pass mean {:.1} us",
-                n.connections,
-                n.rtt_median.as_micros(),
-                n.rtt_p99.as_micros(),
-                n.bulk_elapsed.as_secs_f64() * 1000.0,
-                n.guest.pass_mean.as_secs_f64() * 1e6
-            );
+            for (profile, n) in e2e::run(timeout, &output::Log::Terminal)? {
+                println!("e2e ({}): ok: {}", e2e::profile_name(profile), e2e::summary(&n));
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Check(filter, timeout) => Ok(exit_code(ci::check_gate(filter.as_deref(), timeout, sched::jobs()?))),

@@ -23,7 +23,8 @@ pub fn build(opts: &BuildOptions) -> Result<PathBuf> {
     build_logged(opts, &Log::Terminal)
 }
 
-/// `build` with Cargo's diagnostics in `log`.
+/// `build` with Cargo's diagnostics in `log`. Fails if a kernel function's stack frame is over the budget
+/// (`frames::check`): the image would boot and then overflow a kernel stack.
 pub fn build_logged(opts: &BuildOptions, log: &Log) -> Result<PathBuf> {
     let artifacts = cargo_kernel(&["build"], opts, log)?;
     let mut bins = artifacts.into_iter().filter(|a| !a.test && a.kinds.iter().any(|k| k == "bin"));
@@ -31,6 +32,7 @@ pub fn build_logged(opts: &BuildOptions, log: &Log) -> Result<PathBuf> {
     if bins.next().is_some() {
         return Err("cargo reported more than one kernel executable".into());
     }
+    crate::frames::check(&kernel.executable)?;
     create_image(&kernel.executable)
 }
 

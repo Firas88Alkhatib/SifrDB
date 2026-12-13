@@ -28,7 +28,9 @@ use smoltcp::{
     time::{Duration, Instant},
 };
 
-use super::{App, MAX_SOCKETS, OUR_IP, Served, Stack, StackError};
+use alloc::boxed::Box;
+
+use super::{App, MAX_SOCKETS, OUR_IP, Served, Stack, StackError, zeroed_array};
 use crate::{
     drivers::virtio_net::{self, MacDisplay},
     reactor::{self, DevicePoll},
@@ -80,7 +82,9 @@ pub struct Echo {
     /// The earliest moment a busy socket stalls (`App::poll_at`).
     next_stall: Option<Instant>,
     stats: EchoStats,
-    bounce: [u8; CHUNK],
+    /// On the heap (`zeroed_array`): an `Echo` is moved during setup, and 16 KiB in it would be copied through
+    /// stack frames (debug builds keep every copy).
+    bounce: Box<[u8; CHUNK]>,
 }
 
 impl Echo {
@@ -107,7 +111,7 @@ impl Echo {
             watch: [watch; ECHO_SOCKETS],
             next_stall: None,
             stats: EchoStats::default(),
-            bounce: [0; CHUNK],
+            bounce: zeroed_array(),
         })
     }
 
@@ -253,19 +257,29 @@ impl App for Echo {
 /// echo server, announces us to the gateway, prints `echo: listening on 10.0.2.15:7` and makes this core's reactor
 /// poll the stack for ever. Returns only if something failed (with the reason).
 pub fn serve_forever() -> StackError {
-    let net = match virtio_net::init() {
-        Ok(net) => net,
-        Err(e) => return StackError::Device(e),
+    let served = match start() {
+        Ok(served) => served,
+        Err(e) => return e,
     };
+    if let Err(refused) = reactor::set_device_poll(served) {
+        return StackError::Reactor(refused.error);
+    }
+    let [a, b, c, d] = OUR_IP;
+    // The marker `cargo xtask e2e` waits for.
+    s_println!("echo: listening on {a}.{b}.{c}.{d}:{ECHO_PORT}");
+    // Never completes: this core's loop polls the stack from now on, below this frame.
+    reactor::block_on(core::future::pending::<StackError>())
+}
+
+/// The setup half of `serve_forever`, in its own frame (`inline(never)`): the values it moves (the stack and the echo
+/// server, until they are boxed) take stack only while it runs, not for ever under the reactor loop that
+/// `serve_forever` then runs.
+#[inline(never)]
+fn start() -> Result<Box<Reported>, StackError> {
+    let net = virtio_net::init().map_err(StackError::Device)?;
     let mac = net.mac();
-    let mut stack = match Stack::new(net) {
-        Ok(stack) => stack,
-        Err(e) => return e,
-    };
-    let mut echo = match Echo::new(&mut stack) {
-        Ok(echo) => echo,
-        Err(e) => return e,
-    };
+    let mut stack = Stack::new(net)?;
+    let mut echo = Echo::new(&mut stack)?;
     match stack.announce_and_wait(&mut echo) {
         Ok(gateway) => {
             info!("net: {} at 10.0.2.15/24, gateway 10.0.2.2 is {}", MacDisplay(mac), MacDisplay(gateway));
@@ -275,15 +289,7 @@ pub fn serve_forever() -> StackError {
             warn!("net: no ARP reply from the gateway ({e:?}); serving anyway");
         }
     }
-    let served = alloc::boxed::Box::new(Reported { served: Served { stack, app: echo }, report: Report::new() });
-    if let Err(refused) = reactor::set_device_poll(served) {
-        return StackError::Reactor(refused.error);
-    }
-    let [a, b, c, d] = OUR_IP;
-    // The marker `cargo xtask e2e` waits for.
-    s_println!("echo: listening on {a}.{b}.{c}.{d}:{ECHO_PORT}");
-    // Never completes: this core's loop polls the stack from now on.
-    reactor::block_on(core::future::pending::<StackError>())
+    Ok(Box::new(Reported { served: Served { stack, app: echo }, report: Report::new() }))
 }
 
 /// Quiet time after traffic before the server prints its counters (`Report`).

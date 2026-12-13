@@ -42,7 +42,7 @@ pub mod echo;
 #[cfg(test)]
 mod tests;
 
-use alloc::alloc::Layout;
+use alloc::{alloc::Layout, boxed::Box};
 use core::{
     ptr,
     sync::atomic::{AtomicBool, AtomicPtr, Ordering},
@@ -101,6 +101,16 @@ pub enum StackError {
     Listen(tcp::ListenError),
     /// The reactor refused the stack as its device poll.
     Reactor(DevicePollError),
+}
+
+/// A zeroed `[u8; N]` on the heap, allocated zeroed in place: `Box::new([0; N])` builds the array in the caller's
+/// stack frame first (in debug builds always). Large buffers in long-lived state live behind one of these, so that
+/// state stays small wherever it is moved (the boot CPU's stack is the bootloader's, `BOOTLOADER_CONFIG`).
+pub(crate) fn zeroed_array<const N: usize>() -> Box<[u8; N]> {
+    match alloc::vec![0u8; N].into_boxed_slice().try_into() {
+        Ok(array) => array,
+        Err(_) => unreachable!("a boxed slice of N bytes converts to [u8; N]"),
+    }
 }
 
 /// smoltcp's clock: our TSC clock (`time::now`, monotonic since boot) in µs.

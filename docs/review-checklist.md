@@ -50,6 +50,8 @@ these issues are fixed before review instead of after it. Add an item when a rev
   intent. A 64-byte item must start on a 64-byte boundary.
 - No needless reads of another core's cache line (e.g. refresh a cached index only when the cache can't satisfy the
   request, clamped to capacity).
+- Large state is built in its final home (heap, allocated in place), never moved through a stack frame; every function
+  stays within the xtask frame budget (16 KiB).
 - Make bounds visible to LLVM (`min(N)`, masks) so the hot path has no panic branch.
 
 ## Tests
@@ -74,6 +76,7 @@ these issues are fixed before review instead of after it. Add an item when a rev
   images.
 - A host-side service VM that never exits by itself is bound to the parent's life (PDEATHSIG or `timeout`), not only to
   `Drop`: a killed xtask must not leave it running.
+- The boot path of every image `xtask run` uses (debug and release) is exercised by a test, not only the test images.
 
 ## Docs and hygiene
 - Roadmap "Done" notes: test counts and measured numbers match the code at commit time; no stale follow-ups (remove

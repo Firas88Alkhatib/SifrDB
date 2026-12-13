@@ -955,3 +955,24 @@ fn passes_with_input_record_their_time() {
     let s = stack.stats();
     assert!(s.rx_passes >= 1 && s.rx_pass_max_ns < 1_000_000_000, "{s:?}");
 }
+
+/// The stack and the echo server stay small values (their large buffers are on the heap): they are moved during setup,
+/// and every move of a large value costs stack (debug builds keep each copy; 4.2's first version needed 115 KiB in
+/// `serve_forever` and overflowed the boot CPU's stack). `cargo xtask` checks the frames themselves.
+#[test_case]
+fn the_served_echo_state_is_small_enough_to_move() {
+    let sizes = [
+        core::mem::size_of::<Stack>(),
+        core::mem::size_of::<NetDevice>(),
+        core::mem::size_of::<Echo>(),
+        core::mem::size_of::<super::Served<Echo>>(),
+    ];
+    crate::s_println!(
+        "net: sizes: Stack {} B, NetDevice {} B, Echo {} B, Served<Echo> {} B",
+        sizes[0],
+        sizes[1],
+        sizes[2],
+        sizes[3]
+    );
+    assert!(sizes.iter().all(|&s| s <= 2048), "a net value grew past 2 KiB: {sizes:?}");
+}

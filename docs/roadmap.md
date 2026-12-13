@@ -552,6 +552,19 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
     µs), so slirp and the host stack take the rest (logged, not asserted); 1 MiB echoed in 24 ms under ci load (8.7 ms
     quiet, ~115 MiB/s each way); an `e2e` run takes ~4.5 s after the build (the marker after ~2.3 s, the checks ~0.5 s,
     then up to ~1 s for the guest's report after 500 ms idle).
+  - Stack fix (after 0c36558): `cargo xtask run` (debug) double-faulted on the BSP: `serve_forever` reserved 115 KiB of
+    stack in debug (55 KiB release) moving `Stack`/`Echo` (with a 16 KiB bounce buffer and a 1.5 KiB scratch frame
+    inside) by value, on the bootloader's 80 KiB default stack, and `e2e` booted only the release image. Now the large
+    buffers live on the heap (`net::zeroed_array`, allocated zeroed in place), so `Stack` is 1176 B, `Echo` 304 B,
+    `Served<Echo>` 1480 B (kernel test asserts ≤ 2 KiB each); the setup runs in its own `inline(never)` frame
+    (`echo::start`, 13 KiB debug / 4.6 KiB release, released before the reactor loop) and `serve_forever` keeps 328 B
+    (debug) under the loop for ever. `BOOTLOADER_CONFIG.kernel_stack_size` = `AP_STACK_SIZE` (128 KiB): every core has
+    the same stack. `xtask/src/frames.rs` reads every function's prologue (`llvm-objdump` from `llvm-tools-preview`,
+    inline stack probes included) and fails any kernel build (`build`, `run`, `e2e`, `ci`) with a frame over 16 KiB
+    (largest now: 12.4 KiB, the IDT's `Once` init in debug). `cargo xtask e2e` and the `ci` stage boot the debug and the
+    release image at once (debug: RTT median ~170 µs, 1 MiB in ~30 ms, guest pass mean ~66 µs; e2e wall time ~5.7 s,
+    about unchanged in ci). Open: `cargo xtask run` killed by SIGTERM (not Ctrl-C) leaves its QEMU running, now a
+    busy-polling guest at 100% of a host CPU; bind it to the parent's life like `e2e`.
   - Follow-ups: one queue pair, stack and device poll per core (4.3; `Stack` is already per core and refuses a second
     one); the slirp/smoltcp half-close interaction: after the peer's FIN, slirp (BSD-derived) sets FIN again on every
     ACK until its FIN is acknowledged, and smoltcp's acceptability test (RFC 9293, FIN not counted) drops those segments

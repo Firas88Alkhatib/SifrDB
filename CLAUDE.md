@@ -77,7 +77,8 @@ Claude implements SifrDB (changed on 2026-12-10). Goals: **very optimized** code
 and `ci` (per QEMU test run, default 120); `--no-x2apic` for `run`/`qemu-test` hides x2APIC (tests the xAPIC path);
 `--filter <substring>` for `qemu-test`/`check` runs only kernel tests whose name contains it (passed to the kernel
 through QEMU `fw_cfg`, no rebuild; `harness = false` binaries boot only if their name contains it; 0 tests in total is
-an error). QEMU uses KVM (`-cpu host,+invtsc`) when `/dev/kvm` works, else TCG (`-cpu max`); `SIFRDB_ACCEL=tcg` (or
+an error). Every kernel build checks each function's stack frame against a 16 KiB budget (`xtask/src/frames.rs`,
+via `llvm-objdump`); the boot CPU and every AP have 128 KiB stacks. QEMU uses KVM (`-cpu host,+invtsc`) when `/dev/kvm` works, else TCG (`-cpu max`); `SIFRDB_ACCEL=tcg` (or
 `kvm`) forces one, e.g. `SIFRDB_ACCEL=tcg cargo xtask qemu-test --timeout 600` to check the TCG fallbacks (no
 invariant TSC, no TSC-deadline, PM-timer calibration). `SIFRDB_JOBS=<n>` caps `ci`'s parallelism (default: all CPUs);
 concurrent stages log to `target/xtask-logs/<stage>.log`. **`cargo xtask ci` is the gate**: a task is done only when it
@@ -90,7 +91,7 @@ exits 0. While iterating use `cargo xtask check` (seconds).
 | `cargo xtask test` | host unit tests: `cargo test` for every workspace member except the kernel (from `cargo metadata`) |
 | `cargo xtask check` | fast inner-loop gate: fmt check, clippy, host tests, debug QEMU tests (KVM) only |
 | `cargo xtask qemu-test` | in-QEMU kernel tests (`#[test_case]`; exit via isa-debug-exit; `--features harness-selftest-fail` must fail) |
-| `cargo xtask e2e` | end-to-end tests: boots the release image with a hostfwd port to the guest's echo server (port 7), waits for its serial marker, checks echoes from the host (small, 1 MiB byte-exact, more clients than sockets, abandoned stream) and logs RTT/throughput; later redis-cli and crash/restart |
+| `cargo xtask e2e` | end-to-end tests: boots the debug and release images with a hostfwd port to the guest's echo server (port 7), waits for its serial marker, checks echoes from the host (small, 1 MiB byte-exact, more clients than sockets, abandoned stream) and logs RTT/throughput; later redis-cli and crash/restart |
 | `cargo xtask bench` | benchmarks against `bench/baseline.json` |
 | `cargo xtask fuzz` | cargo-fuzz targets |
 | `cargo xtask ci` | the gate: fmt check, clippy `-D warnings` (one run per package), host tests, `x86_64-unknown-none` build of the no_std crates, loom and miri (Stacked + Tree Borrows, many seeds) for the lock-free crates, QEMU tests (debug, `--release`, debug with `--no-x2apic`, and a filtered run whose counts must add up), harness self-test (must fail), e2e; every unfiltered run must report its test counts with 0 filtered out; independent stages run in parallel (loom/miri alongside, then a pool of QEMU runs; ~20 s warm); every stage runs, then a summary table with wall time; exit 1 if any failed |

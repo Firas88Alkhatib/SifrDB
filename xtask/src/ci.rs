@@ -478,11 +478,14 @@ fn kernel_stages(board: &Board, timeout: Duration, vm_slots: usize) {
             (build, image::build_tests(&build.options(), &log).map_err(|e| e.to_string()))
         })
         .collect();
-    log.line("xtask: building the kernel image for e2e (release)");
-    let e2e_image = image::build_logged(&e2e_build_options(), &log).map_err(|e| e.to_string());
+    log.line("xtask: building the kernel images for e2e (debug and release; stack frame budget checked)");
+    let e2e_images: std::result::Result<Vec<(Profile, PathBuf)>, String> = e2e::PROFILES
+        .iter()
+        .map(|&p| image::build_logged(&e2e::build_options(p), &log).map(|i| (p, i)).map_err(|e| e.to_string()))
+        .collect();
     let mut failed: Vec<&str> = built.iter().filter(|(_, r)| r.is_err()).map(|(b, _)| b.name()).collect();
-    if e2e_image.is_err() {
-        failed.push("e2e image");
+    if e2e_images.is_err() {
+        failed.push("e2e images");
     }
     let result = if failed.is_empty() { Ok(()) } else { Err(format!("failed: {}", failed.join(", "))) };
     finish_captured(board, Stage::KernelBuilds, &log, result, builds_start.elapsed(), "");
@@ -512,7 +515,7 @@ fn kernel_stages(board: &Board, timeout: Duration, vm_slots: usize) {
     let (owners, jobs): (Vec<usize>, Vec<Job>) = jobs.into_iter().unzip();
     // `e2e` next to the pool; its block is printed when it ends.
     let e2e = thread::scope(|s| {
-        let e2e = s.spawn(|| e2e_stage(board, e2e_image, timeout));
+        let e2e = s.spawn(|| e2e_stage(board, e2e_images, timeout));
         let finished = run_pool(&jobs, &owners, &qemu_stages, timeout, vm_slots);
         (finished, e2e.join())
     });
@@ -538,39 +541,28 @@ fn kernel_stages(board: &Board, timeout: Duration, vm_slots: usize) {
     }
 }
 
-/// The build `e2e` boots: the normal (non-test) kernel, release.
-fn e2e_build_options() -> BuildOptions {
-    BuildOptions { profile: Profile::Release, features: None }
-}
-
-/// The `e2e` stage on an image `kernel-builds` made: boots it and runs the host checks, into its own log.
-fn e2e_stage(board: &Board, image: std::result::Result<PathBuf, String>, timeout: Duration) {
+/// The `e2e` stage on the images `kernel-builds` made (debug and release, booted at once): runs the host checks
+/// against each, into its own log.
+fn e2e_stage(board: &Board, images: std::result::Result<Vec<(Profile, PathBuf)>, String>, timeout: Duration) {
     let Some(log) = stage_log(board, Stage::E2e) else { return };
     let start = Instant::now();
     let mut brief = String::new();
     let result = guarded(|| {
-        let image = image.map_err(|e| format!("no image: {e}"))?;
-        let n = e2e::run_image(&image, timeout, &log).map_err(|e| e.to_string())?;
-        // Confirms the checks ran, not only that nothing failed.
-        if n.connections == 0 {
-            return Err("no connection was served".to_owned());
+        let images = images.map_err(|e| format!("no images: {e}"))?;
+        let runs = e2e::run_images(&images, timeout, &log).map_err(|e| e.to_string())?;
+        // Confirms the checks ran on every image, not only that nothing failed.
+        if runs.len() != e2e::PROFILES.len() || runs.iter().any(|(_, n)| n.connections == 0) {
+            return Err("an image served no connection".to_owned());
         }
-        brief = e2e_brief(&n);
+        brief = e2e_brief(&runs);
         Ok(())
     });
     finish_captured(board, Stage::E2e, &log, result, start.elapsed(), &brief);
 }
 
-/// One line for a passing `e2e` stage.
-fn e2e_brief(n: &e2e::Numbers) -> String {
-    format!(
-        "  {} connections echoed; RTT median {} us, p99 {} us; 1 MiB in {:.1} ms; guest pass mean {:.1} us\n",
-        n.connections,
-        n.rtt_median.as_micros(),
-        n.rtt_p99.as_micros(),
-        n.bulk_elapsed.as_secs_f64() * 1000.0,
-        n.guest.pass_mean.as_secs_f64() * 1e6
-    )
+/// One line per image for a passing `e2e` stage.
+fn e2e_brief(runs: &[(Profile, e2e::Numbers)]) -> String {
+    runs.iter().map(|(profile, n)| format!("  {}: {}\n", e2e::profile_name(*profile), e2e::summary(n))).collect()
 }
 
 /// The QEMU stages' runs in one pool, with one progress line per run.
@@ -1023,8 +1015,11 @@ mod tests {
     }
 
     #[test]
-    fn e2e_boots_the_normal_release_kernel_and_reports_its_numbers() {
-        assert_eq!(e2e_build_options(), BuildOptions { profile: Profile::Release, features: None });
+    fn e2e_boots_the_normal_debug_and_release_kernels_and_reports_their_numbers() {
+        assert_eq!(e2e::PROFILES, [Profile::Debug, Profile::Release], "the debug image is what `xtask run` boots");
+        for p in e2e::PROFILES {
+            assert_eq!(e2e::build_options(p), BuildOptions { profile: p, features: None });
+        }
         assert!(Stage::E2e.qemu().is_none(), "e2e is not a QEMU test stage (no test executables)");
         let n = e2e::Numbers {
             rtt_median: Duration::from_micros(95),
@@ -1033,9 +1028,11 @@ mod tests {
             connections: 32,
             guest: e2e::GuestReport { pass_mean: Duration::from_nanos(4_250), ..e2e::GuestReport::default() },
         };
+        let m = e2e::Numbers { connections: 30, ..n };
         assert_eq!(
-            e2e_brief(&n),
-            "  32 connections echoed; RTT median 95 us, p99 240 us; 1 MiB in 7.2 ms; guest pass mean 4.2 us\n"
+            e2e_brief(&[(Profile::Debug, m), (Profile::Release, n)]),
+            "  debug: 30 connections echoed; RTT median 95 us, p99 240 us; 1 MiB in 7.2 ms; guest pass mean 4.2 us\n  \
+             release: 32 connections echoed; RTT median 95 us, p99 240 us; 1 MiB in 7.2 ms; guest pass mean 4.2 us\n"
         );
     }
 

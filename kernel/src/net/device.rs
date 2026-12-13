@@ -15,6 +15,8 @@
 //! software (`Both`: no `CSUM`/`GUEST_CSUM` negotiated), `max_burst_size` `None`: the receive ring holds 256 posted
 //! buffers, more than the 45 full segments of a 64 KiB window, so smoltcp need not clamp its advertised window.
 
+use alloc::boxed::Box;
+
 use smoltcp::{
     phy::{self, Device, DeviceCapabilities, Medium},
     time::Instant,
@@ -68,7 +70,7 @@ pub struct NetDevice {
     arp_watch: Option<[u8; 4]>,
     arp_seen: Option<[u8; 6]>,
     /// Where smoltcp writes a frame for which no transmit buffer was available (the frame is then dropped).
-    scratch: [u8; MTU],
+    scratch: Box<[u8; MTU]>,
     /// Test-only observer of every frame in either direction.
     #[cfg(test)]
     pub(crate) tap: Option<fn(Dir, &[u8])>,
@@ -83,7 +85,7 @@ impl NetDevice {
             error: None,
             arp_watch: None,
             arp_seen: None,
-            scratch: [0; MTU],
+            scratch: super::zeroed_array(),
             #[cfg(test)]
             tap: None,
         }

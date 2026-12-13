@@ -36,6 +36,10 @@ pub use memory::dma;
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
     config.mappings.physical_memory = Some(Mapping::Dynamic);
+    // The boot CPU's stack: as large as every AP's (`AP_STACK_SIZE`), so all cores have the same budget for the same
+    // code (the bootloader's default is 80 KiB). `cargo xtask` keeps single frames far below it
+    // (`xtask/src/frames.rs`).
+    config.kernel_stack_size = cpu::smp::AP_STACK_SIZE;
     config
 };
 

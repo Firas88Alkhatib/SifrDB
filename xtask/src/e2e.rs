@@ -1,6 +1,6 @@
-//! `cargo xtask e2e` (roadmap 4.2, ADR 0006): boots the normal kernel image (release) in QEMU with user networking
-//! and a host port forwarded to the guest's TCP echo server (10.0.2.15:7), waits for its serial marker, then talks to
-//! it from the host:
+//! `cargo xtask e2e` (roadmap 4.2, ADR 0006): boots the normal kernel image, debug and release at once (`PROFILES`),
+//! each in QEMU with user networking and a host port forwarded to the guest's TCP echo server (10.0.2.15:7), waits
+//! for its serial marker, then talks to it from the host:
 //!
 //! 1. a small echo;
 //! 2. round trips of 32 bytes on one connection (RTT median and p99 logged);
@@ -21,7 +21,7 @@
 use std::{
     io::{ErrorKind, Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
@@ -78,15 +78,98 @@ pub struct GuestReport {
     pub pass_max: Duration,
 }
 
-/// Builds the release image and runs every check against it (module docs); `boot_timeout` bounds the wait for the
-/// marker.
-pub fn run(boot_timeout: Duration, log: &Log) -> Result<Numbers> {
-    let image = image::build_logged(&BuildOptions { profile: Profile::Release, features: None }, log)?;
-    run_image(&image, boot_timeout, log)
+/// The images every run boots, at once: debug (what `cargo xtask run` boots, so its boot path is tested: 4.2's first
+/// version overflowed the boot CPU's stack in debug builds only) and release (whose numbers count).
+pub const PROFILES: [Profile; 2] = [Profile::Debug, Profile::Release];
+
+/// The normal (non-test) kernel of `profile`.
+pub fn build_options(profile: Profile) -> BuildOptions {
+    BuildOptions { profile, features: None }
+}
+
+pub fn profile_name(profile: Profile) -> &'static str {
+    match profile {
+        Profile::Debug => "debug",
+        Profile::Release => "release",
+    }
+}
+
+/// Builds the `PROFILES` images and runs every check against each (module docs); `boot_timeout` bounds the wait for
+/// the marker.
+pub fn run(boot_timeout: Duration, log: &Log) -> Result<Vec<(Profile, Numbers)>> {
+    let mut images = Vec::new();
+    for profile in PROFILES {
+        images.push((profile, image::build_logged(&build_options(profile), log)?));
+    }
+    run_images(&images, boot_timeout, log)
+}
+
+/// `run_image` for every image at once (each its own VM and host port); the numbers in the order given, or every
+/// failure.
+pub fn run_images(images: &[(Profile, PathBuf)], boot_timeout: Duration, log: &Log) -> Result<Vec<(Profile, Numbers)>> {
+    let results: Vec<(Profile, Result<Numbers>)> = thread::scope(|s| {
+        let runs: Vec<_> = images
+            .iter()
+            .map(|(profile, image)| {
+                let log = Tagged::new(log, profile_name(*profile));
+                (*profile, s.spawn(move || run_image(image, boot_timeout, &log).map_err(|e| e.to_string())))
+            })
+            .collect();
+        runs.into_iter()
+            .map(|(profile, run)| {
+                let result = run.join().unwrap_or_else(|_| Err("the run panicked".to_owned()));
+                (profile, result.map_err(Into::into))
+            })
+            .collect()
+    });
+    let failures: Vec<String> = results
+        .iter()
+        .filter_map(|(profile, r)| r.as_ref().err().map(|e| format!("{}: {e}", profile_name(*profile))))
+        .collect();
+    if !failures.is_empty() {
+        return Err(failures.join("; ").into());
+    }
+    Ok(results.into_iter().filter_map(|(profile, r)| r.ok().map(|n| (profile, n))).collect())
+}
+
+/// One run's log: its lines say which image they are about (`e2e (debug): ...`); runs share the terminal or file.
+pub struct Tagged<'a> {
+    log: &'a Log,
+    prefix: String,
+}
+
+impl<'a> Tagged<'a> {
+    pub fn new(log: &'a Log, tag: &str) -> Tagged<'a> {
+        Tagged { log, prefix: format!("e2e ({tag}):") }
+    }
+
+    /// Writes `line`, its leading `e2e:` replaced by the tagged prefix.
+    pub fn line(&self, line: &str) {
+        match line.strip_prefix("e2e:") {
+            Some(rest) => self.log.line(&format!("{}{rest}", self.prefix)),
+            None => self.log.line(line),
+        }
+    }
+
+    pub fn block(&self, bytes: &[u8]) {
+        self.log.block(bytes);
+    }
+}
+
+/// One line of a run's numbers (`cargo xtask e2e`'s result, `ci`'s summary).
+pub fn summary(n: &Numbers) -> String {
+    format!(
+        "{} connections echoed; RTT median {} us, p99 {} us; 1 MiB in {:.1} ms; guest pass mean {:.1} us",
+        n.connections,
+        n.rtt_median.as_micros(),
+        n.rtt_p99.as_micros(),
+        n.bulk_elapsed.as_secs_f64() * 1000.0,
+        n.guest.pass_mean.as_secs_f64() * 1e6
+    )
 }
 
 /// Boots `image` and runs the checks; QEMU's output goes to `log` if anything failed.
-pub fn run_image(image: &Path, boot_timeout: Duration, log: &Log) -> Result<Numbers> {
+pub fn run_image(image: &Path, boot_timeout: Duration, log: &Tagged) -> Result<Numbers> {
     let start = Instant::now();
     let (mut service, port) = boot(image, boot_timeout, log)?;
     log.line(&format!("e2e: echo server up after {:.1} s, forwarded from 127.0.0.1:{port}", secs(start.elapsed())));
@@ -126,7 +209,7 @@ fn secs(d: Duration) -> f64 {
 
 /// Boots QEMU with a free host port forwarded, until the marker appears; retries with another port if QEMU could
 /// not bind the one picked.
-fn boot(image: &Path, boot_timeout: Duration, log: &Log) -> Result<(Service, u16)> {
+fn boot(image: &Path, boot_timeout: Duration, log: &Tagged) -> Result<(Service, u16)> {
     for attempt in 1..=PORT_ATTEMPTS {
         let port = free_port()?;
         let opts = QemuOptions { hostfwd: Some(port), ..QemuOptions::default() };
@@ -164,11 +247,12 @@ fn forward_failed(output: &[u8]) -> bool {
 
 type Check<T> = std::result::Result<T, String>;
 
-/// Connections the server refused (retried), for the log.
+/// Connections the server refused (retried), for the log. Shared by the runs of `run_images` (so a run's count may
+/// include the other's); only logged.
 static REFUSALS: AtomicUsize = AtomicUsize::new(0);
 
 /// Runs `f` as the named check, logging its time and the refusals it retried.
-fn step<T>(log: &Log, name: &str, f: impl FnOnce() -> Check<T>) -> Result<T> {
+fn step<T>(log: &Tagged, name: &str, f: impl FnOnce() -> Check<T>) -> Result<T> {
     let start = Instant::now();
     let refused = REFUSALS.load(Ordering::Relaxed);
     let value = f().map_err(|e| format!("e2e check `{name}` failed: {e}"))?;
@@ -180,7 +264,7 @@ fn step<T>(log: &Log, name: &str, f: impl FnOnce() -> Check<T>) -> Result<T> {
     Ok(value)
 }
 
-fn checks(addr: SocketAddr, log: &Log) -> Result<Numbers> {
+fn checks(addr: SocketAddr, log: &Tagged) -> Result<Numbers> {
     let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let seed = clock.as_nanos() as u64 ^ u64::from(std::process::id()) << 32;
     log.line(&format!("e2e: payload seed {seed:#x}"));
