@@ -405,8 +405,72 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done. **Tests** lists what the task
 
 ## M4 Network and first end-to-end
 
-- [ ] **4.1 virtio-net init (single queue)**: feature negotiation, virtqueues, raw frame TX/RX. Tests: ARP reply under
+- [x] **4.1 virtio-net init (single queue)**: feature negotiation, virtqueues, raw frame TX/RX. Tests: ARP reply under
   QEMU.
+  - Done: new no_std crate `crates/virtio` (package `virtio-core`; in the ci no-std build and miri lists, not loom):
+    `transport` (`CommonCfg` trait, `struct virtio_pci_common_cfg` offsets const-checked against the spec's table,
+    3.1.1 steps: `reset` with a caller deadline, `negotiate` (ACKNOWLEDGE, DRIVER, both feature halves, FEATURES_OK
+    read back), `disable_config_msix`, `queue_size` (min(device, ours) rounded down to a power of two, 0 = missing),
+    `enable_queue` (64-bit addresses low half first, `queue_msix_vector = NO_VECTOR` read back, `queue_enable` last),
+    `driver_ok` (status read back), `read_config` (`config_generation` loop), `notify_offset` (checked against the
+    capability; multiplier 0 allowed); every failure after the reset sets FAILED), `queue` (`RingLayout`: descriptor
+    table, avail, used on its own line, then the driver's slots and free-id stack, all in one zeroed block;
+    `SplitQueue` of single-descriptor buffers: LIFO free ids, `push` without publishing, `publish` = one Release store
+    of `avail.idx` + `SeqCst` fence + `used.flags` check, `pop_used` loads `used.idx` once per batch (Acquire) and
+    validates every entry: `IndexOverrun` past the published count (nothing consumed), `BadId`, `NotOutstanding`,
+    `Unpublished` (a pushed descriptor not yet published: a per-slot flag set by `publish`, not a position window,
+    which an out-of-order device holding one buffer while newer ones cycle would trip), `BadLen` (token returned);
+    `drain_outstanding` after a reset) and `net` (`NetHdr` 12 bytes, feature bits,
+    `SUPPORTED = VERSION_1 | MAC | STATUS`, `REQUIRED = VERSION_1 | MAC`, runt padding to 60, receive length rules).
+    Kernel `kernel/src/drivers/virtio_net/`: `init` (lazy: boot does not wait for the device; ~0.6 ms under KVM)
+    claims the device (`AlreadyClaimed` for a second instance), maps the COMMON/NOTIFY/DEVICE structures (length and
+    BAR bounds checked), clears bus mastering, resets, negotiates, sets up queues 0/1 (256 each) in `DmaRegion`s, reads
+    the MAC (non-zero unicast, else `BadMac`), enables bus mastering (new safe `pci::Device::disable_bus_master` is
+    its counterpart), posts 256 receive buffers, DRIVER_OK, then the first notify. Failures before bus mastering free
+    what they allocated (the device cannot have written it).
+    `QueuePair` (`Send`, not `Sync`): `receive`/`receive_batch` → `RxFrame` (owns its `DmaBuf`, frame at offset 12;
+    refill from the polling core's pool when a quarter of the ring is free or a poll finds nothing), `TxFrame::new`
+    (zeroed header, frame written in place), `send` (pads runts, lends the buffer; `TxFull` hands the frame back),
+    `flush` (one publish and at most one notify per batch, then reclaim), `reclaim_tx`, `tx_free` (room after
+    reclaiming, for a smoltcp `TxToken`), stats (pool shortages counted once per shortage). Device protocol errors
+    → `Device(UsedError)` once, then `Broken`. `Drop` resets the device, clears bus mastering and returns every lent
+    buffer and both rings, or leaks them if the reset does not complete. Distinct `NetError` variants for retry
+    (`TxFull`, `Dma(Exhausted)`), caller bugs (`FrameTooLong`) and device faults.
+    Tests: `crates/virtio` 37 unit tests over a strict fake common configuration that models the status/feature
+    handshake (QEMU's offer → exactly `VERSION_1 | MAC | STATUS`, missing VERSION_1/MAC, FEATURES_OK refused, reset
+    delay and timeout, queue sizes, write order with `queue_enable` last and DRIVER_OK after every queue, sticky MSI-X,
+    DEVICE_NEEDS_RESET after DRIVER_OK, generation retries, notify bounds, header/layout sizes), `tests/queue.rs` 23
+    tests against a simulated device that reads the rings at spec-computed offsets (publish visibility, NO_NOTIFY, full
+    ring, out-of-order and partial completion, LIFO reuse, one `used.idx` load per batch, overrun, bad id, double
+    completion, unpublished completion (also across the index wrap, and a long-held descriptor still believed), bad
+    length, drain, 16-bit index wrap, a proptest model), `tests/stress.rs` 2 tests (driver and device threads, 2 M
+    buffers in release: under miri it catches the `avail.idx` Release or `used.idx` Acquire weakened to Relaxed; the
+    notification store-buffering race: removing `publish`'s `SeqCst` fence or weakening it to `AcqRel` fails under miri
+    within 10 rounds on seeds 0..6; miri runs 40 rounds); kernel `#[test_case]` 19 in `drivers/virtio_net/tests.rs`: ARP
+    request for 10.0.2.2 gets the reply with every field checked (skipping other frames, deadline polling), MAC non-zero
+    unicast and equal to the device configuration across a reset, features exactly `VERSION_1 | MAC | STATUS` with
+    status `0x0F` and link up, queue sizes and a full receive ring, second instance refused until the first is dropped,
+    drop resets (status 0), clears bus mastering and returns every buffer then re-init works, runt padding (a dirtied
+    buffer's tail is zero and the descriptor covers 72 bytes; slirp answers), `FrameTooLong`, `TxFull` with the frame
+    back and recovery after flush, 768 ARP round trips in batches of 32 (both rings wrap, the receive ring stays full),
+    a received frame dropped on another core reaches its owner's remote-free stack, completed transmit buffers return to
+    the pool, refill through an exhausted pool (one shortage counted once) and recovery, an injected used-ring violation
+    breaks the pair until re-init, a frame outliving the device, refill policy (single free descriptor, every quarter in
+    a burst), `tx_free`, and measurements. Measured (KVM release, 4 vCPUs, 4096 60-byte frames in batches of 32):
+    transmit 180–290 ns per frame in the driver (`TxFrame::new`, send, flush) and 475–790 ns per frame device-bound
+    (until QEMU completed them all; 117–127 notifications in 128 flushes); empty receive poll 3 ns; receive 19–21 ns per
+    frame (`receive_batch` with frames waiting, including the refill). 768 ARP round trips needed 1 receive notification
+    and 24 transmit notifications.
+  - Follow-ups: MSI-X interrupts for an idle core (polled only now; ADR 0003); one queue pair per core with `MQ` and
+    the control queue in 4.3 (`QueuePair` is already per-owner; `init` is single-device, single-instance; per-core
+    pairs need a `take_queues()`/return split so every pair is back in `VirtioNet` before its `Drop` resets the
+    device);
+    `EVENT_IDX` and packed rings only if measurements call for them; the notification fence is miri-checked but not
+    loom-modelled (no loom model of the device); `fence(SeqCst)` (mfence) could become a locked RMW (`xchg` of
+    `avail.idx`) if profiling shows it, once the miri fence-mutation test is shown to still catch a weakened one;
+    a device that bus-masters before `init` claims it (firmware-left bus mastering on an unclaimed device) is not
+    stopped (enumeration does not clear it); a failed `init` after bus mastering whose reset times out leaks its
+    rings; `RxFrame` → `TxFrame` reuse of a buffer for echo replies is left to 4.2.
 - [ ] **4.2 smoltcp adapter + TCP echo**: E2E over QEMU user networking with hostfwd. Tests: E2E echo.
 - [ ] **4.3 Multiqueue**: one queue pair per core, hash steering. Needs a host tap setup script (the user runs it with
   sudo). Tests: connections land on several cores.

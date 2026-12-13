@@ -131,6 +131,17 @@ behind a PCIe root port (bus 1) and a modern-only virtio-net device. Planned: NV
 an I/O queue pair per core, and modern virtio-net with a queue pair per core. Polled, with no interrupts on the hot
 path ([ADR 0003](decisions/0003-devices-nvme-and-virtio-net-polled.md)).
 
+virtio-net (roadmap 4.1; logic in `crates/virtio`, package `virtio-core`; driver in `kernel/src/drivers/virtio_net/`):
+`virtio_net::init` (lazy, not at boot) runs the virtio 1.2 3.1.1 sequence on the first 1af4:1041 function
+(features `VERSION_1 | MAC | STATUS` only, no MSI-X vectors, `avail.flags = NO_INTERRUPT`) and returns the only
+`VirtioNet` (a second `init` is refused until it is dropped; drop resets the device, then frees). Its `QueuePair`
+(one receive and one transmit split queue of 256, `&mut self`, `Send`, not `Sync`: one owner core) moves frames in
+`DmaBuf`s without copying: receive buffers are lent (`into_raw`) and come back as `RxFrame`s that free their buffer on
+drop on any core; `TxFrame` is built in place, `send` queues it, `flush` publishes a batch with one index store and
+at most one notification. Rings live in one zeroed `DmaRegion` per queue, touched only through raw pointers (atomic
+indices, volatile entries); every used entry is validated (id outstanding, length within the buffer, index not past
+what was published) before a buffer is rebuilt.
+
 ### Network and protocol
 smoltcp, one instance per core ([ADR 0004](decisions/0004-network-stack-smoltcp.md)). RESP2/RESP3 with the core string
 commands.
@@ -145,7 +156,7 @@ compaction ([ADR 0002](decisions/0002-storage-per-core-wal-and-lsm.md)). No file
 |---|---|
 | `kernel/` | the bootable kernel (`x86_64-unknown-none`): lib `sifrdb_kernel` (`src/lib.rs`) + thin bin (`src/main.rs`); in-QEMU tests as `#[test_case]` in modules and `tests/*.rs` (`harness = false`) |
 | `xtask/` | host build, run, test, E2E and benchmark driver ([ADR 0008](decisions/0008-build-tooling-xtask.md)) |
-| `crates/*` | host-tested no_std: `timeconv`, `ring`, `exec`, `pci`, `pool`; later `resp`, `wal`, `lsm`, `shard` |
+| `crates/*` | host-tested no_std: `timeconv`, `ring`, `exec`, `pci`, `pool`, `virtio`; later `resp`, `wal`, `lsm`, `shard` |
 | `bench/` | benchmark baseline ([ADR 0007](decisions/0007-performance-target.md)) |
 
 ## Decisions index

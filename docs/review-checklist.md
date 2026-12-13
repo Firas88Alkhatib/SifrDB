@@ -20,6 +20,10 @@ these issues are fixed before review instead of after it. Add an item when a rev
   make those operations `unsafe` with a contract.
 - Memory a device writes has no live CPU reference (`&`/`&mut`) while the device owns it: lend it (`into_raw`) or reach
   it only through raw pointers with volatile access; docs of every DMA handle say which.
+- Teardown undoes every enable that init did (bus master, MSI-X, decode), so a later init starts from the state its
+  SAFETY comments assume.
+- A validator of a peer's protocol (a device's used ring) rejects every state the peer cannot legitimately complete,
+  including driver-side states not yet handed over (pushed but unpublished); docs claim no more than the checks do.
 - A spec formula encoded in both the code and its test fake (or taken from a crate) is checked against an independent
   implementation (Linux, FreeBSD), and QEMU's topology covers the non-trivial case (bridges, bus > 0, start bus > 0).
 - Code that only works on one core, or by coincidence (a selector value that happens to match, a dependency feature
@@ -53,6 +57,8 @@ these issues are fixed before review instead of after it. Add an item when a rev
   slots) is isolated and documented.
 - An expected-panic test matches text unique to the check it targets, not a prefix shared with other panics of the same
   function; removing the check must make it fail.
+- A measurement in a closed loop with a device separates driver time from time waiting on the device (count full-queue
+  retries); otherwise the figure is the device's throughput.
 - Timing bounds come from measurement under KVM and TCG; measurements are logged, not asserted tightly.
 
 ## Gates and tooling

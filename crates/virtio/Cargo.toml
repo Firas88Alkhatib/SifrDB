@@ -1,0 +1,13 @@
+[package]
+name = "virtio-core"
+description = "SifrDB's virtio logic: modern virtio-pci common configuration and init steps, split virtqueues, virtio-net layouts"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }

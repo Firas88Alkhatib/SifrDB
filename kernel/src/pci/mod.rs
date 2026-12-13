@@ -383,6 +383,13 @@ impl Device {
         // SAFETY: the caller upholds the DMA contract above.
         unsafe { self.update_command(command::BUS_MASTER, 0) };
     }
+
+    /// Stops the device from issuing DMA (clears bus master). Safe: it only takes a capability away; a driver that
+    /// still relies on DMA stops working, but no memory is touched.
+    pub fn disable_bus_master(&self) {
+        // SAFETY: clearing BUS_MASTER grants the device nothing and moves no BAR.
+        unsafe { self.update_command(0, command::BUS_MASTER) };
+    }
 }
 
 impl fmt::Display for Device {

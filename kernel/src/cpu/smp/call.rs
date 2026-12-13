@@ -434,29 +434,42 @@ mod tests {
         }
     }
 
-    /// 300 round trips to each AP, each one through the wakeup IPI, with the AP sleeping in `hlt` between them (in
-    /// the reactor's run loop, which serves the calls and sleeps after `reactor::IDLE_POLL` without work: each call
-    /// waits for that).
+    /// Round trips to each AP through the wakeup IPI, with the AP asleep in `hlt` before each call (in the reactor's
+    /// run loop, which serves the calls and sleeps after `reactor::IDLE_POLL` without work: each round waits for its
+    /// sleep announcement).
+    ///
+    /// A round counts as "halted" when the AP's halt counter moved during the call (the AP counts a halt after `hlt`
+    /// returns and before it serves the call). The AP announces its sleep before its re-check, so a call posted in
+    /// that window is found by the re-check and served without a `hlt`: legitimate, and frequent when the host
+    /// deschedules the vCPU between the announcement and the `hlt` (a loaded host: "halted only 65 times in 300
+    /// calls" was seen under `cargo xtask ci`). Such rounds are not counted, and the test keeps calling until
+    /// `HALTED` rounds were seen, at most `MAX_ROUNDS` calls (a 10% halt rate is enough; an idle host halts in nearly
+    /// every round). Non-vacuous: an AP that never halts, or a wakeup that does not end its `hlt` (the call times
+    /// out), fails it.
     #[test_case]
     fn many_round_trips_use_the_wakeup_ipi_and_the_ap_halts_between_calls() {
-        const ROUNDS: usize = 300;
+        const HALTED: u64 = 100;
+        const MAX_ROUNDS: usize = 1000;
         for cpu in 1..cpu_count() {
             let ipis_before = run_on(cpu, call_ipis, 0).expect("call failed");
-            let halts_before = halts(cpu);
-            for i in 0..ROUNDS {
+            let (mut rounds, mut halted) = (0usize, 0u64);
+            while halted < HALTED {
+                assert!(rounds < MAX_ROUNDS, "CPU {cpu}: halted in only {halted} of {rounds} calls");
                 let asleep = || crate::reactor::is_sleeping(cpu);
                 let deadline = crate::time::now() + Duration::from_secs(1);
                 while !asleep() {
                     assert!(crate::time::now() < deadline, "CPU {cpu} never went to sleep");
                     core::hint::spin_loop();
                 }
-                assert_eq!(run_on(cpu, this_cpu, i), Ok(((cpu as u64) << 32) | i as u64));
+                let before = halts(cpu);
+                assert_eq!(run_on(cpu, this_cpu, rounds), Ok(((cpu as u64) << 32) | rounds as u64));
+                halted += u64::from(halts(cpu) != before);
+                rounds += 1;
             }
             let ipis = run_on(cpu, call_ipis, 0).expect("call failed") - ipis_before;
-            let slept = halts(cpu) - halts_before;
             // Every call sends one IPI; the last one may still be in flight, and two could coalesce in the IRR.
-            assert!(ipis >= ROUNDS as u64 / 2, "CPU {cpu}: only {ipis} wakeup IPIs for {ROUNDS} calls");
-            assert!(slept >= ROUNDS as u64 / 2, "CPU {cpu}: halted only {slept} times in {ROUNDS} calls");
+            assert!(ipis >= rounds as u64 / 2, "CPU {cpu}: only {ipis} wakeup IPIs for {rounds} calls");
+            crate::s_println!("CPU {cpu}: {halted} halts in {rounds} calls, {ipis} wakeup IPIs");
         }
     }
 

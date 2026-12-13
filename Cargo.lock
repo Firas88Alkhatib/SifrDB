@@ -19,6 +19,7 @@ dependencies = [
  "spsc-ring",
  "timeconv",
  "uart_16550",
+ "virtio-core",
  "x2apic",
  "x86_64",
 ]
@@ -1189,6 +1190,13 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "virtio-core"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "volatile"

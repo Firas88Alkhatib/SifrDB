@@ -33,6 +33,9 @@ mod tests;
 
 pub use dma_pool::{BufId, SizeClass};
 pub(crate) use pool::CorePools;
+/// Test hook: takes back this core's remote frees now (other modules' tests count buffers in use).
+#[cfg(test)]
+pub(crate) use pool::reclaim;
 pub use pool::{DmaBuf, PoolStats, alloc, init, stats};
 pub use region::{DmaPod, DmaRegion, RegionAlign};
 

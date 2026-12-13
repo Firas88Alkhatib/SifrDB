@@ -41,9 +41,13 @@ const HARNESS_SELFTEST_FEATURE: &str = "harness-selftest-fail";
 /// `tests/stress.rs`, which miri also runs with several scheduler seeds.
 const CONCURRENT_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool"];
 
+/// Host crates run under miri (`miri_runs`): the loom crates, plus `virtio-core`, whose split queue shares raw memory
+/// with a device (simulated by a second thread in its `tests/stress.rs`; no loom model). Each has a `tests/stress.rs`.
+const MIRI_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool", "virtio-core"];
+
 /// `no_std` crates the kernel uses (or will): built for the kernel's target, so a `std` use fails CI before the kernel
 /// depends on them.
-const NO_STD_CRATES: &[&str] = &["spsc-ring", "timeconv", "exec", "pci", "dma-pool"];
+const NO_STD_CRATES: &[&str] = &["spsc-ring", "timeconv", "exec", "pci", "dma-pool", "virtio-core"];
 
 /// The kernel's target triple.
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
@@ -592,7 +596,7 @@ fn miri_stage(log: &Log) -> StageResult {
     // processes at once.
     let setup = CargoRun { args: vec!["miri".to_owned(), "setup".to_owned()], env: Vec::new() };
     check(setup.run(log), "`cargo miri setup` failed")?;
-    let runs = miri_runs(CONCURRENT_CRATES, env_var("MIRIFLAGS").as_deref(), &target_dir());
+    let runs = miri_runs(MIRI_CRATES, env_var("MIRIFLAGS").as_deref(), &target_dir());
     debug_assert_eq!(runs.len(), MIRI_RUNS);
     let results = sched::parallel_map(&runs, runs.len(), |i, run| {
         let sub =
@@ -866,6 +870,12 @@ mod tests {
         assert_eq!(run.args.join(" "), "build --target x86_64-unknown-none -p spsc-ring -p timeconv");
         assert!(run.env.is_empty());
         assert!(NO_STD_CRATES.contains(&"spsc-ring"));
+    }
+
+    #[test]
+    fn every_loom_crate_also_runs_under_miri() {
+        assert!(CONCURRENT_CRATES.iter().all(|c| MIRI_CRATES.contains(c)));
+        assert!(MIRI_CRATES.contains(&"virtio-core") && NO_STD_CRATES.contains(&"virtio-core"));
     }
 
     #[test]

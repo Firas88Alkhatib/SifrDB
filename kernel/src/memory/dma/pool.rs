@@ -521,7 +521,7 @@ pub fn stats(class: SizeClass) -> Option<PoolStats> {
 
 /// Takes back this core's remote frees of `class` now; returns how many (tests).
 #[cfg(test)]
-pub(super) fn reclaim(class: SizeClass) -> usize {
+pub(crate) fn reclaim(class: SizeClass) -> usize {
     local().map_or(0, |pools| pools.with_local(class, |l| l.reclaim()))
 }
 
