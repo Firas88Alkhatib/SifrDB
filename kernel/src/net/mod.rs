@@ -69,8 +69,8 @@ pub const PREFIX_LEN: u8 = 24;
 /// slirp's gateway (and the host, seen from the guest).
 pub const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 
-/// Socket slots per stack (per core).
-pub const MAX_SOCKETS: usize = 8;
+/// Socket slots per stack (per core): the echo server's 6 and the Redis server's 16, and 2 spare.
+pub const MAX_SOCKETS: usize = 24;
 /// Bytes of each socket's receive buffer and of its transmit buffer. Above 64 KiB smoltcp scales its window.
 pub const SOCKET_BUFFER: usize = 64 * 1024;
 /// Most received frames one pass hands to smoltcp (the reactor's other inputs wait at most this long).
@@ -157,6 +157,33 @@ pub trait App {
     /// When the app wants to run next even if no frame arrives (its own timers), as of its last `poll`.
     fn poll_at(&self) -> Option<Instant> {
         None
+    }
+}
+
+/// An app on the heap (large app state moves as one pointer during setup).
+impl<A: App + ?Sized> App for Box<A> {
+    fn poll(&mut self, sockets: &mut SocketSet<'_>, now: Instant) -> bool {
+        (**self).poll(sockets, now)
+    }
+
+    fn poll_at(&self) -> Option<Instant> {
+        (**self).poll_at()
+    }
+}
+
+/// Two apps on one stack (the echo and Redis servers): both run every time, the first first.
+impl<A: App, B: App> App for (A, B) {
+    fn poll(&mut self, sockets: &mut SocketSet<'_>, now: Instant) -> bool {
+        let a = self.0.poll(sockets, now);
+        let b = self.1.poll(sockets, now);
+        a | b
+    }
+
+    fn poll_at(&self) -> Option<Instant> {
+        match (self.0.poll_at(), self.1.poll_at()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 

@@ -44,12 +44,14 @@ const HARNESS_SELFTEST_FEATURE: &str = "harness-selftest-fail";
 const CONCURRENT_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool"];
 
 /// Host crates run under miri (`miri_runs`): the loom crates, plus `virtio-core`, whose split queue shares raw memory
-/// with a device (simulated by a second thread in its `tests/stress.rs`; no loom model). Each has a `tests/stress.rs`.
-const MIRI_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool", "virtio-core"];
+/// with a device (simulated by a second thread in its `tests/stress.rs`; no loom model), and `kv`, whose values are
+/// raw reference-counted allocations lent across cores. Each has a `tests/stress.rs`.
+const MIRI_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool", "virtio-core", "kv"];
 
 /// `no_std` crates the kernel uses (or will): built for the kernel's target, so a `std` use fails CI before the kernel
 /// depends on them.
-const NO_STD_CRATES: &[&str] = &["spsc-ring", "timeconv", "exec", "pci", "dma-pool", "virtio-core", "resp"];
+const NO_STD_CRATES: &[&str] =
+    &["spsc-ring", "timeconv", "exec", "pci", "dma-pool", "virtio-core", "resp", "shard", "kv"];
 
 /// The kernel's target triple.
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
@@ -612,6 +614,9 @@ fn e2e_stage(board: &Board, images: std::result::Result<Vec<(Profile, PathBuf)>,
         if runs.len() != e2e::PROFILES.len() || runs.iter().any(|(_, n)| n.connections == 0) {
             return Err("an image served no connection".to_owned());
         }
+        if runs.iter().any(|(_, n)| n.redis.checks == 0) {
+            return Err("an image ran no Redis check".to_owned());
+        }
         brief = e2e_brief(&runs);
         Ok(())
     });
@@ -999,6 +1004,9 @@ mod tests {
         assert!(MIRI_CRATES.contains(&"virtio-core") && NO_STD_CRATES.contains(&"virtio-core"));
         // `resp` has no `unsafe` and no shared memory: built for the kernel target, not run under miri.
         assert!(NO_STD_CRATES.contains(&"resp") && !MIRI_CRATES.contains(&"resp"));
+        // `shard` has no `unsafe`; `kv`'s values are raw allocations lent across cores (roadmap 4.5).
+        assert!(NO_STD_CRATES.contains(&"shard") && !MIRI_CRATES.contains(&"shard"));
+        assert!(NO_STD_CRATES.contains(&"kv") && MIRI_CRATES.contains(&"kv"));
     }
 
     #[test]
@@ -1094,12 +1102,21 @@ mod tests {
             bulk_elapsed: Duration::from_micros(7_250),
             connections: 32,
             guest: e2e::GuestReport { pass_mean: Duration::from_nanos(4_250), ..e2e::GuestReport::default() },
+            redis: crate::redis::RedisNumbers {
+                checks: 72,
+                get_median: Duration::from_micros(120),
+                get_p99: Duration::from_micros(300),
+                pipelined_per_sec: 450_000.0,
+            },
+            seed: 1,
         };
         let m = e2e::Numbers { connections: 30, ..n };
         assert_eq!(
             e2e_brief(&[(Profile::Debug, m), (Profile::Release, n)]),
-            "  debug: 30 connections echoed; RTT median 95 us, p99 240 us; 1 MiB in 7.2 ms; guest pass mean 4.2 us\n  \
-             release: 32 connections echoed; RTT median 95 us, p99 240 us; 1 MiB in 7.2 ms; guest pass mean 4.2 us\n"
+            "  debug: 30 connections echoed; RTT median 95 us, p99 240 us; 1 MiB in 7.2 ms; guest pass mean 4.2 us; \
+             redis: 72 checks, GET median 120 us, p99 300 us, pipelined 450 k/s\n  release: 32 connections echoed; RTT \
+             median 95 us, p99 240 us; 1 MiB in 7.2 ms; guest pass mean 4.2 us; redis: 72 checks, GET median 120 us, \
+             p99 300 us, pipelined 450 k/s\n"
         );
     }
 

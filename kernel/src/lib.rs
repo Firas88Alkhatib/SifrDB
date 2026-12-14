@@ -18,6 +18,7 @@ use bootloader_api::{BootInfo, BootloaderConfig, config::Mapping};
 pub mod drivers;
 mod acpi;
 mod cpu;
+pub mod kv;
 mod memory;
 pub mod mesh;
 pub mod net;

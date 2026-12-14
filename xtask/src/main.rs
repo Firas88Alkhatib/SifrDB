@@ -8,6 +8,7 @@ mod image;
 mod output;
 mod qemu;
 mod qemu_test;
+mod redis;
 mod sched;
 mod workspace;
 
@@ -47,6 +48,8 @@ options:
                       uncommitted changes, or all when the toolchain, lockfile, workspace manifest or ci code changed)
   --hostfwd <port>    run: forward 127.0.0.1:<port> on the host to the guest's TCP echo server (10.0.2.15:7), e.g.
                       `cargo xtask run --hostfwd 5555`, then `nc 127.0.0.1 5555` and type a line
+  --redis <port>      run: forward 127.0.0.1:<port> on the host to the guest's Redis server (10.0.2.15:6379), e.g.
+                      `cargo xtask run --redis 6380`, then `redis-cli -p 6380`
   --filter <substr>   qemu-test, check: run only the kernel tests whose full name contains <substr> (e.g.
                       `time::tests`), without rebuilding (passed through QEMU fw_cfg). A kernel/tests/*.rs executable
                       runs only if its name (e.g. `page_fault`) contains <substr>. Fails if nothing matches.
@@ -170,6 +173,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
                     .ok_or_else(|| format!("`--hostfwd` needs a TCP port 1-65535, got `{value}`"))?;
                 qemu_opts.hostfwd = Some(port);
             }
+            "--redis" => {
+                let value = args.next().ok_or_else(|| format!("`--redis` needs a port\n\n{USAGE}"))?;
+                let port: u16 = value
+                    .parse()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| format!("`--redis` needs a TCP port 1-65535, got `{value}`"))?;
+                qemu_opts.redis_fwd = Some(port);
+            }
             "--filter" => {
                 let value = args.next().ok_or_else(|| format!("`--filter` needs a value\n\n{USAGE}"))?;
                 qemu_test::check_filter(&value)?;
@@ -182,7 +194,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
 
     let (parsed, accepted): (Command, &[&str]) = match command.as_str() {
         "build" => (Command::Build(opts), &["--release", "--features"]),
-        "run" => (Command::Run(opts, qemu_opts), &["--release", "--features", "--no-x2apic", "--hostfwd"]),
+        "run" => (Command::Run(opts, qemu_opts), &["--release", "--features", "--no-x2apic", "--hostfwd", "--redis"]),
         "test" => (Command::Test, &[]),
         "qemu-test" => (
             Command::QemuTest(opts, qemu_opts, filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)),
@@ -256,6 +268,11 @@ mod tests {
         assert!(parse("run --hostfwd 0").unwrap_err().contains("1-65535"));
         assert!(parse("run --hostfwd 70000").unwrap_err().contains("1-65535"));
         assert!(parse("qemu-test --hostfwd 5555").unwrap_err().contains("does not apply to `qemu-test`"));
+        let both = QemuOptions { hostfwd: Some(5555), redis_fwd: Some(6380), ..QemuOptions::default() };
+        assert_eq!(parse("run --hostfwd 5555 --redis 6380").unwrap(), Command::Run(DEBUG, both));
+        assert!(parse("run --redis").unwrap_err().contains("`--redis` needs a port"));
+        assert!(parse("run --redis 0").unwrap_err().contains("1-65535"));
+        assert!(parse("qemu-test --redis 6380").unwrap_err().contains("does not apply to `qemu-test`"));
         assert_eq!(
             parse("qemu-test --no-x2apic").unwrap(),
             Command::QemuTest(DEBUG, no_x2apic, None, DEFAULT_TEST_TIMEOUT)

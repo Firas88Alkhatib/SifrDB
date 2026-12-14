@@ -8,6 +8,8 @@ mod heap_allocator;
 #[cfg(test)]
 pub(crate) use heap_allocator::allocations as heap_allocations;
 #[cfg(test)]
+pub(crate) use heap_allocator::live_bytes as heap_live_bytes;
+#[cfg(test)]
 pub(crate) use heap_allocator::phys_range as heap_phys_range;
 pub mod mapping;
 pub mod vmm;

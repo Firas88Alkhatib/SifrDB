@@ -113,6 +113,12 @@ pci_crate = { package = "pci", path = "../crates/pci" }
 dma-pool = { path = "../crates/pool" }
 # virtio logic (roadmap 4.1): virtio-pci common configuration and init steps, split virtqueues, virtio-net layouts.
 virtio-core = { path = "../crates/virtio" }
+# Key-value logic (roadmap 4.5): the key hash, key-to-core routing and command table (`shard`); the per-core string
+# store with lendable values (`kv`, renamed so it doesn't clash with the kernel's own `kv` module); the RESP parser and
+# encoder.
+shard = { path = "../crates/shard" }
+kvstore = { package = "kv", path = "../crates/kv" }
+resp = { path = "../crates/resp" }
 # Not a new crate: `buddy-slab-allocator` already depends on it. Without `smp` its `SpinRaw` locks (the heap's buddy
 # allocator and per-CPU slabs) compile to no-ops, which is only sound on one core (roadmap 1.3).
 ax-kspin = { version = "0.3.17", default-features = false, features = ["smp"] }

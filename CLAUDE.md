@@ -8,8 +8,10 @@ Phase 1 is a Redis-compatible key-value store; Phase 2 is relational SQL. Archit
 [docs/architecture.md](docs/architecture.md).
 Decisions: [docs/decisions/](docs/decisions/). Progress and next task: [docs/roadmap.md](docs/roadmap.md).
 
-Status: M0–M3 and 4.1, 4.2, 4.4 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA pools, polled
-virtio-net, smoltcp TCP echo with `cargo xtask e2e`, `crates/resp`); next: roadmap 4.5 (4.3 multiqueue moved after it). Per-task details: [docs/history.md](docs/history.md).
+Status: M0–M3 and 4.1, 4.2, 4.4, 4.5 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA pools, polled
+virtio-net, smoltcp TCP echo, `crates/resp`, a Redis-compatible KV server on port 6379 with per-core stores and
+cross-core forwarding, checked with redis-cli in `cargo xtask e2e`); next: roadmap 4.3 (multiqueue, needs the tap
+setup), then 4.6. Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work
 
@@ -62,7 +64,9 @@ the brief); briefs to agents point to files instead of pasting them.
   messages) and `exec` (the per-core executor core: inline task slots, wakers, remote-wake inbox, sleep/doorbell
   handshake, timer heap) and `pci` (config-space logic: header, BAR sizing, capabilities, ECAM addressing, bridge
   walk) and `pool` (package `dma-pool`: DMA buffer pool logic, size classes, chunk carving, remote-free stack) and `virtio` (package `virtio-core`: virtio-pci init steps, split
-  virtqueue, net header) and `resp` (zero-copy RESP2/RESP3 request parser and reply encoder); loom models under `--cfg loom`). The kernel is a library
+  virtqueue, net header) and `resp` (zero-copy RESP2/RESP3 request parser and reply encoder) and `shard` (key hash, key→core routing, the
+  command table with Redis's error texts) and `kv` (per-core string store over hashbrown, memory accounting,
+  refcounted copy-on-write values lent across cores); loom models under `--cfg loom`). The kernel is a library
   (`kernel/src/lib.rs`, crate `sifrdb_kernel`: all modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
   (`kernel/src/main.rs`). Kernel tests: `#[test_case]` unit tests inside the module they test (run by the lib's test
   binary); expected-panic and other own-entry-point tests in `kernel/tests/*.rs` with `harness = false`. Panic
@@ -83,7 +87,8 @@ and `ci` (per QEMU test run, default 120); `--full` for `ci` runs loom and miri 
 under `crates/` with uncommitted changes, or all when the toolchain, lockfile, workspace manifest or `ci` code
 changed); `--no-x2apic` for `run`/`qemu-test` hides x2APIC (tests the xAPIC path);
 `--hostfwd <port>` for `run` forwards host 127.0.0.1:<port> to the guest's echo server (10.0.2.15:7; try
-`nc 127.0.0.1 <port>`);
+`nc 127.0.0.1 <port>`); `--redis <port>` for `run` forwards it to the Redis server (10.0.2.15:6379; try
+`redis-cli -p <port>`);
 `--filter <substring>` for `qemu-test`/`check` runs only kernel tests whose name contains it (passed to the kernel
 through QEMU `fw_cfg`, no rebuild; `harness = false` binaries boot only if their name contains it; 0 tests in total is
 an error). Every kernel build checks each function's stack frame against a 16 KiB budget (`xtask/src/frames.rs`,
@@ -100,7 +105,7 @@ exits 0. While iterating use `cargo xtask check` (seconds).
 | `cargo xtask test` | host unit tests: `cargo test` for every workspace member except the kernel (from `cargo metadata`) |
 | `cargo xtask check` | fast inner-loop gate: fmt check, clippy, host tests, debug QEMU tests (KVM) only |
 | `cargo xtask qemu-test` | in-QEMU kernel tests (`#[test_case]`; exit via isa-debug-exit; `--features harness-selftest-fail` must fail) |
-| `cargo xtask e2e` | end-to-end tests: boots the debug and release images with a hostfwd port to the guest's echo server (port 7), waits for its serial marker, checks echoes from the host (small, 1 MiB byte-exact, more clients than sockets, abandoned stream) and logs RTT/throughput; later redis-cli and crash/restart |
+| `cargo xtask e2e` | end-to-end tests: boots the debug and release images with a hostfwd port to the guest's echo server (port 7), waits for its serial marker, checks echoes from the host (small, 1 MiB byte-exact, more clients than sockets, abandoned stream), runs the real `redis-cli` (from `redis-tools`) against port 6379 for every command, error reply, pipelining and large values, and logs RTT/throughput; later crash/restart |
 | `cargo xtask bench` | benchmarks against `bench/baseline.json` |
 | `cargo xtask fuzz` | cargo-fuzz targets |
 | `cargo xtask ci` | the gate: fmt check, clippy `-D warnings` (one run per package), host tests, `x86_64-unknown-none` build of the no_std crates, loom and miri (Stacked + Tree Borrows, many seeds) for the changed lock-free crates (all with `--full`; a skipped stage shows as `skip` with its reason), QEMU tests (debug, `--release`, debug with `--no-x2apic`, and a filtered run whose counts must add up), harness self-test (must fail), e2e; every unfiltered run must report its test counts with 0 filtered out; independent stages run in parallel (loom/miri alongside, then a pool of QEMU runs; ~20 s warm); every stage runs, then a summary table with wall time; exit 1 if any failed |

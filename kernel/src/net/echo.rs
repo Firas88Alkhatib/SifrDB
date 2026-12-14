@@ -16,8 +16,8 @@
 //! only then dequeued from the receive buffer, so no byte is ever lost. smoltcp cannot lend a socket's receive and
 //! transmit buffers at once, hence the one bounce copy; a later RESP server parses in place from `peek` instead.
 //!
-//! The kernel's normal boot runs it on the boot CPU ([`serve_forever`], from `main.rs`), always: it is the only
-//! service until the KV server (roadmap 4.5).
+//! The kernel's normal boot runs it on the boot CPU ([`serve_forever`], from `main.rs`), always, on the same stack as
+//! the Redis server on port 6379 (`kv::server`, roadmap 4.5).
 
 #[cfg(test)]
 mod tests;
@@ -33,6 +33,10 @@ use alloc::boxed::Box;
 use super::{App, MAX_SOCKETS, OUR_IP, Served, Stack, StackError, zeroed_array};
 use crate::{
     drivers::virtio_net::{self, MacDisplay},
+    kv::{
+        self,
+        server::{KV_PORT, KvServer},
+    },
     reactor::{self, DevicePoll},
     time,
 };
@@ -253,9 +257,11 @@ impl App for Echo {
     }
 }
 
-/// The kernel's service (from `main.rs`): brings up virtio-net and the stack on this core (the boot CPU), starts the
-/// echo server, announces us to the gateway, prints `echo: listening on 10.0.2.15:7` and makes this core's reactor
-/// poll the stack for ever. Returns only if something failed (with the reason).
+/// The kernel's services (from `main.rs`): brings up the key-value stores (`kv::init`), virtio-net and the stack on
+/// this core (the boot CPU), starts the echo server and the Redis server, announces us to the gateway, prints
+/// `kv: listening on 10.0.2.15:6379` and then `echo: listening on 10.0.2.15:7` (the marker `cargo xtask e2e` waits
+/// for: both serve from then on) and makes this core's reactor poll the stack for ever. Returns only if something
+/// failed (with the reason).
 pub fn serve_forever() -> StackError {
     let served = match start() {
         Ok(served) => served,
@@ -265,6 +271,7 @@ pub fn serve_forever() -> StackError {
         return StackError::Reactor(refused.error);
     }
     let [a, b, c, d] = OUR_IP;
+    s_println!("kv: listening on {a}.{b}.{c}.{d}:{KV_PORT}");
     // The marker `cargo xtask e2e` waits for.
     s_println!("echo: listening on {a}.{b}.{c}.{d}:{ECHO_PORT}");
     // Never completes: this core's loop polls the stack from now on, below this frame.
@@ -276,11 +283,15 @@ pub fn serve_forever() -> StackError {
 /// `serve_forever` then runs.
 #[inline(never)]
 fn start() -> Result<Box<Reported>, StackError> {
+    if let Err(e) = kv::init() {
+        error!("{e}");
+        return Err(StackError::NoMemory);
+    }
     let net = virtio_net::init().map_err(StackError::Device)?;
     let mac = net.mac();
     let mut stack = Stack::new(net)?;
-    let mut echo = Echo::new(&mut stack)?;
-    match stack.announce_and_wait(&mut echo) {
+    let mut apps = apps(&mut stack)?;
+    match stack.announce_and_wait(&mut apps) {
         Ok(gateway) => {
             info!("net: {} at 10.0.2.15/24, gateway 10.0.2.2 is {}", MacDisplay(mac), MacDisplay(gateway));
         }
@@ -289,7 +300,15 @@ fn start() -> Result<Box<Reported>, StackError> {
             warn!("net: no ARP reply from the gateway ({e:?}); serving anyway");
         }
     }
-    Ok(Box::new(Reported { served: Served { stack, app: echo }, report: Report::new() }))
+    Ok(Box::new(Reported { served: Served { stack, app: apps }, report: Report::new() }))
+}
+
+/// The echo and Redis servers on `stack`, on the heap (own frame: their setup's temporaries are released here).
+#[inline(never)]
+fn apps(stack: &mut Stack) -> Result<Box<(Echo, KvServer)>, StackError> {
+    let echo = Echo::new(stack)?;
+    let server = KvServer::new(stack)?;
+    Ok(Box::new((echo, server)))
 }
 
 /// Quiet time after traffic before the server prints its counters (`Report`).
@@ -310,9 +329,9 @@ impl Report {
     }
 }
 
-/// The echo server as this core's device poll, with its `Report`.
+/// The echo and Redis servers as this core's device poll, with the `Report`.
 struct Reported {
-    served: Served<Echo>,
+    served: Served<Box<(Echo, KvServer)>>,
     report: Report,
 }
 
@@ -332,10 +351,26 @@ impl DevicePoll for Reported {
 }
 
 #[cold]
-fn print_report(served: &Served<Echo>) {
+fn print_report(served: &Served<Box<(Echo, KvServer)>>) {
     let s = served.stack.stats();
-    let e = served.app.stats();
+    let e = served.app.0.stats();
+    let k = served.app.1.stats();
     let mean = s.rx_pass_ns.checked_div(s.rx_passes).unwrap_or(0);
+    // The Redis server's own passes (its share of a KV round trip, without the stack's ingress), printed first so the
+    // echo line below, which `cargo xtask e2e` waits for, finds it complete.
+    s_println!(
+        "kv: report: {} connections, {} commands, {} forwarded, {} linearized, {} protocol errors, {} stuck; server \
+         pass mean {} ns, max {} ns over {} passes",
+        k.accepted,
+        k.commands,
+        k.forwarded,
+        k.linearized,
+        k.protocol_errors,
+        k.stuck_drains,
+        k.pass_ns.checked_div(k.passes).unwrap_or(0),
+        k.pass_max_ns,
+        k.passes
+    );
     // The line `cargo xtask e2e` parses (`xtask/src/e2e.rs`, `REPORT`).
     s_println!(
         "echo: report: {} connections, {} bytes, {} passes with input, guest pass mean {} ns, max {} ns",

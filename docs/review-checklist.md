@@ -22,6 +22,9 @@ these issues are fixed before review instead of after it. Add an item when a rev
   it only through raw pointers with volatile access; docs of every DMA handle say which.
 - A `'static` borrow made up over per-core memory that gets reused is never reachable as `&mut T<'static>` from safe
   code (`mem::swap` moves it out): hand it out through higher-ranked lifetimes (closures, `'_` parameters).
+- Raw pointers lent into a buffer that a third-party crate holds as `&mut [T]` are invalidated by every reborrow of that
+  buffer under Stacked Borrows, even with no write: lend only from memory we own and reach only through raw pointers.
+- Memory accounting and size limits include the allocator's rounding (the buddy heap rounds to powers of two).
 - Every hook that runs inside the run loop (mesh callback, task, device poll) refuses `block_on`, with an
   expected-panic test.
 - Teardown undoes every enable that init did (bus master, MSI-X, decode), so a later init starts from the state its
@@ -41,6 +44,8 @@ these issues are fixed before review instead of after it. Add an item when a rev
 
 - Admission limits (queue room, credits) are per peer, never global: one slow peer must not block traffic from the
   others. A sleep re-check must ignore inputs the loop will refuse to read, or the core busy-spins.
+- A loop that serves several clients from a shared admission budget rotates its start point each pass and caps what
+  one client can hold.
 - Per-peer backpressure must not create a wait-for cycle: stopping reads from peer P must never depend on P reading
   us (reserve reply room by credit; a timed-out request keeps its credit until its late reply is read).
 - No fixed sleeps before asserting a cross-core effect in tests: poll with a deadline (TCG is ~10-50x slower).

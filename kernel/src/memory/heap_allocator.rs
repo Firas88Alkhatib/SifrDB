@@ -45,7 +45,7 @@ unsafe impl core::alloc::GlobalAlloc for KernelAllocator {
         #[cfg(test)]
         count_allocation();
         // SAFETY: forwarded from the caller.
-        unsafe { core::alloc::GlobalAlloc::alloc(&self.0, layout) }
+        track(unsafe { core::alloc::GlobalAlloc::alloc(&self.0, layout) }, layout.size(), 0)
     }
 
     #[inline]
@@ -53,11 +53,12 @@ unsafe impl core::alloc::GlobalAlloc for KernelAllocator {
         #[cfg(test)]
         count_allocation();
         // SAFETY: forwarded from the caller.
-        unsafe { core::alloc::GlobalAlloc::alloc_zeroed(&self.0, layout) }
+        track(unsafe { core::alloc::GlobalAlloc::alloc_zeroed(&self.0, layout) }, layout.size(), 0)
     }
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+        track(ptr, 0, layout.size());
         // SAFETY: forwarded from the caller.
         unsafe { core::alloc::GlobalAlloc::dealloc(&self.0, ptr, layout) }
     }
@@ -67,7 +68,7 @@ unsafe impl core::alloc::GlobalAlloc for KernelAllocator {
         #[cfg(test)]
         count_allocation();
         // SAFETY: forwarded from the caller.
-        unsafe { core::alloc::GlobalAlloc::realloc(&self.0, ptr, layout, new_size) }
+        track(unsafe { core::alloc::GlobalAlloc::realloc(&self.0, ptr, layout, new_size) }, new_size, layout.size())
     }
 }
 
@@ -90,6 +91,41 @@ fn count_allocation() {
             .0
             .store(counter.0.load(core::sync::atomic::Ordering::Relaxed) + 1, core::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Returns `p`; lib unit-test builds also count `added` bytes in and `freed` out on this core if `p` is not null
+/// ([`live_bytes`]).
+#[inline(always)]
+fn track(p: *mut u8, added: usize, freed: usize) -> *mut u8 {
+    #[cfg(test)]
+    count_live(!p.is_null(), added, freed);
+    #[cfg(not(test))]
+    let _ = (added, freed);
+    p
+}
+
+/// Heap bytes requested minus bytes freed, per core (lib unit-test builds; wrapping: only differences mean anything).
+#[cfg(test)]
+static LIVE_BYTES: [PaddedCounter; crate::cpu::smp::call::MAX_CPUS] =
+    [const { PaddedCounter(core::sync::atomic::AtomicU64::new(0)) }; crate::cpu::smp::call::MAX_CPUS];
+
+/// Counts `added` bytes in and `freed` bytes out on this core, if `ok` (the allocation succeeded).
+#[cfg(test)]
+#[inline]
+fn count_live(ok: bool, added: usize, freed: usize) {
+    // Only this core writes its counter: a plain load and store.
+    if let (true, Some(counter)) = (ok, LIVE_BYTES.get(get_cpu_id())) {
+        let v = counter.0.load(core::sync::atomic::Ordering::Relaxed);
+        let v = v.wrapping_add(added as u64).wrapping_sub(freed as u64);
+        counter.0.store(v, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Heap bytes core `cpu` allocated minus those it freed, as a wrapping counter (lib unit-test builds): a test compares
+/// two readings to prove a window on a core frees what it allocates (e.g. values given back by their loans).
+#[cfg(test)]
+pub fn live_bytes(cpu: usize) -> u64 {
+    LIVE_BYTES.get(cpu).map_or(0, |c| c.0.load(core::sync::atomic::Ordering::Relaxed))
 }
 
 /// Heap allocations made on core `cpu` so far (lib unit-test builds): a test reads it before and after a window to

@@ -67,6 +67,10 @@ const _: () = assert!(PENDING <= mesh::RING_CAPACITY - NON_ANSWER_ROOM, "answers
 pub mod kinds {
     /// Replies with the request's payload, except `payload[5]`, which carries the replying core's index.
     pub const ECHO: u32 = 1;
+    /// A key-value command for the owner of its key (`kv`, roadmap 4.5): executed there, the outcome replied.
+    pub const KV: u32 = 2;
+    /// One-way: loans of values that the requester is done with, given back to their owner (`kv`).
+    pub const KV_RELEASE: u32 = 3;
     /// Test builds: never replies.
     #[cfg(test)]
     pub const TEST_SILENT: u32 = 13;
@@ -86,6 +90,8 @@ pub type Handler = fn(src: usize, message: &Message) -> Option<Message>;
 static HANDLERS: [Option<Handler>; kinds::COUNT] = {
     let mut table: [Option<Handler>; kinds::COUNT] = [None; kinds::COUNT];
     table[kinds::ECHO as usize] = Some(echo);
+    table[kinds::KV as usize] = Some(crate::kv::handle_request);
+    table[kinds::KV_RELEASE as usize] = Some(crate::kv::handle_release);
     #[cfg(test)]
     {
         table[kinds::TEST_SILENT as usize] = Some(super::tests::silent);
@@ -303,6 +309,14 @@ enum RequestState {
 /// does not answer: wrap it in [`timeout`](super::timeout). Poll it on the core that created it.
 pub fn request(dst: usize, message: Message) -> Request {
     Request { dst, message, state: RequestState::Unsent }
+}
+
+impl Request {
+    /// Whether the message went out (a request that found the ring full stays unsent until a later poll). A caller
+    /// that sends several requests to one core and needs them in order sends the next only once this one is sent.
+    pub fn is_sent(&self) -> bool {
+        !matches!(self.state, RequestState::Unsent)
+    }
 }
 
 impl Future for Request {

@@ -5,7 +5,7 @@ use core::fmt::Write;
 
 /// Redis `string2ll` (`src/util.c`): a canonical decimal `i64`. Rejects the empty string, 21 bytes or more, a leading
 /// `+`, spaces, leading zeros (only `0` itself may start with `0`, so `-0` and `01` fail), a lone `-` and overflow.
-pub(crate) fn parse_i64(s: &[u8]) -> Option<i64> {
+pub fn parse_i64(s: &[u8]) -> Option<i64> {
     if s.is_empty() || s.len() >= 21 {
         return None;
     }

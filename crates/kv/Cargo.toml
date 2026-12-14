@@ -1,0 +1,20 @@
+[package]
+name = "kv"
+description = "SifrDB's per-core in-memory string store: hashbrown table keyed by a caller-supplied hash, refcounted values lent zero-copy, INCR/APPEND rules, memory cap"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# The per-core table (roadmap 4.5, approved for it): SwissTable `HashTable` with the hash supplied by the caller (the
+# key hash `crates/shard` computes once for routing). No default features: no default hasher, no `std`; it allocates
+# through `alloc` (the kernel heap), fallibly (`try_reserve`).
+hashbrown = { version = "0.17", default-features = false }
+# Redis `string2ll`, for INCR/DECR on stored values (one implementation with the parser's).
+resp = { path = "../resp" }
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+shard = { path = "../shard" }

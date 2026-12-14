@@ -677,3 +677,79 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     encoder; CR/LF sanitizing of client text in errors) and request linearization over the receive ring in 4.5; Redis's
     unauthenticated multibulk limit (`*` > 10 before AUTH) when AUTH exists; inline parsing rescans the line on every
     partial arrival (bounded by `max_inline`).
+
+### 4.5 In-memory KV + commands
+
+- [x] **4.5 In-memory KV + commands**: per-core hash table, string command dispatch, cross-shard forwarding over rings,
+  `crates/shard`. Tests: E2E with redis-cli for every supported command.
+  - Done: two new no_std + alloc crates (in the ci no-std list). `crates/shard` (no dependencies): `KeyHasher`
+    (wyhash-style, seeded per boot from RDRAND), `owner(hash, cores)` (multiply-shift on hash bits 24..56, clear of
+    hashbrown's bucket bits and its 7 control bits), and the command table `command::{COMMANDS, lookup, CmdError,
+    ErrText}` with Redis's exact error texts (unknown command/subcommand with the 128-byte argument cut and CR/LF mapped
+    to spaces, wrong arity, not an integer, overflow, syntax, OOM, NOPROTO). `crates/kv` (`hashbrown` 0.17 without
+    default features, the one new dependency): `Store` (a `HashTable<Entry>` keyed by the caller's hash, fallible
+    allocation everywhere, per-store byte accounting `entry_cost` = fixed overhead + `heap_cost(key)` + `heap_cost(value
+    footprint)`, where `heap_cost` rounds allocations above the 2 KiB slab sizes up to the power-of-two block the buddy
+    heap really takes, so the cap bounds real memory; only growth past the cap is refused, with Redis's `OOM` text),
+    `Value` (one allocation: header `{refs, len, cap}` + bytes; owner-only non-atomic reference count; `lend()` gives a
+    `Loan`, writes to a lent value copy on write) and `Fifo` (offset bookkeeping of a ring arena freed in allocation
+    order). Kernel `kv` (`kernel/src/kv/`): one store per core (24 MiB cap each), `execute(op, args)` on the owner;
+    remote commands are mesh requests of kind `KV`. A key of up to 40 bytes travels inside the message (the owner hashes
+    it again, a few ns); everything else a request lends (values, longer keys, multi-key lists, a large ECHO argument)
+    is copied into memory the connection owns and reaches only through raw pointers: a 32 KiB per-connection arena
+    (allocated on first use, carved FIFO; a request that finds it full stays in the socket until earlier ones retire),
+    or for larger requests a block of their own (a linearized request's buffer is handed over as that block, no second
+    copy; one such request per connection at a time). So no pointer into smoltcp's receive ring is ever lent (smoltcp
+    retags the whole ring mutably on every receive): requests are dequeued at parse time, which also reopens the TCP
+    window sooner. The reply payload carries the `Outcome` (OK, nil, integer, error, a value of up to 32 bytes copied,
+    or a `Loan` for larger values, streamed zero-copy from the owner's memory into the transmit buffer with
+    `bulk_header`, then given back in `KV_RELEASE` messages, 5 loans per message, from a queue that never grows past its
+    reservation). `server`: 16 sockets on port 6379 (echo stays on 7; `MAX_SOCKETS` 8 → 24), served on the BSP. Each
+    connection parses in place (a request that wraps the ring end is linearized into a `lin` buffer reserved with room
+    for its records), keeps up to 16 requests in a slot queue and writes replies from the head only (per-connection
+    order across cores); multi-key DEL/EXISTS and DBSIZE/FLUSHALL fan out to every owner and sum. In-flight requests are
+    bounded per core by credits ((PENDING − 8) / (cores − 1)) and per connection and core by a quarter of that; the
+    server starts each pass at the next connection; a `Blocked` bitmask per connection keeps one connection's requests
+    to one core in order. A dead connection sends nothing more (unsent requests are dropped), waits for the sent ones,
+    then relistens; one whose owner never answers stays out of service, counted (`stuck`) and logged after 60 s. Limits:
+    values up to `MAX_VALUE` (8 MiB − 33 KiB) and requests up to `MAX_FRAME` (8 MiB − 32 KiB), so the request buffer and
+    the stored value each fit one 8 MiB buddy block; a longer value gets `-ERR Protocol error: invalid bulk length` at
+    its `$` header and the connection closes. Protocol errors reply `-ERR Protocol error: ...` and close; HELLO 3 gets
+    NOPROTO (RESP2 only); HELLO's `id` is a per-connection counter. Commands: PING, ECHO, QUIT, SELECT, COMMAND (+ DOCS,
+    COUNT), GET, SET [NX|XX], GETSET, DEL, EXISTS, INCR, DECR, INCRBY, DECRBY, APPEND, STRLEN, DBSIZE, FLUSHALL. `xtask
+    run --redis <port>` forwards a host port to 6379. The serial `kv: report` line adds the server's own pass time and
+    stuck drains.
+  - Tests: host: `shard` 6 unit (pinned hashes, every byte matters, seed changes owners, spread over 1..=64 cores, owner
+    monotone, independence from the table bits) + 9 command-table tests (incl. a proptest over arity and error texts);
+    `kv` 11 unit (incl. buddy-block charging) + 3 proptests against a `BTreeMap` model (loans held across writes,
+    colliding hashes, a tight cap) + a deterministic loan/write interleaving run under miri (Stacked and Tree Borrows) +
+    `Fifo` (a unit test and a proptest against a model: ranges never overlap, a refusal only when no allowed gap fits).
+    Kernel (`kv::tests`, 23, an in-memory `Pipe` instead of a smoltcp socket): commands run on the owner core,
+    concurrent requests to every core, pipelined order across cores, a 4 MiB value through small buffers, requests
+    across the ring end (split at every byte), OOM over a core's cap and on the connection's buffers, protocol error
+    replies and closes, dead connections (drain, keep their memory until answered, send nothing unsent, loans returned
+    after a reset mid-reply), every command and its errors, no allocation on any core on the warm request path, credits
+    exhausted on a busy core and a full reactor table, fairness between connections hammering one core, fan-outs
+    interleaved with single-key commands, loans surviving writes, requests leaving the ring at once and lending owned
+    copies (the ring overwritten while the owner is busy), a full arena holding requests back and a 40 KB request
+    getting its own block, and a value one byte over the limit refused at its header. E2E (`xtask/src/redis.rs`, both
+    images, real `redis-cli` 8.0.5, needs `redis-tools`): a transcript of the commands and their exact output incl.
+    errors, commands on stdin, `--pipe` with 20000 commands, pipelined order, a 4 MiB value via `-x`, the largest value
+    (`MAX_VALUE`) via a raw client and one byte more refused at the header, protocol-error closes (incl. QUIT), clients
+    vanishing mid-pipeline, 2000 GET round trips and 100k pipelined commands; 119 checks per image. The Redis stage adds
+    ~1.4 s (release) and ~2 s (debug) to each image's e2e run (about 6 s each now; the two images run in parallel).
+  - Measured (KVM, 4 vCPUs, slirp): e2e release GET median 148–168 us, p99 276–377 us, pipelined SET/GET on one
+    connection 670–810 k commands/s over several runs (debug: 160–245 us median, 300–400 k/s); echo RTT median 127–146
+    us in the same runs. The server's own time per active pass is 1.2 us mean in release (18 us debug; `kv: report`), so
+    the ~20–40 us a GET adds over an echo is not server CPU: it is the extra wake of the owner core and the mesh round
+    trip (the BSP polls for the reply across passes) plus host and slirp noise. Copying lent arguments into the arena
+    (instead of lending ring bytes) did not move these figures beyond run-to-run noise (before: GET 148 us, 671 k/s); a
+    SET of the largest value (8 MiB) takes ~150 ms end to end through slirp (7 MiB before: 125 ms), its request buffer
+    handed over without a second copy. redis-benchmark (release, manual, before the copy): ~100 k req/s with `-c 8`,
+    ~1.0–1.26 M req/s with `-P 16`. Kernel tests: the 4 MiB round trip 82 ms (release).
+  - Follow-ups: values above ~8 MiB need per-core arenas or a non-buddy large-object allocator (7.1); the 16 MiB
+    `Limits::DEFAULT` stays the parser's default but the server uses its own `LIMITS`. hashbrown's `inline-more` is off
+    (no default features). The server runs on the BSP only until 4.3 (multiqueue) spreads connections. SET options
+    (EX/PX/KEEPTTL/GET), more commands, full `COMMAND`/`HELLO` replies and RESP3 in M8. Untested: the socket-level
+    smoltcp path in kernel tests (covered by e2e only), the 60 s stall reaper and the stuck-drain log, the release
+    queue's full path, and OOM on the arena's own allocation.

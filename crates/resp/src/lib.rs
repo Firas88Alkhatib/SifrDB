@@ -25,5 +25,5 @@ mod num;
 mod parse;
 
 pub use encode::{EncodeError, Encoder, Mark, Proto};
-pub use num::{DOUBLE_MAX_LEN, format_double};
+pub use num::{DOUBLE_MAX_LEN, format_double, parse_i64};
 pub use parse::{Arg, Limits, Parsed, ProtoError, parse};

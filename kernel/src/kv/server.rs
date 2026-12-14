@@ -1,0 +1,1765 @@
+//! The Redis server (roadmap 4.5): RESP2 over TCP port [`KV_PORT`] on the boot CPU's network stack, an [`App`] next to
+//! the echo server. Each connection ([`Conn`]) parses requests in place, runs each command on the owner of its key
+//! (here, or over the mesh: `super` module docs) and writes the replies back in request order.
+//!
+//! # A connection
+//!
+//! Requests are parsed (`resp::parse`) straight from the socket's receive buffer, which is a ring: the parser sees the
+//! bytes from the read position up to the ring's end ([`Pipe::rx_front`]). A parsed request is dispatched and then
+//! dequeued at once (which also reopens the TCP window): nothing keeps pointing into the receive buffer, which
+//! smoltcp borrows whole and mutably on every receive. A local command runs right there on the request's bytes;
+//! what a remote one lends its owner (a value, a key longer than [`INLINE_KEY`](super::INLINE_KEY), a key list, or
+//! ECHO's argument for its reply) is first copied into memory the connection owns: its arena ([`ARENA`] bytes,
+//! allocated on first use, carved in request order: `kvstore::Fifo`), or, for a request larger than that, a block of
+//! its own. A request that finds the arena full waits (still queued in the socket) until earlier ones retire. Only a
+//! request that crosses the ring's end, or that is larger than the ring (64 KiB; values go up to [`MAX_VALUE`]), is
+//! *linearized*: copied, as it arrives, into the connection's own buffer (grown on demand, fallibly), then parsed
+//! there; a large one's buffer is then handed to the request as its block (no second copy). Inline requests that need
+//! unescaping use a 64 KiB scratch buffer allocated on first use. While a request with a block of its own (or a
+//! fan-out) is in flight, parsing waits: one large request per connection at a time.
+//!
+//! Each parsed request takes one of the connection's [`DEPTH`] slots, in order (the connection's credits: a full
+//! queue stops parsing, and TCP's window then holds the client back). A local command (no key, or a key this core
+//! owns) completes at once; a remote one waits for its owner's reply. Replies are written from the head of the queue
+//! only, so they go out in request order whatever order the owners answer in; a reply that does not fit the transmit
+//! buffer is streamed (a large value) or waits for room. A slow owner holds up only the connections waiting on it:
+//! the requests to each core are bounded per core ([`Shared`]'s credits, a share of the reactor's `PENDING` table)
+//! and per connection and core (a quarter of that), and the server starts each pass at the next connection, so other
+//! cores' requests, every local command and the other connections keep going.
+//!
+//! Requests to one core leave in the order they were parsed (a request is not sent while an earlier one to the same
+//! core waits for a credit or ring room), so commands on one key run in order; local keys run at parse time, and no
+//! other core touches them.
+//!
+//! # Ending a connection
+//!
+//! QUIT and a protocol error (`-ERR Protocol error: ...`) end parsing; the socket is closed once that reply is
+//! queued. A peer that half-closes is answered, then closed. A connection that dies (reset, timeout) sends nothing
+//! more, but its requests already sent finish before the connection's state (arena, blocks) is reused: their owners
+//! may still read what they lend. Then the socket listens again. An owner that never answers keeps the socket out of
+//! service for good (counted, and logged after [`STALL`]).
+
+use alloc::{
+    alloc::{Layout, alloc, dealloc},
+    boxed::Box,
+    vec,
+    vec::Vec,
+};
+use core::{
+    future::Future,
+    mem::ManuallyDrop,
+    pin::Pin,
+    ptr::{self, NonNull},
+    slice,
+    task::{Context, Poll, Waker},
+};
+
+use kvstore::Fifo;
+
+use resp::{Arg, EncodeError, Encoder, Limits, Parsed, Proto, ProtoError};
+use shard::{Cmd, ErrText, KeyHasher, Route, command};
+use smoltcp::{
+    iface::{SocketHandle, SocketSet},
+    socket::tcp,
+    time::{Duration, Instant},
+};
+
+use super::{
+    Args, Fail, INLINE_KEY, KeyArg, KeyRef, Lent, Op, Outcome, RELEASE_BATCH, bare_message, execute, key_message,
+    keys_message, release_local,
+};
+use crate::{
+    cpu::{cpu_count, get_cpu_id, smp::call::MAX_CPUS},
+    mesh::Message,
+    net::{App, MAX_SOCKETS, SOCKET_BUFFER, Stack, StackError},
+    reactor::{self, PENDING, Request, RequestError},
+};
+
+/// The Redis port.
+pub const KV_PORT: u16 = 6379;
+/// Listening sockets (connections served at once).
+pub const KV_SOCKETS: usize = 16;
+/// Requests in flight per connection (parsed, reply not yet written).
+pub const DEPTH: usize = 16;
+/// Bytes of a slot's reply buffer: the longest error text (`shard::command::ERR_TEXT_MAX`) with `-` and CRLF, a
+/// HELLO reply, or a small bulk reply.
+pub const SLOT_BUF: usize = 352;
+const _: () = assert!(SLOT_BUF >= command::ERR_TEXT_MAX + 3);
+/// Arguments per request.
+pub const MAX_ARGS: usize = 1024;
+/// Bytes of a connection's arena for the arguments its requests lend (module docs).
+pub const ARENA: usize = 32 * 1024;
+/// Room a linearization buffer keeps after its request for the request's records (a key list of `MAX_ARGS` entries,
+/// a value record, alignment), so handing the buffer over needs no reallocation.
+const LIN_SLACK: usize = MAX_ARGS * size_of::<KeyRef>() + 64;
+/// Longest request: its linearization buffer, with `LIN_SLACK`, fits one 8 MiB block of the buddy heap (which rounds
+/// every large allocation up to a power of two: a request just over 8 MiB would take 16).
+pub const MAX_FRAME: usize = (8 << 20) - 32 * 1024;
+/// Longest value (any bulk argument): a SET of it fits `MAX_FRAME` with a key of up to ~1 KB, and the stored value
+/// (header included) one 8 MiB block. Longer: `-ERR Protocol error: invalid bulk length` at its `$` header, before
+/// any of it is uploaded, and the connection closes (Redis's answer above `proto-max-bulk-len`).
+pub const MAX_VALUE: usize = MAX_FRAME - 1024;
+const _: () = assert!(MAX_FRAME + LIN_SLACK <= 8 << 20 && MAX_VALUE + kvstore::value::HEADER <= 8 << 20);
+/// The parser's limits ([`MAX_VALUE`] bulk strings, [`MAX_FRAME`] requests, 1024 arguments, 64 KiB inline).
+pub const LIMITS: Limits = Limits { max_bulk_len: MAX_VALUE, max_frame: MAX_FRAME, ..Limits::DEFAULT };
+/// Requests in flight per destination core, at most: the reactor's `PENDING` table minus this reserve, shared by the
+/// other cores.
+const CREDIT_RESERVE: usize = 8;
+/// A linearization buffer larger than this is freed once its request is answered.
+const LIN_KEEP: usize = SOCKET_BUFFER;
+/// A connection with replies queued that the peer does not take for this long is reset (a vanished peer can leave the
+/// windows at zero for ever: `net::echo`).
+pub const STALL: Duration = Duration::from_secs(60);
+
+/// A connection's byte stream: received bytes (a ring, read in place) and room to send.
+pub(crate) trait Pipe {
+    /// The received bytes from the read position up to the ring's end (or the last byte).
+    fn rx_front(&mut self) -> &[u8];
+    /// All received bytes waiting (may be more than `rx_front` when they wrap).
+    fn rx_queued(&self) -> usize;
+    /// Size of the receive ring.
+    fn rx_capacity(&self) -> usize;
+    /// Drops `n <= rx_queued()` received bytes from the front.
+    fn rx_consume(&mut self, n: usize);
+    /// Moves up to `dst.len()` received bytes into `dst`, dequeued; how many.
+    fn rx_take(&mut self, dst: &mut [u8]) -> usize;
+    /// Free room in the transmit buffer (0 if the connection cannot send).
+    fn tx_room(&self) -> usize;
+    /// Queues up to `data.len()` bytes; how many.
+    fn tx_write(&mut self, data: &[u8]) -> usize;
+}
+
+impl Pipe for tcp::Socket<'_> {
+    #[inline]
+    fn rx_front(&mut self) -> &[u8] {
+        self.peek(usize::MAX).unwrap_or(&[])
+    }
+
+    #[inline]
+    fn rx_queued(&self) -> usize {
+        self.recv_queue()
+    }
+
+    fn rx_capacity(&self) -> usize {
+        self.recv_capacity()
+    }
+
+    fn rx_consume(&mut self, mut n: usize) {
+        while n > 0 {
+            match self.recv(|b| {
+                let k = b.len().min(n);
+                (k, k)
+            }) {
+                Ok(k) if k > 0 => n -= k,
+                _ => break,
+            }
+        }
+    }
+
+    fn rx_take(&mut self, dst: &mut [u8]) -> usize {
+        self.recv_slice(dst).unwrap_or(0)
+    }
+
+    #[inline]
+    fn tx_room(&self) -> usize {
+        if self.may_send() { self.send_capacity() - self.send_queue() } else { 0 }
+    }
+
+    #[inline]
+    fn tx_write(&mut self, data: &[u8]) -> usize {
+        self.send_slice(data).unwrap_or(0)
+    }
+}
+
+/// Counters of the server (owner core only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KvStats {
+    pub accepted: u64,
+    pub commands: u64,
+    /// Requests sent to another core (fan-out parts included).
+    pub forwarded: u64,
+    /// Requests that needed linearizing.
+    pub linearized: u64,
+    pub protocol_errors: u64,
+    pub relistens: u64,
+    pub stalled: u64,
+    /// Dead connections still waiting for an owner's answer after `STALL` (their socket stays out of service).
+    pub stuck_drains: u64,
+    /// Server passes in which a connection parsed, answered or wrote something, and their time (the server's share of
+    /// a KV round trip, without the stack's).
+    pub passes: u64,
+    pub pass_ns: u64,
+    pub pass_max_ns: u64,
+}
+
+/// State every connection of one server shares: the parser's argument array, per-core credits, loans to give back.
+pub(crate) struct Shared {
+    me: usize,
+    cores: usize,
+    hasher: KeyHasher,
+    argv: Box<[Arg]>,
+    /// Requests in flight per destination core.
+    credits: Box<[u16]>,
+    credit_max: u16,
+    /// Loans (core, raw) waiting to go back to their owners (`KV_RELEASE`, batched). Never grows past its initial
+    /// capacity: a reply whose loan finds it full is not retired until a flush makes room.
+    releases: Vec<(usize, usize)>,
+    /// The last connection id handed out (HELLO's `id`).
+    next_id: u64,
+    /// A connection took, answered or wrote something this pass (the pass is timed).
+    moved: bool,
+    pub(crate) stats: KvStats,
+}
+
+impl Shared {
+    pub(crate) fn new() -> Shared {
+        let cores = cpu_count().max(1);
+        let per_core = (PENDING - CREDIT_RESERVE) / (cores - 1).max(1);
+        Shared {
+            me: get_cpu_id(),
+            cores,
+            hasher: super::hasher(),
+            argv: vec![Arg::default(); MAX_ARGS].into_boxed_slice(),
+            credits: vec![0; cores].into_boxed_slice(),
+            credit_max: per_core.clamp(1, u16::MAX as usize) as u16,
+            releases: Vec::with_capacity(KV_SOCKETS * DEPTH),
+            next_id: 0,
+            moved: false,
+            stats: KvStats::default(),
+        }
+    }
+
+    /// Requests one connection may have in flight to one core: a quarter of the core's credits (at least 1), so a few
+    /// connections hammering one core leave credits to the others (with 4 cores 10 of 40; with 16, 2 of 8).
+    #[inline]
+    pub(crate) fn conn_credit_max(&self) -> u16 {
+        (self.credit_max / 4).max(1)
+    }
+
+    /// Takes a credit for a request of a connection (its per-core counts `mine`) to `dst`; false if the core's share
+    /// or the connection's is in flight.
+    #[inline]
+    fn take_credit(&mut self, mine: &mut [u16], dst: usize) -> bool {
+        let conn_max = self.conn_credit_max();
+        match (self.credits.get_mut(dst), mine.get_mut(dst)) {
+            (Some(c), Some(m)) if *c < self.credit_max && *m < conn_max => {
+                *c += 1;
+                *m += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn return_credit(&mut self, mine: &mut [u16], dst: usize) {
+        if let Some(c) = self.credits.get_mut(dst) {
+            *c = c.saturating_sub(1);
+        }
+        if let Some(m) = mine.get_mut(dst) {
+            *m = m.saturating_sub(1);
+        }
+    }
+
+    /// Whether a loan of `core` can be queued for release now (flushing first if the queue is full).
+    fn release_room(&mut self, core: usize) -> bool {
+        if core == self.me || self.releases.len() < self.releases.capacity() {
+            return true;
+        }
+        self.flush_releases();
+        self.releases.len() < self.releases.capacity()
+    }
+
+    /// A reply's loan is done with: released here if this core made it, else queued for its owner.
+    fn release(&mut self, core: usize, raw: usize) {
+        if core == self.me {
+            // SAFETY: a loan made on this core by `execute` (local path), given back once, after its bytes were
+            // written out.
+            unsafe { release_local(raw) };
+        } else {
+            self.releases.push((core, raw));
+        }
+    }
+
+    /// Sends the queued loans back, up to `RELEASE_BATCH` per message; what a full ring refuses stays queued.
+    pub(crate) fn flush_releases(&mut self) {
+        while let Some(&(core, _)) = self.releases.first() {
+            let mut m = Message::new(reactor::kinds::KV_RELEASE, 0);
+            let mut n = 0;
+            for &(c, raw) in self.releases.iter().filter(|(c, _)| *c == core).take(RELEASE_BATCH) {
+                debug_assert_eq!(c, core);
+                m.payload[1 + n] = raw as u64;
+                n += 1;
+            }
+            m.payload[0] = n as u64;
+            if reactor::notify(core, m).is_err() {
+                // Keep them (and the order of the rest): the owner drains its ring, the next pass retries.
+                return;
+            }
+            let mut left = n;
+            self.releases.retain(|&(c, _)| {
+                if c == core && left > 0 {
+                    left -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    /// Loans waiting to go back.
+    pub(crate) fn pending_releases(&self) -> usize {
+        self.releases.len()
+    }
+}
+
+/// Test hooks: the per-core credit limit and the credits in use.
+#[cfg(test)]
+impl Shared {
+    pub(crate) fn credit_max(&self) -> u16 {
+        self.credit_max
+    }
+
+    pub(crate) fn set_credit_max(&mut self, max: u16) {
+        self.credit_max = max;
+    }
+
+    /// Requests to `dst` in flight now.
+    pub(crate) fn credits_in_use(&self, dst: usize) -> u16 {
+        self.credits.get(dst).copied().unwrap_or(0)
+    }
+}
+
+/// Where a slot's reply bytes are.
+#[derive(Clone, Copy, Debug)]
+enum Reply {
+    /// Encoded in the slot's buffer.
+    Buf,
+    /// A bulk string streamed from lent bytes (a value's loan, or the request's own copy of ECHO/PING's argument).
+    Bulk { ptr: *const u8, len: usize, loan: Option<(usize, usize)> },
+}
+
+/// The owned memory a request's lent arguments live in until its slot retires (module docs).
+#[derive(Clone, Copy, Debug)]
+enum Home {
+    None,
+    /// A range of the connection's arena ending at `end` (freed in request order).
+    Arena {
+        end: usize,
+    },
+    /// A block of its own: the buffer of a `Vec<u8>` of capacity `cap`, given up (a large request's copy, or its
+    /// linearization buffer handed over).
+    Block {
+        ptr: NonNull<u8>,
+        cap: usize,
+    },
+}
+
+enum SlotState {
+    Free,
+    /// The reply is ready to write.
+    Ready,
+    /// For core `dst`, not sent yet (no credit, or an earlier request to `dst` is not out yet).
+    Waiting {
+        dst: usize,
+        msg: Message,
+    },
+    /// Sent (or being sent) to `dst`.
+    Remote {
+        dst: usize,
+        msg: Message,
+        req: Request,
+    },
+    /// The connection's fan-out (`Fan`) answers it.
+    Fan,
+}
+
+/// One request in flight on a connection.
+struct Slot {
+    state: SlotState,
+    /// What it lends lives here.
+    home: Home,
+    /// It holds a block of its own or the fan-out: no parsing until it is answered.
+    lends: bool,
+    /// Close the connection once this reply is queued (QUIT, a protocol error).
+    close_after: bool,
+    reply: Reply,
+    /// Bytes of a streamed reply already queued.
+    sent: usize,
+    buf_len: usize,
+    buf: [u8; SLOT_BUF],
+}
+
+impl Slot {
+    fn new() -> Slot {
+        Slot {
+            state: SlotState::Free,
+            home: Home::None,
+            lends: false,
+            close_after: false,
+            reply: Reply::Buf,
+            sent: 0,
+            buf_len: 0,
+            buf: [0; SLOT_BUF],
+        }
+    }
+
+    /// Encodes a reply into the buffer; the slot is ready.
+    fn put(&mut self, f: impl FnOnce(&mut Encoder<'_>) -> Result<(), EncodeError>) {
+        let mut e = Encoder::new(&mut self.buf, Proto::Resp2);
+        let len = match f(&mut e) {
+            Ok(()) => e.len(),
+            Err(_) => {
+                // Every reply built here fits `SLOT_BUF` (sizes checked at compile time or bounded by `SMALL`).
+                debug_assert!(false, "kv: a reply did not fit its slot");
+                let mut e = Encoder::new(&mut self.buf, Proto::Resp2);
+                let _ = e.error(b"ERR internal error");
+                e.len()
+            }
+        };
+        self.buf_len = len;
+        self.reply = Reply::Buf;
+        self.state = SlotState::Ready;
+    }
+
+    /// Ready with no reply (a dead connection's request that is never sent).
+    fn nothing(&mut self) {
+        self.buf_len = 0;
+        self.reply = Reply::Buf;
+        self.state = SlotState::Ready;
+    }
+
+    fn error(&mut self, text: &[u8]) {
+        self.put(|e| e.error(text));
+    }
+
+    fn simple(&mut self, text: &[u8]) {
+        self.put(|e| e.simple(text));
+    }
+
+    fn integer(&mut self, v: i64) {
+        self.put(|e| e.integer(v));
+    }
+
+    fn outcome(&mut self, o: Outcome) {
+        match o {
+            Outcome::Ok => self.simple(b"OK"),
+            Outcome::Nil => self.put(|e| e.null()),
+            Outcome::Int(v) => self.integer(v),
+            Outcome::Err(f) => self.error(f.text()),
+            Outcome::Small { len, bytes } => self.put(|e| e.bulk(&bytes[..usize::from(len)])),
+            Outcome::Loan { ptr, len, raw, core } => {
+                self.reply = Reply::Bulk { ptr, len, loan: Some((core, raw)) };
+                self.state = SlotState::Ready;
+            }
+        }
+    }
+
+    /// Queues as much of the reply as fits; whether all of it is queued.
+    fn write(&mut self, pipe: &mut impl Pipe) -> bool {
+        match self.reply {
+            Reply::Buf => {
+                if pipe.tx_room() < self.buf_len {
+                    return false;
+                }
+                let n = pipe.tx_write(&self.buf[..self.buf_len]);
+                debug_assert_eq!(n, self.buf_len);
+                true
+            }
+            Reply::Bulk { ptr, len, .. } => {
+                let mut hdr = [0u8; 24];
+                let mut e = Encoder::new(&mut hdr, Proto::Resp2);
+                // 24 bytes hold `$` + 20 digits + CRLF.
+                let _ = e.bulk_header(len);
+                let h = e.len();
+                let total = h + len + 2;
+                while self.sent < total {
+                    let room = pipe.tx_room();
+                    if room == 0 {
+                        return false;
+                    }
+                    let piece: &[u8] = if self.sent < h {
+                        &hdr[self.sent..h]
+                    } else if self.sent < h + len {
+                        let at = self.sent - h;
+                        // SAFETY: `ptr..ptr+len` stays valid and unwritten until the slot retires: a value's loan (the
+                        // owner changes and frees nothing it lent) or the slot's own copy in its home, which nothing
+                        // writes while the slot holds it.
+                        unsafe { slice::from_raw_parts(ptr.add(at), len - at) }
+                    } else {
+                        &b"\r\n"[self.sent - h - len..]
+                    };
+                    let n = pipe.tx_write(&piece[..piece.len().min(room)]);
+                    if n == 0 {
+                        return false;
+                    }
+                    self.sent += n;
+                }
+                true
+            }
+        }
+    }
+}
+
+/// A connection's arena: [`ARENA`] bytes reached only through raw pointers derived from `base` (never a reference to
+/// the whole), carved in request order (module docs). Leaked if dropped with ranges live (their owners may read them).
+struct Arena {
+    base: NonNull<u8>,
+    fifo: Fifo,
+}
+
+const ARENA_LAYOUT: Layout = match Layout::from_size_align(ARENA, 8) {
+    Ok(l) => l,
+    Err(_) => panic!("kv: arena layout"),
+};
+
+impl Arena {
+    fn try_new() -> Option<Arena> {
+        // SAFETY: a nonzero size.
+        let p = unsafe { alloc(ARENA_LAYOUT) };
+        Some(Arena { base: NonNull::new(p)?, fifo: Fifo::new(ARENA) })
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        if self.fifo.live() == 0 {
+            // SAFETY: allocated with this layout in `try_new`; no range is lent any more.
+            unsafe { dealloc(self.base.as_ptr(), ARENA_LAYOUT) };
+        }
+    }
+}
+
+/// A linearization buffer holding a whole parsed request (`len` bytes, capacity `cap`), its vector given up.
+#[derive(Clone, Copy)]
+struct LinBuf {
+    base: *mut u8,
+    len: usize,
+    cap: usize,
+}
+
+/// Bytes a lent string takes in its home (records stay 8-aligned after it).
+#[inline]
+fn lent_size(len: usize) -> usize {
+    len.next_multiple_of(8)
+}
+
+/// Lays out one request's lent arguments in its home, `[base + at, base + end)`, through raw pointers only. `own`:
+/// the request's input (address, length) when it is the start of that same memory (a linearization buffer handed
+/// over): its arguments are pointed to there, not copied.
+struct Writer {
+    base: *mut u8,
+    at: usize,
+    end: usize,
+    own: Option<(usize, usize)>,
+}
+
+impl Writer {
+    /// Owned bytes equal to `data`: a copy, or `data`'s place in the handed-over buffer.
+    fn bytes(&mut self, data: &[u8]) -> *const u8 {
+        let addr = data.as_ptr() as usize;
+        if let Some((start, len)) = self.own
+            && addr >= start
+            && addr + data.len() <= start + len
+        {
+            return self.base.wrapping_add(addr - start);
+        }
+        assert!(self.end.saturating_sub(self.at) >= data.len(), "kv: lent arguments outgrew their home");
+        let p = self.base.wrapping_add(self.at);
+        // SAFETY: `[at, at + len)` lies inside this request's home (checked above), which no reference covers and no
+        // other request uses; `data` is elsewhere (the socket's buffer, the scratch buffer, or the input part of a
+        // handed-over buffer, which ends before `at`).
+        unsafe { ptr::copy_nonoverlapping(data.as_ptr(), p, data.len()) };
+        self.at += lent_size(data.len());
+        p
+    }
+
+    /// Room for `n` `T`s, 8-aligned, in the home.
+    fn reserve<T>(&mut self, n: usize) -> *mut T {
+        const { assert!(align_of::<T>() <= 8) };
+        let addr = self.base as usize + self.at;
+        self.at += addr.next_multiple_of(8) - addr;
+        let size = n * size_of::<T>();
+        assert!(self.end.saturating_sub(self.at) >= size, "kv: lent records outgrew their home");
+        let p = self.base.wrapping_add(self.at).cast::<T>();
+        self.at += size;
+        p
+    }
+}
+
+/// Where `place` put a request's lent arguments.
+enum Placed {
+    /// Write them with this, into this home; `true`: the linearization buffer was handed over.
+    At(Writer, Home, bool),
+    /// The arena has no room now: retry once earlier requests retire.
+    Full,
+    Oom,
+}
+
+/// What `dispatch` did with a request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dispatch {
+    Done,
+    /// Not taken (the arena is full): leave it queued and parse it again later.
+    Retry,
+    /// Taken, and it keeps the linearization buffer.
+    TookLin,
+}
+
+/// One part of a fan-out: a request to one core.
+enum Part {
+    Idle,
+    Waiting(Message),
+    Sent { msg: Message, req: Request },
+}
+
+/// A command run on several cores at once (multi-key DEL/EXISTS, DBSIZE, FLUSHALL), at most one per connection.
+struct Fan {
+    parts: Box<[Part]>,
+    /// Parts not answered yet.
+    open: usize,
+    /// Integers summed so far (the local part's included).
+    sum: i64,
+    op: Op,
+    fail: Option<Fail>,
+}
+
+/// Cores a pass must not send to any more on this connection (an earlier request to them is still unsent).
+struct Blocked([u64; 4]);
+
+const _: () = assert!(MAX_CPUS <= 256, "Blocked holds 256 cores");
+
+impl Blocked {
+    fn has(&self, core: usize) -> bool {
+        self.0.get(core / 64).is_some_and(|w| w >> (core % 64) & 1 == 1)
+    }
+
+    fn set(&mut self, core: usize) {
+        if let Some(w) = self.0.get_mut(core / 64) {
+            *w |= 1 << (core % 64);
+        }
+    }
+}
+
+/// Polls a request once without a waker: the device poll runs every pass, so it is simply polled again.
+fn poll_request(req: &mut Request) -> Poll<Result<Message, RequestError>> {
+    let mut cx = Context::from_waker(Waker::noop());
+    Pin::new(req).poll(&mut cx)
+}
+
+/// One client connection (module docs).
+pub(crate) struct Conn {
+    slots: Box<[Slot]>,
+    head: usize,
+    len: usize,
+    /// The request being linearized (`lin_active`: still arriving), or an empty buffer kept for the next one.
+    lin: Vec<u8>,
+    lin_active: bool,
+    scratch: Option<Box<[u8]>>,
+    arena: Option<Arena>,
+    /// Queued slots that hold a block of their own or the fan-out.
+    lent: usize,
+    /// Keys of a multi-key command while it is split by owner (not lent: the lent list is in the request's home).
+    keys: Box<[KeyRef]>,
+    fan: Fan,
+    /// This connection's requests in flight per core (its share of `Shared`'s credits).
+    inflight: Box<[u16]>,
+    /// HELLO's `id` (0: not assigned yet).
+    id: u64,
+    /// No more parsing: a reply that closes the connection is queued.
+    closing: bool,
+    /// That reply is queued: close the socket.
+    close: bool,
+    /// The connection is gone: replies are dropped, in-flight requests finish before the socket is reused.
+    dead: bool,
+    /// When it died with requests in flight, and whether that was logged as stuck.
+    dead_at: Option<Instant>,
+    stuck: bool,
+    /// The established connection was counted.
+    counted: bool,
+    /// (send queue, slots, receive queue) when the connection last moved.
+    watch: (usize, usize, usize),
+    progress_at: Instant,
+}
+
+impl Conn {
+    pub(crate) fn new(cores: usize) -> Conn {
+        Conn {
+            slots: (0..DEPTH).map(|_| Slot::new()).collect(),
+            head: 0,
+            len: 0,
+            lin: Vec::new(),
+            lin_active: false,
+            scratch: None,
+            arena: None,
+            lent: 0,
+            keys: vec![KeyRef::default(); MAX_ARGS].into_boxed_slice(),
+            fan: Fan { parts: (0..cores).map(|_| Part::Idle).collect(), open: 0, sum: 0, op: Op::DbSize, fail: None },
+            inflight: vec![0; cores].into_boxed_slice(),
+            id: 0,
+            closing: false,
+            close: false,
+            dead: false,
+            dead_at: None,
+            stuck: false,
+            counted: false,
+            watch: (0, 0, 0),
+            progress_at: Instant::ZERO,
+        }
+    }
+
+    /// Requests in flight or replies not yet written.
+    pub(crate) fn queued(&self) -> usize {
+        self.len
+    }
+
+    /// The connection asked to be closed (its closing reply is queued).
+    #[cfg(test)]
+    pub(crate) fn wants_close(&self) -> bool {
+        self.close
+    }
+
+    /// Back to a fresh connection (the socket listens again). Only when nothing is queued.
+    fn reset(&mut self) {
+        debug_assert_eq!(self.len, 0);
+        self.head = 0;
+        self.lin.clear();
+        if self.lin.capacity() > LIN_KEEP {
+            self.lin = Vec::new();
+        }
+        self.lin_active = false;
+        self.lent = 0;
+        self.id = 0;
+        self.closing = false;
+        self.close = false;
+        self.dead = false;
+        self.dead_at = None;
+        self.stuck = false;
+        self.counted = false;
+    }
+
+    fn slot_index(&self, i: usize) -> usize {
+        (self.head + i) % DEPTH
+    }
+
+    /// One pass over a live connection: progress of requests in flight, replies written, new requests parsed and
+    /// dispatched, their remote parts sent, and the replies that completed at once written. Whether anything moved
+    /// or is still in flight.
+    pub(crate) fn poll(&mut self, pipe: &mut impl Pipe, sh: &mut Shared) -> bool {
+        if self.id == 0 {
+            sh.next_id += 1;
+            self.id = sh.next_id;
+        }
+        self.progress(sh);
+        let mut worked = self.retire(Some(&mut *pipe), sh);
+        worked |= self.parse(pipe, sh);
+        self.progress(sh);
+        worked |= self.retire(Some(pipe), sh);
+        sh.moved |= worked;
+        worked || self.len != 0
+    }
+
+    /// A dead connection: sends nothing more (requests not sent yet are dropped), lets the sent ones finish and
+    /// writes nothing. Whether any are left.
+    pub(crate) fn drain(&mut self, sh: &mut Shared) -> bool {
+        self.dead = true;
+        self.abandon_unsent(sh);
+        self.progress(sh);
+        self.abandon_unsent(sh);
+        self.retire(None::<&mut NoPipe>, sh);
+        self.len != 0
+    }
+
+    /// Drops the requests of a dead connection that have not gone out (their slots retire without a reply).
+    fn abandon_unsent(&mut self, sh: &mut Shared) {
+        for i in 0..self.len {
+            let idx = self.slot_index(i);
+            let slot = &mut self.slots[idx];
+            match &slot.state {
+                SlotState::Waiting { .. } => slot.nothing(),
+                SlotState::Remote { dst, req, .. } if !req.is_sent() => {
+                    sh.return_credit(&mut self.inflight, *dst);
+                    slot.nothing();
+                }
+                SlotState::Fan => {
+                    let fan = &mut self.fan;
+                    for (dst, part) in fan.parts.iter_mut().enumerate() {
+                        match part {
+                            Part::Waiting(_) => {}
+                            Part::Sent { req, .. } if !req.is_sent() => sh.return_credit(&mut self.inflight, dst),
+                            _ => continue,
+                        }
+                        *part = Part::Idle;
+                        fan.open -= 1;
+                    }
+                    if fan.open == 0 {
+                        slot.nothing();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Sends what may be sent and collects answers, in queue order.
+    fn progress(&mut self, sh: &mut Shared) {
+        let mut blocked = Blocked([0; 4]);
+        for i in 0..self.len {
+            let idx = self.slot_index(i);
+            if matches!(self.slots[idx].state, SlotState::Fan) {
+                if self.fan_progress(sh, &mut blocked) {
+                    let fan = &self.fan;
+                    let o = match (fan.fail, fan.op) {
+                        (Some(f), _) => Outcome::Err(f),
+                        (None, Op::FlushAll) => Outcome::Ok,
+                        (None, _) => Outcome::Int(fan.sum),
+                    };
+                    self.slots[idx].outcome(o);
+                }
+                continue;
+            }
+            let slot = &mut self.slots[idx];
+            if let SlotState::Waiting { dst, msg } = slot.state {
+                if self.dead {
+                    continue;
+                }
+                if blocked.has(dst) || !sh.take_credit(&mut self.inflight, dst) {
+                    blocked.set(dst);
+                    continue;
+                }
+                sh.stats.forwarded += 1;
+                slot.state = SlotState::Remote { dst, msg, req: reactor::request(dst, msg) };
+            }
+            let SlotState::Remote { dst, msg, req } = &mut slot.state else { continue };
+            let (dst, msg) = (*dst, *msg);
+            if self.dead && !req.is_sent() {
+                continue;
+            }
+            let polled = poll_request(req);
+            let sent = req.is_sent();
+            match polled {
+                Poll::Ready(Ok(reply)) => {
+                    sh.return_credit(&mut self.inflight, dst);
+                    slot.outcome(Outcome::from_reply(dst, &reply));
+                }
+                Poll::Ready(Err(RequestError::Busy)) => {
+                    // The reactor's table is full (other users): try again later, in order.
+                    sh.return_credit(&mut self.inflight, dst);
+                    slot.state = SlotState::Waiting { dst, msg };
+                    blocked.set(dst);
+                }
+                Poll::Ready(Err(_)) => {
+                    sh.return_credit(&mut self.inflight, dst);
+                    slot.outcome(Outcome::Err(Fail::Internal));
+                }
+                Poll::Pending if !sent => blocked.set(dst),
+                Poll::Pending => {}
+            }
+        }
+    }
+
+    /// Advances the fan-out; whether it is complete.
+    fn fan_progress(&mut self, sh: &mut Shared, blocked: &mut Blocked) -> bool {
+        let (fan, inflight, dead) = (&mut self.fan, &mut self.inflight, self.dead);
+        for (dst, part) in fan.parts.iter_mut().enumerate() {
+            if let Part::Waiting(msg) = *part {
+                if dead {
+                    continue;
+                }
+                if blocked.has(dst) || !sh.take_credit(inflight, dst) {
+                    blocked.set(dst);
+                    continue;
+                }
+                sh.stats.forwarded += 1;
+                *part = Part::Sent { msg, req: reactor::request(dst, msg) };
+            }
+            if let Part::Sent { msg, req } = part {
+                let msg = *msg;
+                if dead && !req.is_sent() {
+                    continue;
+                }
+                let polled = poll_request(req);
+                let sent = req.is_sent();
+                match polled {
+                    Poll::Ready(Ok(reply)) => {
+                        sh.return_credit(inflight, dst);
+                        match Outcome::from_reply(dst, &reply) {
+                            Outcome::Int(v) => fan.sum += v,
+                            Outcome::Ok => {}
+                            Outcome::Err(f) => fan.fail = Some(f),
+                            _ => fan.fail = Some(Fail::Internal),
+                        }
+                        *part = Part::Idle;
+                        fan.open -= 1;
+                    }
+                    Poll::Ready(Err(RequestError::Busy)) => {
+                        sh.return_credit(inflight, dst);
+                        *part = Part::Waiting(msg);
+                        blocked.set(dst);
+                    }
+                    Poll::Ready(Err(_)) => {
+                        sh.return_credit(inflight, dst);
+                        fan.fail = Some(Fail::Internal);
+                        *part = Part::Idle;
+                        fan.open -= 1;
+                    }
+                    Poll::Pending if !sent => blocked.set(dst),
+                    Poll::Pending => {}
+                }
+            }
+        }
+        fan.open == 0
+    }
+
+    /// Writes the ready replies at the head of the queue, in order, and retires them (their homes freed). Whether any
+    /// was retired.
+    fn retire<P: Pipe>(&mut self, mut pipe: Option<&mut P>, sh: &mut Shared) -> bool {
+        let mut worked = false;
+        while self.len > 0 {
+            let idx = self.head;
+            let slot = &mut self.slots[idx];
+            if !matches!(slot.state, SlotState::Ready) {
+                break;
+            }
+            let before = slot.sent;
+            if let Some(p) = pipe.as_deref_mut()
+                && !self.dead
+                && !slot.write(p)
+            {
+                worked |= slot.sent != before;
+                break;
+            }
+            if let Reply::Bulk { loan: Some((core, raw)), .. } = slot.reply {
+                if !sh.release_room(core) {
+                    // The release queue is full and its owners' rings too: retire later (a streamed reply is not
+                    // written twice: `sent` stays).
+                    break;
+                }
+                sh.release(core, raw);
+            }
+            let home = slot.home;
+            if slot.lends {
+                self.lent -= 1;
+            }
+            if slot.close_after {
+                self.close = true;
+            }
+            slot.state = SlotState::Free;
+            slot.home = Home::None;
+            slot.reply = Reply::Buf;
+            slot.sent = 0;
+            slot.lends = false;
+            slot.close_after = false;
+            self.head = (self.head + 1) % DEPTH;
+            self.len -= 1;
+            self.free_home(home);
+            worked = true;
+        }
+        worked
+    }
+
+    /// Gives a retired request's home back.
+    fn free_home(&mut self, home: Home) {
+        match home {
+            Home::None => {}
+            Home::Arena { end } => {
+                if let Some(a) = self.arena.as_mut() {
+                    a.fifo.free(end);
+                }
+            }
+            Home::Block { ptr, cap } => {
+                // SAFETY: the buffer of a `Vec<u8>` of capacity `cap` given up in `place` (or `linearize`); its
+                // request is answered, so nothing reads it any more.
+                let v = unsafe { Vec::from_raw_parts(ptr.as_ptr(), 0, cap) };
+                if self.lin.capacity() == 0 && cap <= LIN_KEEP {
+                    self.lin = v;
+                }
+            }
+        }
+    }
+
+    /// Parses and dispatches requests while slots are free (module docs); whether any was taken.
+    fn parse(&mut self, pipe: &mut impl Pipe, sh: &mut Shared) -> bool {
+        let mut worked = false;
+        while !self.closing && self.lent == 0 && self.len < DEPTH {
+            if self.lin_active {
+                match self.linearize(pipe, sh) {
+                    Some(true) => {
+                        worked = true;
+                        continue;
+                    }
+                    Some(false) => return worked,
+                    None => return true,
+                }
+            }
+            let (queued, capacity) = (pipe.rx_queued(), pipe.rx_capacity());
+            let input = pipe.rx_front();
+            if input.is_empty() {
+                return worked;
+            }
+            let wrapped = queued > input.len();
+            let mut scratch = self.scratch.take();
+            let result = resp::parse(input, &LIMITS, scratch.as_deref_mut().unwrap_or(&mut []), &mut sh.argv);
+            match result {
+                Ok(Parsed::Command { argc, consumed }) => {
+                    let used = scratch.is_some() && sh.argv[..argc].iter().any(|a| a.in_scratch());
+                    let sc: &[u8] = scratch.as_deref().unwrap_or(&[]);
+                    let d = self.dispatch(sh, argc, input, sc, None, used);
+                    self.scratch = scratch;
+                    if d == Dispatch::Retry {
+                        return worked;
+                    }
+                    // Nothing points into the receive buffer any more (module docs).
+                    pipe.rx_consume(consumed);
+                    worked = true;
+                }
+                Ok(Parsed::Empty { consumed }) => {
+                    self.scratch = scratch;
+                    pipe.rx_consume(consumed);
+                    worked = true;
+                }
+                Ok(Parsed::Incomplete { min_len }) => {
+                    self.scratch = scratch;
+                    // The request crosses the ring's end, or can never fit the ring: linearize it.
+                    if wrapped || min_len > capacity {
+                        self.lin_active = true;
+                        sh.stats.linearized += 1;
+                        continue;
+                    }
+                    return worked;
+                }
+                Err(ProtoError::ScratchTooSmall) if scratch.is_none() => {
+                    let mut v = Vec::new();
+                    if v.try_reserve_exact(LIMITS.max_inline).is_err() {
+                        self.fail_oom();
+                        return true;
+                    }
+                    v.resize(LIMITS.max_inline, 0);
+                    self.scratch = Some(v.into_boxed_slice());
+                }
+                Err(e) => {
+                    self.scratch = scratch;
+                    self.protocol_error(sh, e);
+                    return true;
+                }
+            }
+        }
+        worked
+    }
+
+    /// Moves the next bytes of the request being linearized into `lin` and parses it: `Some(true)` dispatched (or
+    /// an empty request), `Some(false)` waiting for bytes, `None` failed (an error reply is queued).
+    fn linearize(&mut self, pipe: &mut impl Pipe, sh: &mut Shared) -> Option<bool> {
+        loop {
+            let mut scratch = self.scratch.take();
+            let result = if self.lin.is_empty() {
+                Ok(Parsed::Incomplete { min_len: 1 })
+            } else {
+                resp::parse(&self.lin, &LIMITS, scratch.as_deref_mut().unwrap_or(&mut []), &mut sh.argv)
+            };
+            match result {
+                Ok(Parsed::Command { argc, consumed }) => {
+                    debug_assert_eq!(consumed, self.lin.len(), "kv: linearized past a request");
+                    self.lin_active = false;
+                    let used = scratch.is_some() && sh.argv[..argc].iter().any(|a| a.in_scratch());
+                    // From here the buffer is reached through its own pointer only: `dispatch` may hand it to the
+                    // request (its arguments then lent in place, no second copy).
+                    let mut lin = ManuallyDrop::new(core::mem::take(&mut self.lin));
+                    let buf = LinBuf { base: lin.as_mut_ptr(), len: lin.len(), cap: lin.capacity() };
+                    // SAFETY: the vector's `len` initialized bytes, read through its pointer while the vector itself
+                    // is not touched (it is rebuilt below only if `dispatch` did not keep the buffer).
+                    let input = unsafe { slice::from_raw_parts(buf.base, buf.len) };
+                    let d = self.dispatch(sh, argc, input, scratch.as_deref().unwrap_or(&[]), Some(buf), used);
+                    debug_assert!(d != Dispatch::Retry, "kv: a linearized request is always taken");
+                    if d != Dispatch::TookLin {
+                        let mut v = ManuallyDrop::into_inner(lin);
+                        v.clear();
+                        // A large buffer is freed, not kept.
+                        self.lin = if v.capacity() > LIN_KEEP { Vec::new() } else { v };
+                    }
+                    self.scratch = scratch;
+                    return Some(true);
+                }
+                Ok(Parsed::Empty { .. }) => {
+                    self.scratch = scratch;
+                    self.lin.clear();
+                    self.lin_active = false;
+                    return Some(true);
+                }
+                Ok(Parsed::Incomplete { min_len }) => {
+                    self.scratch = scratch;
+                    let have = self.lin.len();
+                    let queued = pipe.rx_queued();
+                    let front = pipe.rx_front();
+                    let Some(&first) = self.lin.first().or(front.first()) else { return Some(false) };
+                    // Multibulk: exactly up to `min_len` (never past the request). Inline: up to its `\n`.
+                    let want = if first == b'*' {
+                        min_len - have
+                    } else {
+                        match front.iter().position(|&b| b == b'\n') {
+                            Some(i) => i + 1,
+                            None => front.len(),
+                        }
+                    };
+                    if want == 0 || queued == 0 {
+                        return Some(false);
+                    }
+                    let want = want.min(queued);
+                    // `LIN_SLACK` more: the request's records fit after it if the buffer is handed over.
+                    if self.lin.try_reserve_exact(want + LIN_SLACK).is_err() {
+                        self.fail_oom();
+                        return None;
+                    }
+                    self.lin.resize(have + want, 0);
+                    let got = pipe.rx_take(&mut self.lin[have..]);
+                    self.lin.truncate(have + got);
+                    if got == 0 {
+                        return Some(false);
+                    }
+                }
+                Err(ProtoError::ScratchTooSmall) if scratch.is_none() => {
+                    let mut v = Vec::new();
+                    if v.try_reserve_exact(LIMITS.max_inline).is_err() {
+                        self.fail_oom();
+                        return None;
+                    }
+                    v.resize(LIMITS.max_inline, 0);
+                    self.scratch = Some(v.into_boxed_slice());
+                }
+                Err(e) => {
+                    self.scratch = scratch;
+                    self.protocol_error(sh, e);
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Queues `-ERR <protocol error>` and closes after it.
+    fn protocol_error(&mut self, sh: &mut Shared, e: ProtoError) {
+        sh.stats.protocol_errors += 1;
+        let mut text = ErrText::new();
+        text.push(b"ERR ");
+        let mut w = FmtText(&mut text);
+        let _ = core::fmt::write(&mut w, format_args!("{e}"));
+        let idx = self.push_slot();
+        let slot = &mut self.slots[idx];
+        slot.error(text.as_bytes());
+        slot.close_after = true;
+        self.closing = true;
+        self.lin_active = false;
+    }
+
+    /// Out of memory for a request's own buffers: `-OOM ...` and close (the request cannot be skipped).
+    fn fail_oom(&mut self) {
+        let idx = self.push_slot();
+        self.slot_oom(idx);
+    }
+
+    /// Slot `idx` answers `-OOM ...` and closes the connection.
+    fn slot_oom(&mut self, idx: usize) {
+        let slot = &mut self.slots[idx];
+        slot.error(command::ERR_OOM);
+        slot.close_after = true;
+        self.closing = true;
+        self.lin_active = false;
+    }
+
+    /// Takes the next slot (the caller checked there is one).
+    fn push_slot(&mut self) -> usize {
+        debug_assert!(self.len < DEPTH);
+        let idx = self.slot_index(self.len);
+        self.len += 1;
+        idx
+    }
+
+    /// Gives back the slot just taken (its request waits for arena room).
+    fn unpush_slot(&mut self, sh: &mut Shared) {
+        self.len -= 1;
+        sh.stats.commands -= 1;
+        let idx = self.slot_index(self.len);
+        self.slots[idx].state = SlotState::Free;
+    }
+
+    /// Owned memory for `need` bytes of a request's lent arguments, `records` of them its records (with alignment):
+    /// the arena if it fits, else (a linearized request without scratch arguments) its own buffer, else a block.
+    fn place(&mut self, need: usize, records: usize, lin: Option<LinBuf>, scratch_used: bool) -> Placed {
+        if need <= ARENA {
+            if self.arena.is_none() {
+                match Arena::try_new() {
+                    Some(a) => self.arena = Some(a),
+                    None => return Placed::Oom,
+                }
+            }
+            if let Some(a) = self.arena.as_mut()
+                && let Some((start, end)) = a.fifo.alloc(need)
+            {
+                let base = a.base.as_ptr().wrapping_add(start);
+                return Placed::At(Writer { base, at: 0, end: end - start, own: None }, Home::Arena { end }, false);
+            }
+            if lin.is_none() {
+                return Placed::Full;
+            }
+        }
+        if let Some(l) = lin
+            && !scratch_used
+            && l.cap - l.len >= records
+            && let Some(ptr) = NonNull::new(l.base)
+        {
+            let w = Writer { base: l.base, at: l.len, end: l.cap, own: Some((l.base as usize, l.len)) };
+            return Placed::At(w, Home::Block { ptr, cap: l.cap }, true);
+        }
+        let mut v = Vec::<u8>::new();
+        if v.try_reserve_exact(need).is_err() {
+            return Placed::Oom;
+        }
+        let mut v = ManuallyDrop::new(v);
+        let (base, cap) = (v.as_mut_ptr(), v.capacity());
+        match NonNull::new(base) {
+            Some(ptr) => Placed::At(Writer { base, at: 0, end: cap, own: None }, Home::Block { ptr, cap }, false),
+            None => Placed::Oom,
+        }
+    }
+
+    /// Slot `idx` keeps `home` until it retires.
+    fn set_home(&mut self, idx: usize, home: Home) {
+        let slot = &mut self.slots[idx];
+        slot.home = home;
+        if matches!(home, Home::Block { .. }) && !slot.lends {
+            slot.lends = true;
+            self.lent += 1;
+        }
+    }
+
+    /// Runs or forwards one parsed request (`argv[..argc]` of `input`/`scratch`) in a new slot. `lin`: it was
+    /// linearized into that buffer; `scratch_used`: an argument lives in the scratch buffer.
+    fn dispatch(
+        &mut self,
+        sh: &mut Shared,
+        argc: usize,
+        input: &[u8],
+        scratch: &[u8],
+        lin: Option<LinBuf>,
+        scratch_used: bool,
+    ) -> Dispatch {
+        sh.stats.commands += 1;
+        let idx = self.push_slot();
+        let (cores, me) = (sh.cores, sh.me);
+        let argv = &sh.argv;
+        let a = |i: usize| argv[i].get(input, scratch);
+        let spec = match shard::lookup(a(0), (argc > 1).then(|| a(1)), argc) {
+            Ok(spec) => spec,
+            Err(e) => {
+                let mut text = ErrText::new();
+                e.write(argc, a, &mut text);
+                self.slots[idx].error(text.as_bytes());
+                return Dispatch::Done;
+            }
+        };
+        let slot = &mut self.slots[idx];
+        const NONE: &[u8] = &[];
+        let keyed = match spec.cmd {
+            Cmd::Ping if argc == 1 => {
+                slot.simple(b"PONG");
+                None
+            }
+            Cmd::Ping if argc == 2 => return self.bulk_reply(sh, idx, a(1), lin, scratch_used),
+            Cmd::Ping => {
+                slot.error(b"ERR wrong number of arguments for 'ping' command");
+                None
+            }
+            Cmd::Echo => return self.bulk_reply(sh, idx, a(1), lin, scratch_used),
+            Cmd::Quit => {
+                slot.simple(b"OK");
+                slot.close_after = true;
+                self.closing = true;
+                None
+            }
+            Cmd::Select => {
+                match resp::parse_i64(a(1)) {
+                    None => slot.error(command::ERR_NOT_INTEGER),
+                    Some(v) if i32::try_from(v).is_err() => slot.error(command::ERR_INT_RANGE),
+                    Some(0) => slot.simple(b"OK"),
+                    Some(_) => slot.error(command::ERR_DB_INDEX),
+                }
+                None
+            }
+            Cmd::Hello => {
+                hello(slot, argc, a, self.id);
+                None
+            }
+            Cmd::Command | Cmd::CommandDocs => {
+                slot.put(|e| e.array(0));
+                None
+            }
+            Cmd::CommandCount => {
+                slot.integer(command::COMMAND_COUNT as i64);
+                None
+            }
+            Cmd::Get => Some((Op::Get, NONE, 0)),
+            Cmd::Set => {
+                let mut op = Some(Op::Set);
+                for i in 3..argc {
+                    let opt = a(i);
+                    op = match op {
+                        Some(Op::Set | Op::SetNx) if opt.eq_ignore_ascii_case(b"nx") => Some(Op::SetNx),
+                        Some(Op::Set | Op::SetXx) if opt.eq_ignore_ascii_case(b"xx") => Some(Op::SetXx),
+                        _ => None,
+                    };
+                }
+                match op {
+                    Some(op) => Some((op, a(2), 0)),
+                    None => {
+                        slot.error(command::ERR_SYNTAX);
+                        None
+                    }
+                }
+            }
+            Cmd::GetSet => Some((Op::GetSet, a(2), 0)),
+            Cmd::Del if argc == 2 => Some((Op::Del, NONE, 0)),
+            Cmd::Exists if argc == 2 => Some((Op::Exists, NONE, 0)),
+            Cmd::Del | Cmd::Exists => {
+                let op = if spec.cmd == Cmd::Del { Op::DelMany } else { Op::ExistsMany };
+                return self.fan_keys(sh, idx, op, argc, input, scratch, lin, scratch_used);
+            }
+            Cmd::Incr => Some((Op::IncrBy, NONE, 1)),
+            Cmd::Decr => Some((Op::IncrBy, NONE, -1)),
+            Cmd::IncrBy => match resp::parse_i64(a(2)) {
+                Some(n) => Some((Op::IncrBy, NONE, n)),
+                None => {
+                    slot.error(command::ERR_NOT_INTEGER);
+                    None
+                }
+            },
+            Cmd::DecrBy => match resp::parse_i64(a(2)) {
+                Some(i64::MIN) => {
+                    slot.error(command::ERR_DECR_OVERFLOW);
+                    None
+                }
+                Some(n) => Some((Op::IncrBy, NONE, -n)),
+                None => {
+                    slot.error(command::ERR_NOT_INTEGER);
+                    None
+                }
+            },
+            Cmd::Append => Some((Op::Append, a(2), 0)),
+            Cmd::Strlen => Some((Op::Strlen, NONE, 0)),
+            Cmd::DbSize => {
+                self.fan_all(cores, me, idx, Op::DbSize);
+                None
+            }
+            Cmd::FlushAll => {
+                let ok = argc == 1
+                    || (argc == 2 && (a(1).eq_ignore_ascii_case(b"sync") || a(1).eq_ignore_ascii_case(b"async")));
+                if ok {
+                    self.fan_all(cores, me, idx, Op::FlushAll);
+                } else {
+                    slot.error(command::ERR_SYNTAX);
+                }
+                None
+            }
+        };
+        let Some((op, value, n)) = keyed else { return Dispatch::Done };
+        debug_assert!(matches!(spec.route, Route::Key | Route::Keys));
+        let key = a(1);
+        let hash = sh.hasher.hash(key);
+        let owner = shard::owner(hash, sh.cores);
+        if owner == sh.me {
+            // Runs now, on the request's bytes where they are.
+            self.slots[idx].outcome(execute(op, Args::Key { hash, key, value, n }));
+            return Dispatch::Done;
+        }
+        let long_key = key.len() > INLINE_KEY;
+        let records = if value.is_empty() { 0 } else { size_of::<Lent>() + 8 };
+        let need = records
+            + if long_key { lent_size(key.len()) } else { 0 }
+            + if value.is_empty() { 0 } else { lent_size(value.len()) };
+        if need == 0 {
+            let msg = key_message(op, hash, KeyArg::Inline(key), ptr::null(), n);
+            self.slots[idx].state = SlotState::Waiting { dst: owner, msg };
+            return Dispatch::Done;
+        }
+        match self.place(need, records, lin, scratch_used) {
+            Placed::At(mut w, home, took) => {
+                let karg =
+                    if long_key { KeyArg::Lent { ptr: w.bytes(key), len: key.len() } } else { KeyArg::Inline(key) };
+                let record = if value.is_empty() {
+                    ptr::null()
+                } else {
+                    let ptr = w.bytes(value);
+                    let r = w.reserve::<Lent>(1);
+                    // SAFETY: `reserve` gave an aligned, in-bounds place for one `Lent` in the request's home.
+                    unsafe { r.write(Lent { ptr, len: value.len() }) };
+                    r.cast_const()
+                };
+                self.slots[idx].state = SlotState::Waiting { dst: owner, msg: key_message(op, hash, karg, record, n) };
+                self.set_home(idx, home);
+                if took { Dispatch::TookLin } else { Dispatch::Done }
+            }
+            Placed::Full => {
+                self.unpush_slot(sh);
+                Dispatch::Retry
+            }
+            Placed::Oom => {
+                self.slot_oom(idx);
+                Dispatch::Done
+            }
+        }
+    }
+
+    /// PING/ECHO's bulk reply of `data`: copied into the slot if small, else into the request's home and streamed.
+    fn bulk_reply(
+        &mut self,
+        sh: &mut Shared,
+        idx: usize,
+        data: &[u8],
+        lin: Option<LinBuf>,
+        scratch_used: bool,
+    ) -> Dispatch {
+        if data.len() + 24 <= SLOT_BUF {
+            self.slots[idx].put(|e| e.bulk(data));
+            return Dispatch::Done;
+        }
+        match self.place(lent_size(data.len()), 0, lin, scratch_used) {
+            Placed::At(mut w, home, took) => {
+                let ptr = w.bytes(data);
+                let slot = &mut self.slots[idx];
+                slot.reply = Reply::Bulk { ptr, len: data.len(), loan: None };
+                slot.state = SlotState::Ready;
+                self.set_home(idx, home);
+                if took { Dispatch::TookLin } else { Dispatch::Done }
+            }
+            Placed::Full => {
+                self.unpush_slot(sh);
+                Dispatch::Retry
+            }
+            Placed::Oom => {
+                self.slot_oom(idx);
+                Dispatch::Done
+            }
+        }
+    }
+
+    /// Multi-key DEL/EXISTS: the local keys at once, the others in one request per owner core.
+    #[allow(clippy::too_many_arguments)]
+    fn fan_keys(
+        &mut self,
+        sh: &mut Shared,
+        idx: usize,
+        op: Op,
+        argc: usize,
+        input: &[u8],
+        scratch: &[u8],
+        lin: Option<LinBuf>,
+        scratch_used: bool,
+    ) -> Dispatch {
+        let n = argc - 1;
+        let mut remote = Blocked([0; 4]);
+        let mut any_remote = false;
+        let mut bytes = 0;
+        for (k, arg) in self.keys[..n].iter_mut().zip(&sh.argv[1..argc]) {
+            let key = arg.get(input, scratch);
+            let hash = sh.hasher.hash(key);
+            *k = KeyRef { ptr: key.as_ptr(), len: key.len(), hash };
+            bytes += lent_size(key.len());
+            let owner = shard::owner(hash, sh.cores);
+            if owner != sh.me {
+                remote.set(owner);
+                any_remote = true;
+            }
+        }
+        if !any_remote {
+            // Only this core's keys: read here and now, from the request's bytes.
+            let local = execute(op, Args::Keys { keys: &self.keys[..n], cores: sh.cores });
+            self.slots[idx].outcome(local);
+            return Dispatch::Done;
+        }
+        let records = n * size_of::<KeyRef>() + 8;
+        let (mut w, home, took) = match self.place(records + bytes, records, lin, scratch_used) {
+            Placed::At(w, home, took) => (w, home, took),
+            Placed::Full => {
+                self.unpush_slot(sh);
+                return Dispatch::Retry;
+            }
+            Placed::Oom => {
+                self.slot_oom(idx);
+                return Dispatch::Done;
+            }
+        };
+        let list = w.reserve::<KeyRef>(n);
+        for (i, arg) in sh.argv[1..argc].iter().enumerate() {
+            let key = arg.get(input, scratch);
+            let ptr = w.bytes(key);
+            // SAFETY: `reserve` gave aligned, in-bounds room for `n` entries in the request's home.
+            unsafe { list.add(i).write(KeyRef { ptr, len: key.len(), hash: self.keys[i].hash }) };
+        }
+        // SAFETY: the `n` entries were just written; from here they are only read (here and by the owners) until the
+        // slot retires.
+        let keys = unsafe { slice::from_raw_parts(list.cast_const(), n) };
+        let local = execute(op, Args::Keys { keys, cores: sh.cores });
+        let msg = keys_message(op, list.cast_const(), n, sh.cores);
+        self.set_home(idx, home);
+        self.start_fan(idx, op, local, |c| remote.has(c), msg);
+        if took { Dispatch::TookLin } else { Dispatch::Done }
+    }
+
+    /// DBSIZE / FLUSHALL: this core's part at once, every other core's by request.
+    fn fan_all(&mut self, cores: usize, me: usize, idx: usize, op: Op) {
+        let local = execute(op, Args::None);
+        if cores == 1 {
+            self.slots[idx].outcome(local);
+            return;
+        }
+        self.start_fan(idx, op, local, |c| c != me, bare_message(op));
+    }
+
+    fn start_fan(&mut self, idx: usize, op: Op, local: Outcome, to: impl Fn(usize) -> bool, msg: Message) {
+        let fan = &mut self.fan;
+        fan.op = op;
+        fan.fail = None;
+        fan.sum = 0;
+        fan.open = 0;
+        match local {
+            Outcome::Int(v) => fan.sum = v,
+            Outcome::Err(f) => fan.fail = Some(f),
+            _ => {}
+        }
+        for (c, part) in fan.parts.iter_mut().enumerate() {
+            if to(c) {
+                *part = Part::Waiting(msg);
+                fan.open += 1;
+            }
+        }
+        let slot = &mut self.slots[idx];
+        slot.state = SlotState::Fan;
+        // One fan-out per connection: no parsing until every part is answered.
+        if !slot.lends {
+            slot.lends = true;
+            self.lent += 1;
+        }
+    }
+}
+
+/// HELLO: protocol 2 only (RESP3 is roadmap M8). Redis 7 `helloCommand`'s checks and its reply's fields.
+fn hello<'a>(slot: &mut Slot, argc: usize, a: impl Fn(usize) -> &'a [u8], id: u64) {
+    if argc >= 2 {
+        match resp::parse_i64(a(1)) {
+            None => return slot.error(command::ERR_HELLO_VERSION),
+            Some(2) => {}
+            Some(_) => return slot.error(command::ERR_NOPROTO),
+        }
+    }
+    if argc > 2 {
+        let mut text = ErrText::new();
+        text.push(b"ERR Syntax error in HELLO option '");
+        let opt = a(2);
+        text.push(&opt[..opt.iter().position(|&b| b == 0).unwrap_or(opt.len()).min(128)]);
+        text.push(b"'");
+        return slot.error(text.as_bytes());
+    }
+    slot.put(|e| {
+        e.array(14)?;
+        e.bulk(b"server")?;
+        e.bulk(b"sifrdb")?;
+        e.bulk(b"version")?;
+        e.bulk(env!("CARGO_PKG_VERSION").as_bytes())?;
+        e.bulk(b"proto")?;
+        e.integer(2)?;
+        e.bulk(b"id")?;
+        e.integer(id as i64)?;
+        e.bulk(b"mode")?;
+        e.bulk(b"standalone")?;
+        e.bulk(b"role")?;
+        e.bulk(b"master")?;
+        e.bulk(b"modules")?;
+        e.array(0)
+    });
+}
+
+/// `core::fmt::Write` into an `ErrText` (for `ProtoError`'s `Display`).
+struct FmtText<'a>(&'a mut ErrText);
+
+impl core::fmt::Write for FmtText<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0.push(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// The pipe type of `drain` (never used: a dead connection writes nothing).
+enum NoPipe {}
+
+impl Pipe for NoPipe {
+    fn rx_front(&mut self) -> &[u8] {
+        match *self {}
+    }
+    fn rx_queued(&self) -> usize {
+        match *self {}
+    }
+    fn rx_capacity(&self) -> usize {
+        match *self {}
+    }
+    fn rx_consume(&mut self, _: usize) {
+        match *self {}
+    }
+    fn rx_take(&mut self, _: &mut [u8]) -> usize {
+        match *self {}
+    }
+    fn tx_room(&self) -> usize {
+        match *self {}
+    }
+    fn tx_write(&mut self, _: &[u8]) -> usize {
+        match *self {}
+    }
+}
+
+/// The Redis server's sockets and connections (an [`App`]).
+pub struct KvServer {
+    handles: [SocketHandle; KV_SOCKETS],
+    conns: Box<[Conn]>,
+    shared: Shared,
+    /// The connection the next pass starts at (rotates: none is always first to take freed credits).
+    start: usize,
+}
+
+/// Socket settings: no Nagle, no delayed ACK, keep-alive and timeout (as the echo server).
+fn configure(socket: &mut tcp::Socket) {
+    socket.set_nagle_enabled(false);
+    socket.set_ack_delay(None);
+    socket.set_keep_alive(Some(crate::net::echo::KEEP_ALIVE));
+    socket.set_timeout(Some(crate::net::echo::TIMEOUT));
+}
+
+impl KvServer {
+    /// Adds `KV_SOCKETS` sockets to `stack`, listening on `KV_PORT`. Needs `kv::init` first (the key hash). On failure
+    /// every socket it added is removed again.
+    pub fn new(stack: &mut Stack) -> Result<KvServer, StackError> {
+        const _: () = assert!(KV_SOCKETS + crate::net::echo::ECHO_SOCKETS <= MAX_SOCKETS);
+        if stack.sockets_left() < KV_SOCKETS {
+            return Err(StackError::NoSocket);
+        }
+        let mut handles = [None; KV_SOCKETS];
+        let mut result = Ok(());
+        for slot in handles.iter_mut() {
+            let handle = match stack.tcp_socket() {
+                Ok(h) => h,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            *slot = Some(handle);
+            if let Err(e) = stack.with_sockets(|sockets| {
+                let socket = sockets.get_mut::<tcp::Socket>(handle);
+                configure(socket);
+                socket.listen(KV_PORT)
+            }) {
+                result = Err(StackError::Listen(e));
+                break;
+            }
+        }
+        if let Err(e) = result {
+            for handle in handles.into_iter().flatten() {
+                stack.remove_socket(handle);
+            }
+            return Err(e);
+        }
+        let handles = handles.map(|h| h.expect("kv: a socket slot left empty"));
+        let cores = cpu_count().max(1);
+        Ok(KvServer {
+            handles,
+            conns: (0..KV_SOCKETS).map(|_| Conn::new(cores)).collect(),
+            shared: Shared::new(),
+            start: 0,
+        })
+    }
+
+    pub fn stats(&self) -> KvStats {
+        self.shared.stats
+    }
+}
+
+impl App for KvServer {
+    fn poll(&mut self, sockets: &mut SocketSet<'_>, now: Instant) -> bool {
+        let t0 = crate::time::now();
+        let mut worked = false;
+        let sh = &mut self.shared;
+        sh.moved = false;
+        let start = self.start;
+        self.start = (start + 1) % KV_SOCKETS;
+        for i in 0..KV_SOCKETS {
+            let k = (start + i) % KV_SOCKETS;
+            let (conn, handle) = (&mut self.conns[k], self.handles[k]);
+            let socket = sockets.get_mut::<tcp::Socket>(handle);
+            let state = socket.state();
+            match state {
+                tcp::State::Listen | tcp::State::SynReceived | tcp::State::SynSent => {}
+                tcp::State::Established | tcp::State::CloseWait if !conn.dead && !conn.close => {
+                    if !conn.counted {
+                        conn.counted = true;
+                        sh.stats.accepted += 1;
+                        conn.progress_at = now;
+                    }
+                    worked |= conn.poll(socket, sh);
+                    if conn.close || (state == tcp::State::CloseWait && conn.queued() == 0) {
+                        // After the closing reply (QUIT, protocol error), or the peer finished and all is answered:
+                        // FIN after the queued replies.
+                        conn.close = true;
+                        socket.close();
+                        worked = true;
+                    } else if stalled(conn, socket, now) {
+                        socket.abort();
+                        sh.stats.stalled += 1;
+                        worked = true;
+                    }
+                }
+                _ => {
+                    if conn.queued() > 0 {
+                        worked |= conn.drain(sh);
+                        if conn.queued() > 0 {
+                            let since = *conn.dead_at.get_or_insert(now);
+                            if !conn.stuck && now >= since + STALL {
+                                // An owner that never answers: the socket stays out of service (its requests may
+                                // still be read); counted and said once.
+                                conn.stuck = true;
+                                sh.stats.stuck_drains += 1;
+                                warn!(
+                                    "kv: a closed connection still waits for {} requests after {} s; its socket stays \
+                                     out of service",
+                                    conn.queued(),
+                                    STALL.secs()
+                                );
+                            }
+                        }
+                    } else if !socket.is_open() {
+                        conn.reset();
+                        // Cannot fail: the socket is closed and the port is nonzero.
+                        let _ = socket.listen(KV_PORT);
+                        sh.stats.relistens += 1;
+                        worked = true;
+                    }
+                }
+            }
+        }
+        sh.flush_releases();
+        if sh.moved {
+            let took = crate::time::now().as_nanos().saturating_sub(t0.as_nanos());
+            sh.stats.passes += 1;
+            sh.stats.pass_ns += took;
+            sh.stats.pass_max_ns = sh.stats.pass_max_ns.max(took);
+        }
+        worked || sh.pending_releases() != 0
+    }
+}
+
+/// Whether a connection with replies queued in its transmit buffer has moved nothing for `STALL` (then reset).
+fn stalled(conn: &mut Conn, socket: &tcp::Socket, now: Instant) -> bool {
+    let w = (socket.send_queue(), conn.len, socket.recv_queue());
+    if w != conn.watch {
+        conn.watch = w;
+        conn.progress_at = now;
+        return false;
+    }
+    w.0 > 0 && now >= conn.progress_at + STALL
+}

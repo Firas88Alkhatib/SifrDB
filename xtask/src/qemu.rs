@@ -56,12 +56,16 @@ pub struct QemuOptions {
     pub no_x2apic: bool,
     /// Forward this host port on 127.0.0.1 to the guest's TCP port `GUEST_ECHO_PORT` (`e2e`).
     pub hostfwd: Option<u16>,
+    /// Forward this host port on 127.0.0.1 to the guest's Redis port `GUEST_REDIS_PORT` (`e2e`, `run --redis`).
+    pub redis_fwd: Option<u16>,
 }
 
 /// The guest's address on QEMU user networking and the port `hostfwd` forwards to (the kernel's echo server,
 /// `kernel/src/net/echo.rs`).
 pub const GUEST_IP: &str = "10.0.2.15";
 pub const GUEST_ECHO_PORT: u16 = 7;
+/// The guest's Redis server (`kernel/src/kv/server.rs`, `KV_PORT`).
+pub const GUEST_REDIS_PORT: u16 = 6379;
 
 /// Boots `image` with serial (and the QEMU monitor, multiplexed) on stdio. Success when the user quits (exit 0) or the
 /// kernel reports success.
@@ -307,17 +311,22 @@ fn qemu_args(accel: Accel, opts: QemuOptions, ovmf_code: &Path, vars: &Path, ima
         ]
         .map(str::to_owned),
     );
-    args.extend(["-netdev".to_owned(), netdev(opts.hostfwd)]);
+    args.extend(["-netdev".to_owned(), netdev(opts.hostfwd, opts.redis_fwd)]);
     args.extend(["-device", "virtio-net-pci,netdev=n0,disable-legacy=on"].map(str::to_owned));
     args
 }
 
-/// The user-networking backend, with a host-to-guest TCP forward if `hostfwd` is set (bound to 127.0.0.1 only).
-fn netdev(hostfwd: Option<u16>) -> String {
-    match hostfwd {
-        Some(port) => format!("user,id=n0,hostfwd=tcp:127.0.0.1:{port}-{GUEST_IP}:{GUEST_ECHO_PORT}"),
-        None => "user,id=n0".to_owned(),
+/// The user-networking backend, with host-to-guest TCP forwards (bound to 127.0.0.1 only) to the echo server if
+/// `hostfwd` is set and to the Redis server if `redis` is.
+fn netdev(hostfwd: Option<u16>, redis: Option<u16>) -> String {
+    let mut s = "user,id=n0".to_owned();
+    if let Some(port) = hostfwd {
+        s.push_str(&format!(",hostfwd=tcp:127.0.0.1:{port}-{GUEST_IP}:{GUEST_ECHO_PORT}"));
     }
+    if let Some(port) = redis {
+        s.push_str(&format!(",hostfwd=tcp:127.0.0.1:{port}-{GUEST_IP}:{GUEST_REDIS_PORT}"));
+    }
+    s
 }
 
 /// A QEMU that runs until it is killed (`e2e`'s server): headless, no stdin, its output collected as it comes.
@@ -603,7 +612,7 @@ mod tests {
     fn command_line() {
         let args = qemu_args(
             Accel::Kvm,
-            QemuOptions { no_x2apic: true, hostfwd: None },
+            QemuOptions { no_x2apic: true, hostfwd: None, redis_fwd: None },
             Path::new("/o/code.fd"),
             Path::new("/t/k.img.vars.7.fd"),
             Path::new("/t/k.img"),
@@ -634,8 +643,13 @@ mod tests {
 
     #[test]
     fn hostfwd_forwards_a_loopback_port_to_the_echo_port() {
-        assert_eq!(netdev(None), "user,id=n0");
-        assert_eq!(netdev(Some(40123)), "user,id=n0,hostfwd=tcp:127.0.0.1:40123-10.0.2.15:7");
+        assert_eq!(netdev(None, None), "user,id=n0");
+        assert_eq!(netdev(Some(40123), None), "user,id=n0,hostfwd=tcp:127.0.0.1:40123-10.0.2.15:7");
+        assert_eq!(netdev(None, Some(40124)), "user,id=n0,hostfwd=tcp:127.0.0.1:40124-10.0.2.15:6379");
+        assert_eq!(
+            netdev(Some(1), Some(2)),
+            "user,id=n0,hostfwd=tcp:127.0.0.1:1-10.0.2.15:7,hostfwd=tcp:127.0.0.1:2-10.0.2.15:6379"
+        );
         let opts = QemuOptions { hostfwd: Some(5555), ..QemuOptions::default() };
         let args = qemu_args(Accel::Tcg, opts, Path::new("c"), Path::new("v"), Path::new("i"), Path::new("n"));
         assert!(args.join(" ").ends_with(concat!(
@@ -657,6 +671,8 @@ mod tests {
     fn kernel_echo_constants_match() {
         let echo = fs::read_to_string(crate::workspace_root().join("kernel/src/net/echo.rs")).unwrap();
         assert!(echo.contains(&format!("pub const ECHO_PORT: u16 = {GUEST_ECHO_PORT};")));
+        let kv = fs::read_to_string(crate::workspace_root().join("kernel/src/kv/server.rs")).unwrap();
+        assert!(kv.contains(&format!("pub const KV_PORT: u16 = {GUEST_REDIS_PORT};")));
         let net = fs::read_to_string(crate::workspace_root().join("kernel/src/net/mod.rs")).unwrap();
         let ip = GUEST_IP.replace('.', ", ");
         assert!(net.contains(&format!("pub const OUR_IP: [u8; 4] = [{ip}];")), "kernel/src/net/mod.rs: OUR_IP");

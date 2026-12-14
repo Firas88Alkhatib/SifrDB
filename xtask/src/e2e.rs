@@ -9,7 +9,9 @@
 //! 4. waves of concurrent connections, more in total than the server has sockets (sockets are reused);
 //! 5. a client that closes mid-stream with echo unread (the server must recover its socket), then every server
 //!    socket held open at once (fails if that socket leaked);
-//! 6. a reconnect right after a close.
+//! 6. a reconnect right after a close;
+//! 7. the Redis server on port 6379 (a second forwarded port) with the real `redis-cli` and a raw client
+//!    (`crate::redis`: every command and its errors, pipelining across cores, large values, protocol errors, figures).
 //!
 //! A connection the server could not take (all sockets busy: slirp accepts on the host, then the guest resets it) is
 //! retried until a deadline; one that got any echo back is never retried. Then the guest's own report (printed once
@@ -31,6 +33,7 @@ use crate::{
     BuildOptions, Profile, Result, image,
     output::Log,
     qemu::{self, QemuOptions, Service, Wait},
+    redis::{self, RedisNumbers},
 };
 
 /// The serial line the kernel prints once the echo server listens (`kernel/src/net/echo.rs`).
@@ -65,6 +68,10 @@ pub struct Numbers {
     pub connections: usize,
     /// The guest's own counters.
     pub guest: GuestReport,
+    /// The Redis stage.
+    pub redis: RedisNumbers,
+    /// The run's payload seed (logged).
+    pub seed: u64,
 }
 
 /// The guest's report (`REPORT`): the stack's passes that received something, and their mean and longest time from
@@ -97,6 +104,7 @@ pub fn profile_name(profile: Profile) -> &'static str {
 /// Builds the `PROFILES` images and runs every check against each (module docs); `boot_timeout` bounds the wait for
 /// the marker.
 pub fn run(boot_timeout: Duration, log: &Log) -> Result<Vec<(Profile, Numbers)>> {
+    redis::redis_cli_available()?;
     let mut images = Vec::new();
     for profile in PROFILES {
         images.push((profile, image::build_logged(&build_options(profile), log)?));
@@ -107,6 +115,7 @@ pub fn run(boot_timeout: Duration, log: &Log) -> Result<Vec<(Profile, Numbers)>>
 /// `run_image` for every image at once (each its own VM and host port); the numbers in the order given, or every
 /// failure.
 pub fn run_images(images: &[(Profile, PathBuf)], boot_timeout: Duration, log: &Log) -> Result<Vec<(Profile, Numbers)>> {
+    redis::redis_cli_available()?;
     let results: Vec<(Profile, Result<Numbers>)> = thread::scope(|s| {
         let runs: Vec<_> = images
             .iter()
@@ -159,23 +168,37 @@ impl<'a> Tagged<'a> {
 /// One line of a run's numbers (`cargo xtask e2e`'s result, `ci`'s summary).
 pub fn summary(n: &Numbers) -> String {
     format!(
-        "{} connections echoed; RTT median {} us, p99 {} us; 1 MiB in {:.1} ms; guest pass mean {:.1} us",
+        "{} connections echoed; RTT median {} us, p99 {} us; 1 MiB in {:.1} ms; guest pass mean {:.1} us; redis: {} \
+         checks, GET median {} us, p99 {} us, pipelined {:.0} k/s",
         n.connections,
         n.rtt_median.as_micros(),
         n.rtt_p99.as_micros(),
         n.bulk_elapsed.as_secs_f64() * 1000.0,
-        n.guest.pass_mean.as_secs_f64() * 1e6
+        n.guest.pass_mean.as_secs_f64() * 1e6,
+        n.redis.checks,
+        n.redis.get_median.as_micros(),
+        n.redis.get_p99.as_micros(),
+        n.redis.pipelined_per_sec / 1000.0
     )
 }
 
 /// Boots `image` and runs the checks; QEMU's output goes to `log` if anything failed.
 pub fn run_image(image: &Path, boot_timeout: Duration, log: &Tagged) -> Result<Numbers> {
     let start = Instant::now();
-    let (mut service, port) = boot(image, boot_timeout, log)?;
-    log.line(&format!("e2e: echo server up after {:.1} s, forwarded from 127.0.0.1:{port}", secs(start.elapsed())));
+    let (mut service, port, redis_port) = boot(image, boot_timeout, log)?;
+    log.line(&format!(
+        "e2e: echo server up after {:.1} s, forwarded from 127.0.0.1:{port} (Redis from 127.0.0.1:{redis_port})",
+        secs(start.elapsed())
+    ));
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let result = checks(addr, log).and_then(|mut numbers| {
+        numbers.redis = redis::checks(redis_port, numbers.seed, log)?;
         numbers.guest = guest_report(&mut service, &numbers)?;
+        // The Redis server's own counters and pass time (printed just before the echo report).
+        let output = String::from_utf8_lossy(&service.output()).into_owned();
+        if let Some(line) = output.lines().rev().find_map(|l| l.find(KV_REPORT).map(|at| &l[at..])) {
+            log.line(&format!("e2e: guest {line}"));
+        }
         let g = numbers.guest;
         log.line(&format!(
             "e2e: guest time per pass with input: mean {:.1} us, max {:.1} us over {} passes ({} connections, {} bytes \
@@ -209,17 +232,23 @@ fn secs(d: Duration) -> f64 {
 
 /// Boots QEMU with a free host port forwarded, until the marker appears; retries with another port if QEMU could
 /// not bind the one picked.
-fn boot(image: &Path, boot_timeout: Duration, log: &Tagged) -> Result<(Service, u16)> {
+fn boot(image: &Path, boot_timeout: Duration, log: &Tagged) -> Result<(Service, u16, u16)> {
     for attempt in 1..=PORT_ATTEMPTS {
         let port = free_port()?;
-        let opts = QemuOptions { hostfwd: Some(port), ..QemuOptions::default() };
+        let redis_port = loop {
+            let p = free_port()?;
+            if p != port {
+                break p;
+            }
+        };
+        let opts = QemuOptions { hostfwd: Some(port), redis_fwd: Some(redis_port), ..QemuOptions::default() };
         let mut service = qemu::spawn_service(image, opts, boot_timeout + CHECKS_BUDGET)?;
         match service.wait_for(MARKER, boot_timeout) {
-            Wait::Found => return Ok((service, port)),
+            Wait::Found => return Ok((service, port, redis_port)),
             Wait::Exited(code) => {
                 let output = service.stop();
                 if forward_failed(&output) && attempt < PORT_ATTEMPTS {
-                    log.line(&format!("e2e: QEMU could not bind 127.0.0.1:{port}; trying another port"));
+                    log.line(&format!("e2e: QEMU could not bind 127.0.0.1:{port} or {redis_port}; trying others"));
                     continue;
                 }
                 log.block(&output);
@@ -304,7 +333,15 @@ fn checks(addr: SocketAddr, log: &Tagged) -> Result<Numbers> {
     })?;
     connections += 2;
     log.line(&format!("e2e: {connections} connections served"));
-    Ok(Numbers { rtt_median: median, rtt_p99: p99, bulk_elapsed, connections, guest: GuestReport::default() })
+    Ok(Numbers {
+        rtt_median: median,
+        rtt_p99: p99,
+        bulk_elapsed,
+        connections,
+        guest: GuestReport::default(),
+        redis: RedisNumbers::default(),
+        seed,
+    })
 }
 
 /// Waits for the guest's report printed after the checks (it reports once idle) and parses it; the guest must have
@@ -336,6 +373,9 @@ fn guest_report(service: &mut Service, numbers: &Numbers) -> Result<GuestReport>
         thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// The Redis server's report line (`kernel/src/net/echo.rs`), logged as is.
+const KV_REPORT: &str = "kv: report:";
 
 /// Parses `echo: report: <c> connections, <b> bytes, <p> passes with input, guest pass mean <m> ns, max <x> ns`
 /// (anything may come before the prefix on the line).

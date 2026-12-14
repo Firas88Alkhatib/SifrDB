@@ -37,8 +37,7 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 - [x] **4.1 virtio-net init (single queue)**: [notes](history.md#41-virtio-net-init-single-queue)
 - [x] **4.2 smoltcp adapter + TCP echo**: [notes](history.md#42-smoltcp-adapter--tcp-echo)
 - [x] **4.4 `crates/resp`**: [notes](history.md#44-cratesresp)
-- [ ] **4.5 In-memory KV + commands**: per-core hash table, string command dispatch, cross-shard forwarding over rings,
-  `crates/shard`. Tests: E2E with redis-cli for every supported command.
+- [x] **4.5 In-memory KV + commands**: [notes](history.md#45-in-memory-kv--commands)
 - [ ] **4.3 Multiqueue**: one queue pair per core, hash steering. Needs a host tap setup script (the user runs it with
   sudo). Tests: connections land on several cores.
 - [ ] **4.6 Benchmark setup**: `cargo xtask bench` (redis-benchmark / memtier), Redis baseline in a Linux guest with
