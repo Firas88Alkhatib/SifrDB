@@ -38,10 +38,9 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 - [x] **4.2 smoltcp adapter + TCP echo**: [notes](history.md#42-smoltcp-adapter--tcp-echo)
 - [x] **4.4 `crates/resp`**: [notes](history.md#44-cratesresp)
 - [x] **4.5 In-memory KV + commands**: [notes](history.md#45-in-memory-kv--commands)
+- [x] **4.6 Benchmark setup**: [notes](history.md#46-benchmark-setup)
 - [ ] **4.3 Multiqueue**: one queue pair per core, hash steering. Needs a host tap setup script (the user runs it with
   sudo). Tests: connections land on several cores.
-- [ ] **4.6 Benchmark setup**: `cargo xtask bench` (redis-benchmark / memtier), Redis baseline in a Linux guest with
-  the same VM shape (cloud image download needs the user's approval); writes `bench/baseline.json`.
 
 ## M5 NVMe
 

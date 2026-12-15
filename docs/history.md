@@ -753,3 +753,35 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     (EX/PX/KEEPTTL/GET), more commands, full `COMMAND`/`HELLO` replies and RESP3 in M8. Untested: the socket-level
     smoltcp path in kernel tests (covered by e2e only), the 60 s stall reaper and the stuck-drain log, the release
     queue's full path, and OOM on the arena's own allocation.
+
+### 4.6 Benchmark setup
+
+- [x] **4.6 Benchmark setup**: `cargo xtask bench` (redis-benchmark), Redis baseline in a Linux guest with the same VM
+  shape; writes `bench/baseline.json`.
+  - Done (xtask only): `xtask/src/bench.rs` boots the release image with a Redis forward, pre-fills 100k keys (64 B
+    values, so GETs hit) and runs `redis-benchmark --csv --precision 3` over PING_MBULK/SET/GET × 1/8/12 clients ×
+    pipeline 1/16 (3 attempts per case; a case failing all 3 is an error). Clients stop at 12 because the server has 16
+    sockets and redis-benchmark's CONFIG probe and the previous case's closing connections hold some (a test keeps
+    clients + 4 ≤ `KV_SOCKETS`). The CSV header was checked against the live guest. Results go to
+    `target/bench/latest.json` (schema 1: VM shape, accel, CPU, commit, `sifrdb` and `redis` sections) and are
+    compared with `bench/baseline.json` (throughput −10 %, p99 +20 % flagged; an error only with `--strict`).
+    `--repeat <n>` keeps per-metric medians and `--save-baseline` writes the baseline (keeping its redis section).
+  - `--redis-baseline` (`xtask/src/redis_guest.rs`): downloads Debian 12 genericcloud (sha512-checked against
+    SHA512SUMS, cached under `target/bench/`), prepares a qcow2 overlay once with cloud-init NoCloud (seed served by a
+    small HTTP server in xtask: redis-server from apt, bind 0.0.0.0, no persistence, io-threads 1, unattended-upgrades
+    off; reused while a stamp of image hash + user-data matches) and boots it with `-snapshot`. Same VM shape and NIC as
+    SifrDB (q35, 4 vCPUs, 4 GiB, KVM `-cpu host`, virtio-net on slirp); differs in SeaBIOS and a virtio-blk disk. It
+    runs the same matrix and stores Redis 7.0.15's figures; plain `bench` then prints SifrDB/Redis ratios per case.
+  - Measured (KVM, slirp, medians of 3, committed as the baseline): SifrDB is ahead on PING everywhere (1.8–10×) and
+    on most unpipelined SET/GET (1.0–3.4×), and behind on pipelined SET with 1 and 8 clients (0.46–0.77×) and GET c1
+    P16 (0.98×); p99 is lower in 15 of 18 cases (×0.29–0.89), higher only for c12 P16 SET/GET (×1.11). The figures are
+    dominated by slirp: single runs of the same case vary 2–4× on both sides, and 200–1100 ms maxima are SYN
+    retransmits in slirp. Treat the baseline as a coarse guard until 4.3 moves benchmarks to a tap device; refresh it
+    then.
+  - Found on the way: WSL2's mirrored networking mode makes connects to closed localhost ports hang instead of being
+    refused (fails `net::tests::smoltcp_resolves_the_gateway_…`) and makes slirp reset bursts of new host connections
+    before they reach the guest; the dev machine uses NAT mode. A release-only unused import in
+    `kernel/src/memory/dma/pool.rs` (ci's clippy runs debug only) was fixed.
+  - Follow-ups: rerun the baseline over tap after 4.3; pipelined SET trailing Redis is the first target for perf work
+    (M9; perf-analyst once the network is not the bottleneck); memtier is not installed (redis-benchmark only); a
+    release-profile clippy run in `ci` would catch release-only warnings.

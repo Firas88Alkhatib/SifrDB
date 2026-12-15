@@ -273,10 +273,15 @@ fn nvme_image() -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Every VM's CPUs (`-smp`) and memory (`-m`), the shape benchmarks report.
+pub const VM_SMP: u32 = 4;
+pub const VM_MEM: &str = "4G";
+
 /// The QEMU arguments shared by `run` and `qemu-test`.
 fn qemu_args(accel: Accel, opts: QemuOptions, ovmf_code: &Path, vars: &Path, image: &Path, nvme: &Path) -> Vec<String> {
-    let mut args: Vec<String> =
-        ["-machine", "q35", "-m", "4G", "-smp", "4", "-display", "none", "-no-reboot"].map(str::to_owned).to_vec();
+    let mut args: Vec<String> = vec!["-machine".to_owned(), "q35".to_owned()];
+    args.extend(["-m".to_owned(), VM_MEM.to_owned(), "-smp".to_owned(), VM_SMP.to_string()]);
+    args.extend(["-display", "none", "-no-reboot"].map(str::to_owned));
     // Serial and the QEMU monitor share stdio (Ctrl-A C switches, Ctrl-A X quits), as with `-nographic`, but with
     // `signal=on`: `-nographic` turns it off, so Ctrl-C went to the guest and could not stop QEMU.
     args.extend(
@@ -318,7 +323,7 @@ fn qemu_args(accel: Accel, opts: QemuOptions, ovmf_code: &Path, vars: &Path, ima
 
 /// The user-networking backend, with host-to-guest TCP forwards (bound to 127.0.0.1 only) to the echo server if
 /// `hostfwd` is set and to the Redis server if `redis` is.
-fn netdev(hostfwd: Option<u16>, redis: Option<u16>) -> String {
+pub fn netdev(hostfwd: Option<u16>, redis: Option<u16>) -> String {
     let mut s = "user,id=n0".to_owned();
     if let Some(port) = hostfwd {
         s.push_str(&format!(",hostfwd=tcp:127.0.0.1:{port}-{GUEST_IP}:{GUEST_ECHO_PORT}"));
@@ -337,7 +342,8 @@ pub struct Service {
     child: process::Child,
     output: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     readers: Vec<thread::JoinHandle<()>>,
-    _vm: Vm,
+    /// The SifrDB VM's OVMF variable store (deleted with it); `None` for another command (`spawn_command`).
+    _vm: Option<Vm>,
 }
 
 /// Seconds `timeout` waits after its SIGTERM before it sends SIGKILL, and `Service::kill` after its own SIGTERM.
@@ -360,7 +366,18 @@ pub fn bounded(command: &Command, lifetime: Duration) -> Command {
 /// Boots `image` as a [`Service`] that QEMU's `timeout` ends after `lifetime` at the latest.
 pub fn spawn_service(image: &Path, opts: QemuOptions, lifetime: Duration) -> Result<Service> {
     let vm = Vm::new(image, opts, None)?;
-    let mut child = bounded(&vm.command, lifetime)
+    let command = bounded(&vm.command, lifetime);
+    spawn(command, Some(vm))
+}
+
+/// Runs another QEMU `command` (e.g. `bench --redis-baseline`'s Linux guest) as a [`Service`], ended after `lifetime`
+/// at the latest.
+pub fn spawn_command(command: &Command, lifetime: Duration) -> Result<Service> {
+    spawn(bounded(command, lifetime), None)
+}
+
+fn spawn(mut command: Command, vm: Option<Vm>) -> Result<Service> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -401,6 +418,15 @@ impl Service {
     /// Everything QEMU printed so far.
     pub fn output(&self) -> Vec<u8> {
         self.output.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// QEMU's exit status if it has exited (`Some(None)`: killed by a signal or not waitable), else `None`.
+    pub fn exited(&mut self) -> Option<Option<i32>> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Some(status.code()),
+            Ok(None) => None,
+            Err(_) => Some(None),
+        }
     }
 
     /// Waits until the output contains `marker`, QEMU exits, or `timeout` passes.
@@ -538,6 +564,12 @@ impl Accel {
         };
         if opts.no_x2apic { format!("{base},-x2apic") } else { base.to_owned() }
     }
+}
+
+/// The accelerator and `-cpu` value a VM booted now with `opts` gets (`kvm`/`tcg`, e.g. `host,+invtsc`), for reports.
+pub fn accel_and_cpu(opts: QemuOptions) -> Result<(&'static str, String)> {
+    let accel = choose_accel(env::var(ACCEL_ENV).ok().as_deref(), kvm_available())?;
+    Ok((accel.name(), accel.cpu(opts)))
 }
 
 fn choose_accel(forced: Option<&str>, kvm_available: bool) -> Result<Accel> {
@@ -808,7 +840,7 @@ mod tests {
                 }
             }));
         }
-        Service { child, output, readers, _vm: vm }
+        Service { child, output, readers, _vm: Some(vm) }
     }
 
     #[test]
@@ -877,7 +909,7 @@ mod tests {
         ] {
             let mut service = fake_service(script);
             let pid = service.child.id();
-            let vars = service._vm.vars.clone();
+            let vars = service._vm.as_ref().expect("a SifrDB VM").vars.clone();
             let start = Instant::now();
             assert_eq!(service.wait_for("echo: listening on 10.0.2.15:7", Duration::from_secs(10)), Wait::Found);
             assert!(start.elapsed() >= Duration::from_millis(150), "found before it was printed");

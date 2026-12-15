@@ -53,7 +53,7 @@ pub fn redis_cli_available() -> Result<()> {
         .map_err(Into::into)
 }
 
-type Check<T> = std::result::Result<T, String>;
+pub type Check<T> = std::result::Result<T, String>;
 
 /// `redis-cli -h 127.0.0.1 -p <port> --no-raw <args>`: its stdout without the final newline.
 fn cli(port: u16, args: &[&str]) -> Check<String> {
@@ -331,7 +331,7 @@ pub fn resp(args: &[&[u8]]) -> Vec<u8> {
     v
 }
 
-fn connect(addr: SocketAddr) -> Check<TcpStream> {
+pub fn connect(addr: SocketAddr) -> Check<TcpStream> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
@@ -348,7 +348,7 @@ fn connect(addr: SocketAddr) -> Check<TcpStream> {
 }
 
 /// Writes `input` (from a thread, so neither side's window fills) and reads until `want.len()` bytes came back.
-fn exchange(stream: &mut TcpStream, input: &[u8], want_len: usize) -> Check<Vec<u8>> {
+pub fn exchange(stream: &mut TcpStream, input: &[u8], want_len: usize) -> Check<Vec<u8>> {
     let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
     let input = input.to_vec();
     let w = std::thread::spawn(move || writer.write_all(&input));

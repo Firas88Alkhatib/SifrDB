@@ -1,5 +1,6 @@
 //! Host-side build driver for SifrDB (ADR 0008). Invoked as `cargo xtask <command>`.
 
+mod bench;
 mod changes;
 mod ci;
 mod e2e;
@@ -9,6 +10,7 @@ mod output;
 mod qemu;
 mod qemu_test;
 mod redis;
+mod redis_guest;
 mod sched;
 mod workspace;
 
@@ -30,6 +32,10 @@ commands:
   e2e         build the release image, boot it with a host port forwarded to the guest's TCP echo server (port 7),
               and test it from the host: echoes small and 1 MiB, concurrent connections, a client that closes
               mid-stream, reconnects; logs round-trip times and throughput
+  bench       build the release image, boot it with the Redis server forwarded to a free host port, fill the keys and
+              run redis-benchmark over a fixed matrix (PING_MBULK, SET, GET; 1, 8, 12 clients; pipeline 1 and 16);
+              writes target/bench/latest.json, prints a table, compares with bench/baseline.json (throughput -10%,
+              p99 +20% flagged); about a minute on KVM; not part of ci
   check       the fast inner-loop gate: fmt check, clippy (as ci), host tests and the debug QEMU tests; prints a
               summary
   ci          the local gate: fmt check, clippy (-D warnings, per package), host tests, a bare-metal build of
@@ -42,7 +48,14 @@ options:
   --release           build, run, qemu-test: optimized build
   --features <list>   build, run, qemu-test: kernel cargo features (comma-separated)
   --timeout <secs>    qemu-test, check, ci: kill a QEMU test run after this many seconds (default 120); e2e: wait
-                      this long for the echo server to come up
+                      this long for the echo server to come up; bench: for the Redis server
+  --repeat <n>        bench: run the matrix n times and keep each metric's median (default 1)
+  --strict            bench: exit nonzero if a case regressed against bench/baseline.json (default: only flagged)
+  --save-baseline     bench: also write the run to bench/baseline.json (keeps its `redis` section unless the run
+                      has one)
+  --redis-baseline    bench: also run the matrix against Redis (Debian 12's redis-server) in a Linux guest of the
+                      same VM shape, as the `redis` section; the first run downloads the Debian cloud image (~350 MB)
+                      into target/bench/ and installs Redis in it (~2 min)
   --no-x2apic         run, qemu-test: hide x2APIC from the guest CPU (the kernel then uses xAPIC MMIO)
   --full              ci: run loom and miri for every crate (default: only for the crates under crates/ with
                       uncommitted changes, or all when the toolchain, lockfile, workspace manifest or ci code changed)
@@ -59,6 +72,8 @@ environment:
   SIFRDB_JOBS=<n>       host CPUs to plan for (default: all); test VMs at once = n / 4 (ci: (n - 4) / 4), at least 1";
 
 const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Most runs of the bench matrix `--repeat` takes (each about a minute).
+const MAX_REPEAT: usize = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
@@ -82,6 +97,7 @@ enum Command {
     QemuTest(BuildOptions, QemuOptions, Option<String>, Duration),
     Check(Option<String>, Duration),
     E2e(Duration),
+    Bench(bench::BenchOptions),
     Ci(Duration, bool),
     Help,
 }
@@ -124,6 +140,7 @@ fn execute(command: Command) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Bench(opts) => bench::run(opts),
         Command::Check(filter, timeout) => Ok(exit_code(ci::check_gate(filter.as_deref(), timeout, sched::jobs()?))),
         Command::Ci(timeout, full) => Ok(exit_code(ci::run(timeout, full, sched::jobs()?))),
         Command::Help => {
@@ -146,6 +163,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
     let mut qemu_opts = QemuOptions::default();
     let mut filter = None;
     let mut full = false;
+    let mut repeat = 1;
+    let mut strict = false;
+    let mut save_baseline = false;
+    let mut redis_baseline = false;
     let mut given = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -164,6 +185,17 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
             }
             "--no-x2apic" => qemu_opts.no_x2apic = true,
             "--full" => full = true,
+            "--strict" => strict = true,
+            "--save-baseline" => save_baseline = true,
+            "--redis-baseline" => redis_baseline = true,
+            "--repeat" => {
+                let value = args.next().ok_or_else(|| format!("`--repeat` needs a value\n\n{USAGE}"))?;
+                repeat = value
+                    .parse()
+                    .ok()
+                    .filter(|&n| (1..=MAX_REPEAT).contains(&n))
+                    .ok_or_else(|| format!("`--repeat` needs a number 1-{MAX_REPEAT}, got `{value}`"))?;
+            }
             "--hostfwd" => {
                 let value = args.next().ok_or_else(|| format!("`--hostfwd` needs a port\n\n{USAGE}"))?;
                 let port: u16 = value
@@ -203,6 +235,16 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
         "check" => (Command::Check(filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout", "--filter"]),
         "ci" => (Command::Ci(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT), full), &["--timeout", "--full"]),
         "e2e" => (Command::E2e(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout"]),
+        "bench" => (
+            Command::Bench(bench::BenchOptions {
+                boot_timeout: timeout.unwrap_or(DEFAULT_TEST_TIMEOUT),
+                repeat,
+                strict,
+                save_baseline,
+                redis_baseline,
+            }),
+            &["--timeout", "--repeat", "--strict", "--save-baseline", "--redis-baseline"],
+        ),
         "help" | "-h" | "--help" => (Command::Help, &[]),
         other => return Err(format!("unknown command `{other}`\n\n{USAGE}").into()),
     };
@@ -251,6 +293,37 @@ mod tests {
         assert_eq!(parse("e2e --timeout 30").unwrap(), Command::E2e(Duration::from_secs(30)));
         assert!(parse("e2e --release").unwrap_err().contains("`--release` does not apply to `e2e`"));
         assert_eq!(parse("--help").unwrap(), Command::Help);
+        let bench = bench::BenchOptions {
+            boot_timeout: DEFAULT_TEST_TIMEOUT,
+            repeat: 1,
+            strict: false,
+            save_baseline: false,
+            redis_baseline: false,
+        };
+        assert_eq!(parse("bench").unwrap(), Command::Bench(bench));
+        assert_eq!(
+            parse("bench --repeat 3 --strict --save-baseline --timeout 30").unwrap(),
+            Command::Bench(bench::BenchOptions {
+                boot_timeout: Duration::from_secs(30),
+                repeat: 3,
+                strict: true,
+                save_baseline: true,
+                redis_baseline: false,
+            })
+        );
+        assert_eq!(
+            parse("bench --redis-baseline").unwrap(),
+            Command::Bench(bench::BenchOptions { redis_baseline: true, ..bench })
+        );
+        assert!(parse("e2e --redis-baseline").unwrap_err().contains("does not apply to `e2e`"));
+        assert!(parse("bench --release").unwrap_err().contains("`--release` does not apply to `bench`"));
+        assert!(parse("bench --repeat").unwrap_err().contains("`--repeat` needs a value"));
+        assert!(parse("bench --repeat 0").unwrap_err().contains("1-20"));
+        assert!(parse("bench --repeat 21").unwrap_err().contains("1-20"));
+        assert!(parse("bench --repeat x").unwrap_err().contains("1-20"));
+        assert!(parse("e2e --strict").unwrap_err().contains("`--strict` does not apply to `e2e`"));
+        assert!(parse("ci --save-baseline").unwrap_err().contains("does not apply to `ci`"));
+        assert!(parse("run --repeat 2").unwrap_err().contains("`--repeat` does not apply to `run`"));
     }
 
     #[test]

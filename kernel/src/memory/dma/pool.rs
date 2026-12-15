@@ -36,7 +36,7 @@
 
 use core::{
     alloc::Layout,
-    cell::{Cell, UnsafeCell},
+    cell::UnsafeCell,
     mem::offset_of,
     ptr::NonNull,
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering},
@@ -72,7 +72,7 @@ pub(crate) struct CorePools {
     me: usize,
     /// Debug builds: a pool operation is running on this core (catches re-entry from an interrupt handler).
     #[cfg(debug_assertions)]
-    busy: Cell<bool>,
+    busy: core::cell::Cell<bool>,
     local: [UnsafeCell<Local<'static>>; SizeClass::COUNT],
     /// The physical-memory window's offset (`virt = phys + phys_offset`), cached so `alloc`/`from_raw` need no
     /// `Once` lookup.
@@ -289,7 +289,7 @@ fn try_setup_core() -> Result<*const [Shared<'static>; SizeClass::COUNT], &'stat
         pools.write(CorePools {
             me,
             #[cfg(debug_assertions)]
-            busy: Cell::new(false),
+            busy: core::cell::Cell::new(false),
             local,
             phys_offset: get_phys_offset().as_u64(),
             block,

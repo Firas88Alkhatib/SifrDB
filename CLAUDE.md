@@ -8,10 +8,10 @@ Phase 1 is a Redis-compatible key-value store; Phase 2 is relational SQL. Archit
 [docs/architecture.md](docs/architecture.md).
 Decisions: [docs/decisions/](docs/decisions/). Progress and next task: [docs/roadmap.md](docs/roadmap.md).
 
-Status: M0–M3 and 4.1, 4.2, 4.4, 4.5 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA pools, polled
+Status: M0–M3 and 4.1, 4.2, 4.4–4.6 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA pools, polled
 virtio-net, smoltcp TCP echo, `crates/resp`, a Redis-compatible KV server on port 6379 with per-core stores and
-cross-core forwarding, checked with redis-cli in `cargo xtask e2e`); next: roadmap 4.3 (multiqueue, needs the tap
-setup), then 4.6. Per-task details: [docs/history.md](docs/history.md).
+cross-core forwarding, checked with redis-cli in `cargo xtask e2e`, `cargo xtask bench` against a Redis guest);
+next: roadmap 4.3 (multiqueue, needs the tap setup). Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work
 
@@ -81,7 +81,7 @@ the brief); briefs to agents point to files instead of pasting them.
 ## Commands
 
 `cargo xtask` ([ADR 0008](docs/decisions/0008-build-tooling-xtask.md)); `build`, `run`, `test`, `qemu-test`, `check`,
-`e2e` and `ci` exist, `bench` and `fuzz` arrive with their milestones. Options: `--release` (optimized build) and
+`e2e`, `bench` and `ci` exist, `fuzz` arrives with its milestone. Options: `--release` (optimized build) and
 `--features <list>` (kernel cargo features) for `build`/`run`/`qemu-test`; `--timeout <secs>` for `qemu-test`, `check`
 and `ci` (per QEMU test run, default 120); `--full` for `ci` runs loom and miri for every crate (default: only crates
 under `crates/` with uncommitted changes, or all when the toolchain, lockfile, workspace manifest or `ci` code
@@ -106,7 +106,7 @@ exits 0. While iterating use `cargo xtask check` (seconds).
 | `cargo xtask check` | fast inner-loop gate: fmt check, clippy, host tests, debug QEMU tests (KVM) only |
 | `cargo xtask qemu-test` | in-QEMU kernel tests (`#[test_case]`; exit via isa-debug-exit; `--features harness-selftest-fail` must fail) |
 | `cargo xtask e2e` | end-to-end tests: boots the debug and release images with a hostfwd port to the guest's echo server (port 7), waits for its serial marker, checks echoes from the host (small, 1 MiB byte-exact, more clients than sockets, abandoned stream), runs the real `redis-cli` (from `redis-tools`) against port 6379 for every command, error reply, pipelining and large values, and logs RTT/throughput; later crash/restart |
-| `cargo xtask bench` | benchmarks against `bench/baseline.json` |
+| `cargo xtask bench` | boots the release image, runs `redis-benchmark` over a fixed matrix (PING_MBULK/SET/GET, 1/8/12 clients, pipeline 1/16, 64 B values, 100k keys; ~45 s on KVM), writes `target/bench/latest.json`, compares with `bench/baseline.json` (throughput -10%, p99 +20% flagged, an error only with `--strict`; a case redis-benchmark fails 3 times is always an error); `--repeat <n>` keeps medians, `--save-baseline` writes the baseline; `--redis-baseline` also runs the matrix against Redis (Debian 12 `redis-server`, default config, persistence off) in a Linux guest of the same VM shape as the `redis` section, and every run with a `redis` section at hand (this run's or the baseline's) prints SifrDB/Redis ratios (the first `--redis-baseline` downloads the Debian cloud image into `target/bench/` and installs Redis, ~2 min); not part of `ci` |
 | `cargo xtask fuzz` | cargo-fuzz targets |
 | `cargo xtask ci` | the gate: fmt check, clippy `-D warnings` (one run per package), host tests, `x86_64-unknown-none` build of the no_std crates, loom and miri (Stacked + Tree Borrows, many seeds) for the changed lock-free crates (all with `--full`; a skipped stage shows as `skip` with its reason), QEMU tests (debug, `--release`, debug with `--no-x2apic`, and a filtered run whose counts must add up), harness self-test (must fail), e2e; every unfiltered run must report its test counts with 0 filtered out; independent stages run in parallel (loom/miri alongside, then a pool of QEMU runs; ~20 s warm); every stage runs, then a summary table with wall time; exit 1 if any failed |
 

@@ -152,6 +152,12 @@ impl<'a> Tagged<'a> {
         Tagged { log, prefix: format!("e2e ({tag}):") }
     }
 
+    /// A log whose `e2e:` lines start with `prefix` instead (e.g. `bench:` for `cargo xtask bench`, which boots
+    /// through `boot`).
+    pub fn with_prefix(log: &'a Log, prefix: &str) -> Tagged<'a> {
+        Tagged { log, prefix: prefix.to_owned() }
+    }
+
     /// Writes `line`, its leading `e2e:` replaced by the tagged prefix.
     pub fn line(&self, line: &str) {
         match line.strip_prefix("e2e:") {
@@ -185,7 +191,7 @@ pub fn summary(n: &Numbers) -> String {
 /// Boots `image` and runs the checks; QEMU's output goes to `log` if anything failed.
 pub fn run_image(image: &Path, boot_timeout: Duration, log: &Tagged) -> Result<Numbers> {
     let start = Instant::now();
-    let (mut service, port, redis_port) = boot(image, boot_timeout, log)?;
+    let (mut service, port, redis_port) = boot(image, boot_timeout, boot_timeout + CHECKS_BUDGET, log)?;
     log.line(&format!(
         "e2e: echo server up after {:.1} s, forwarded from 127.0.0.1:{port} (Redis from 127.0.0.1:{redis_port})",
         secs(start.elapsed())
@@ -230,9 +236,10 @@ fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
 }
 
-/// Boots QEMU with a free host port forwarded, until the marker appears; retries with another port if QEMU could
-/// not bind the one picked.
-fn boot(image: &Path, boot_timeout: Duration, log: &Tagged) -> Result<(Service, u16, u16)> {
+/// Boots QEMU with two free host ports forwarded (to the echo server and to the Redis server), until the marker
+/// appears (both servers listen by then); retries with other ports if QEMU could not bind the ones picked. QEMU's
+/// `timeout` ends it after `lifetime` at the latest. Returns the service, the echo port and the Redis port.
+pub fn boot(image: &Path, boot_timeout: Duration, lifetime: Duration, log: &Tagged) -> Result<(Service, u16, u16)> {
     for attempt in 1..=PORT_ATTEMPTS {
         let port = free_port()?;
         let redis_port = loop {
@@ -242,7 +249,7 @@ fn boot(image: &Path, boot_timeout: Duration, log: &Tagged) -> Result<(Service, 
             }
         };
         let opts = QemuOptions { hostfwd: Some(port), redis_fwd: Some(redis_port), ..QemuOptions::default() };
-        let mut service = qemu::spawn_service(image, opts, boot_timeout + CHECKS_BUDGET)?;
+        let mut service = qemu::spawn_service(image, opts, lifetime)?;
         match service.wait_for(MARKER, boot_timeout) {
             Wait::Found => return Ok((service, port, redis_port)),
             Wait::Exited(code) => {
@@ -270,7 +277,7 @@ pub fn free_port() -> Result<u16> {
 }
 
 /// Whether QEMU's output says it could not set up the port forward (the port was taken meanwhile).
-fn forward_failed(output: &[u8]) -> bool {
+pub fn forward_failed(output: &[u8]) -> bool {
     qemu::contains(output, b"host forwarding rule")
 }
 
