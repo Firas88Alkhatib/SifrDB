@@ -9,6 +9,8 @@ use core::any::type_name;
 
 use x86_64::instructions::port::Port;
 
+use crate::drivers::fw_cfg;
+
 /// I/O port of the `isa-debug-exit` device (`-device isa-debug-exit,iobase=0xf4,iosize=0x04`, set by xtask).
 const ISA_DEBUG_EXIT_PORT: u16 = 0xf4;
 
@@ -67,24 +69,9 @@ pub const MAX_FILTER_LEN: usize = 128;
 /// an unfiltered run really sees no filter.
 pub const TEST_PROBE_FILE: &str = "opt/sifrdb/test-probe";
 
-/// The fw_cfg file `name` as a string, read into `buf`, or `None` if there is none (no device or file, or empty).
-///
-/// # Panics
-///
-/// If the file is longer than `buf` or not UTF-8 (xtask never passes such a file).
-fn fw_cfg_string<'a>(name: &str, buf: &'a mut [u8]) -> Option<&'a str> {
-    let file = crate::drivers::fw_cfg::find(name)?;
-    assert!(file.size as usize <= buf.len(), "fw_cfg {name} is {} bytes, max {}", file.size, buf.len());
-    let len = crate::drivers::fw_cfg::read(file, buf);
-    let text = core::str::from_utf8(&buf[..len]).unwrap_or_else(|e| panic!("fw_cfg {name} is not UTF-8: {e}"));
-    // QEMU's `string=` stores no NUL, but a `file=` could carry a trailing one or a newline.
-    let text = text.trim_end_matches(['\0', '\n']);
-    (!text.is_empty()).then_some(text)
-}
-
 /// The test filter from fw_cfg (`TEST_FILTER_FILE`), or `None` if xtask passed none.
 fn test_filter(buf: &mut [u8; MAX_FILTER_LEN]) -> Option<&str> {
-    fw_cfg_string(TEST_FILTER_FILE, buf)
+    fw_cfg::read_string(TEST_FILTER_FILE, buf)
 }
 
 /// Whether the test named `name` runs under `filter`: no filter runs everything; otherwise the full name must contain
@@ -164,7 +151,7 @@ fn test_names_are_full_paths() {
 #[test_case]
 fn the_filter_is_present_exactly_when_xtask_passed_one() {
     let mut probe_buf = [0; 32];
-    let probe = fw_cfg_string(TEST_PROBE_FILE, &mut probe_buf).expect("xtask passes the probe fw_cfg file");
+    let probe = fw_cfg::read_string(TEST_PROBE_FILE, &mut probe_buf).expect("xtask passes the probe fw_cfg file");
     let filtered = match probe {
         "sifrdb,probe;filter=0" => false,
         "sifrdb,probe;filter=1" => true,
@@ -176,7 +163,7 @@ fn the_filter_is_present_exactly_when_xtask_passed_one() {
     if let Some(f) = filter {
         assert!(selected("sifrdb_kernel::testing::the_filter_is_present_exactly_when_xtask_passed_one", Some(f)));
     }
-    assert_eq!(fw_cfg_string("opt/sifrdb/no-such-file", &mut buf), None);
+    assert_eq!(fw_cfg::read_string("opt/sifrdb/no-such-file", &mut buf), None);
 }
 
 #[test_case]

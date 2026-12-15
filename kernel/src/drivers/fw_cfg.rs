@@ -108,6 +108,27 @@ pub fn read(file: File, buf: &mut [u8]) -> usize {
     len
 }
 
+/// The file `name` as a string, read into `buf`, or `None` if there is none (no device or file, or empty). A trailing
+/// NUL or newline is dropped (QEMU's `string=` stores none, but a `file=` could carry one).
+///
+/// # Panics
+///
+/// If the file is longer than `buf` or not UTF-8: for files only xtask passes (`opt/sifrdb/...`), so a bad one is a
+/// setup error, reported at once and clearly.
+pub fn read_string<'a>(name: &str, buf: &'a mut [u8]) -> Option<&'a str> {
+    let file = find(name)?;
+    assert!(file.size as usize <= buf.len(), "fw_cfg {name} is {} bytes, max {}", file.size, buf.len());
+    let len = read(file, buf);
+    let text = core::str::from_utf8(&buf[..len]).unwrap_or_else(|e| panic!("fw_cfg {name} is not UTF-8: {e}"));
+    trimmed(text)
+}
+
+/// `text` without trailing NULs and newlines; `None` if nothing is left.
+fn trimmed(text: &str) -> Option<&str> {
+    let text = text.trim_end_matches(['\0', '\n']);
+    (!text.is_empty()).then_some(text)
+}
+
 /// Splits a raw directory entry (all fields big-endian) into the file and its NUL-padded name field.
 fn parse_dir_entry(entry: &[u8; DIR_ENTRY_LEN]) -> (File, &[u8; MAX_NAME_LEN]) {
     let size = u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]);
@@ -146,6 +167,20 @@ mod tests {
         assert!(!name_is(name, "opt/sifrdb/test"));
         assert!(!name_is(name, "opt/sifrdb/test-filter2"));
         assert!(!name_is(name, ""));
+    }
+
+    /// `read_string`'s trimming (the oversize panic: `kernel/tests/net_config_oversize.rs`).
+    #[test_case]
+    fn file_text_loses_trailing_nuls_and_newlines_only() {
+        assert_eq!(trimmed("10.0.3.2/24 10.0.3.1"), Some("10.0.3.2/24 10.0.3.1"));
+        assert_eq!(trimmed("abc\n"), Some("abc"));
+        assert_eq!(trimmed("abc\0"), Some("abc"));
+        assert_eq!(trimmed("abc\n\0\n\0\0"), Some("abc"));
+        // Only at the end, and only these two: spaces stay (the parsers decide), inner newlines stay.
+        assert_eq!(trimmed("a\nb \n"), Some("a\nb "));
+        assert_eq!(trimmed("\0abc"), Some("\0abc"));
+        assert_eq!(trimmed(""), None);
+        assert_eq!(trimmed("\n\0"), None);
     }
 
     #[test_case]

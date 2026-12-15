@@ -1,5 +1,5 @@
 //! TCP echo server on port 7 (roadmap 4.2): the first end-to-end service, tested from the host by `cargo xtask e2e`
-//! over QEMU user networking (`hostfwd` to 10.0.2.15:7).
+//! over QEMU user networking (`hostfwd` to 10.0.2.15:7) or a host tap device (10.0.3.2:7, `--net tap`).
 //!
 //! [`ECHO_SOCKETS`] sockets listen on port 7; each takes one connection, echoes every byte back in order, closes after
 //! the peer's FIN once everything is echoed, and listens again once closed (also after a reset or a timeout). Nagle and
@@ -30,7 +30,7 @@ use smoltcp::{
 
 use alloc::boxed::Box;
 
-use super::{App, MAX_SOCKETS, OUR_IP, Served, Stack, StackError, zeroed_array};
+use super::{App, MAX_SOCKETS, NetConfig, Served, Stack, StackError, config, zeroed_array};
 use crate::{
     drivers::virtio_net::{self, MacDisplay},
     kv::{
@@ -258,19 +258,19 @@ impl App for Echo {
 }
 
 /// The kernel's services (from `main.rs`): brings up the key-value stores (`kv::init`), virtio-net and the stack on
-/// this core (the boot CPU), starts the echo server and the Redis server, announces us to the gateway, prints
-/// `kv: listening on 10.0.2.15:6379` and then `echo: listening on 10.0.2.15:7` (the marker `cargo xtask e2e` waits
-/// for: both serve from then on) and makes this core's reactor poll the stack for ever. Returns only if something
-/// failed (with the reason).
+/// this core (the boot CPU) with our address from fw_cfg (`config::from_fw_cfg`, slirp's without the file), starts
+/// the echo server and the Redis server, announces us to the gateway, prints `kv: listening on <ip>:6379` and then
+/// `echo: listening on <ip>:7` (the marker `cargo xtask e2e` and `bench` wait for: both serve from then on) and makes
+/// this core's reactor poll the stack for ever. Returns only if something failed (with the reason).
 pub fn serve_forever() -> StackError {
     let served = match start() {
         Ok(served) => served,
         Err(e) => return e,
     };
+    let [a, b, c, d] = served.served.stack.config().ip;
     if let Err(refused) = reactor::set_device_poll(served) {
         return StackError::Reactor(refused.error);
     }
-    let [a, b, c, d] = OUR_IP;
     s_println!("kv: listening on {a}.{b}.{c}.{d}:{KV_PORT}");
     // The marker `cargo xtask e2e` waits for.
     s_println!("echo: listening on {a}.{b}.{c}.{d}:{ECHO_PORT}");
@@ -283,21 +283,29 @@ pub fn serve_forever() -> StackError {
 /// `serve_forever` then runs.
 #[inline(never)]
 fn start() -> Result<Box<Reported>, StackError> {
+    // First: a bad fw_cfg file stops the boot (with the reason) before anything else is set up.
+    let (config, source) = match config::from_fw_cfg() {
+        Some(c) => (c, "from fw_cfg"),
+        None => (NetConfig::SLIRP, "slirp default"),
+    };
     if let Err(e) = kv::init() {
         error!("{e}");
         return Err(StackError::NoMemory);
     }
     let net = virtio_net::init().map_err(StackError::Device)?;
     let mac = net.mac();
-    let mut stack = Stack::new(net)?;
+    let mut stack = Stack::new(net, config)?;
     let mut apps = apps(&mut stack)?;
     match stack.announce_and_wait(&mut apps) {
         Ok(gateway) => {
-            info!("net: {} at 10.0.2.15/24, gateway 10.0.2.2 is {}", MacDisplay(mac), MacDisplay(gateway));
+            info!("net: {} at {config} ({source}); the gateway is {}", MacDisplay(mac), MacDisplay(gateway));
         }
         // Not fatal: the gateway learnt our MAC from the request, or asks for it itself.
         Err(e) => {
-            warn!("net: no ARP reply from the gateway ({e:?}); serving anyway");
+            warn!(
+                "net: {} at {config} ({source}): no ARP reply from the gateway ({e:?}); serving anyway",
+                MacDisplay(mac)
+            );
         }
     }
     Ok(Box::new(Reported { served: Served { stack, app: apps }, report: Report::new() }))

@@ -8,10 +8,10 @@ Phase 1 is a Redis-compatible key-value store; Phase 2 is relational SQL. Archit
 [docs/architecture.md](docs/architecture.md).
 Decisions: [docs/decisions/](docs/decisions/). Progress and next task: [docs/roadmap.md](docs/roadmap.md).
 
-Status: M0–M3 and 4.1, 4.2, 4.4–4.6 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA pools, polled
+Status: M0–M3 and 4.1, 4.2, 4.3a, 4.4–4.6 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA pools, polled
 virtio-net, smoltcp TCP echo, `crates/resp`, a Redis-compatible KV server on port 6379 with per-core stores and
-cross-core forwarding, checked with redis-cli in `cargo xtask e2e`, `cargo xtask bench` against a Redis guest);
-next: roadmap 4.3 (multiqueue, needs the tap setup). Per-task details: [docs/history.md](docs/history.md).
+cross-core forwarding, checked with redis-cli in `cargo xtask e2e`, `cargo xtask bench` against a Redis guest, `--net tap`);
+next: roadmap 4.3b (multiqueue). Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work
 
@@ -66,7 +66,8 @@ the brief); briefs to agents point to files instead of pasting them.
   walk) and `pool` (package `dma-pool`: DMA buffer pool logic, size classes, chunk carving, remote-free stack) and `virtio` (package `virtio-core`: virtio-pci init steps, split
   virtqueue, net header) and `resp` (zero-copy RESP2/RESP3 request parser and reply encoder) and `shard` (key hash, key→core routing, the
   command table with Redis's error texts) and `kv` (per-core string store over hashbrown, memory accounting,
-  refcounted copy-on-write values lent across cores); loom models under `--cfg loom`). The kernel is a library
+  refcounted copy-on-write values lent across cores) and `netcfg` (the guest IPv4 configuration from fw_cfg:
+  `<address>/<prefix> <gateway>` parsing and checks); loom models under `--cfg loom`). The kernel is a library
   (`kernel/src/lib.rs`, crate `sifrdb_kernel`: all modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
   (`kernel/src/main.rs`). Kernel tests: `#[test_case]` unit tests inside the module they test (run by the lib's test
   binary); expected-panic and other own-entry-point tests in `kernel/tests/*.rs` with `harness = false`. Panic
@@ -75,7 +76,9 @@ the brief); briefs to agents point to files instead of pasting them.
   features (e.g. `bitflags/std`) and the kernel fails to build. Use `-p <package>` per package.
 - Dev machine: Linux under WSL2, with `/dev/kvm` and `qemu-system-x86_64` (built with libslirp: every VM gets
   `-netdev user` for its virtio-net device; xtask checks once and fails clearly without it). Every VM also gets an
-  NVMe device (behind a PCIe root port, on a sparse image under `target/`).
+  NVMe device (behind a PCIe root port, on a sparse image under `target/`). `--net tap` (`run`, `bench`) needs the
+  host tap device `sifr0` (multi-queue, owned by the user, host 10.0.3.1/24, guest 10.0.3.2): the author creates it
+  with `sudo scripts/tap-setup.sh` after every host/WSL restart; xtask fails with that hint when it is missing.
 - rust-analyzer loads the root workspace and checks one package at a time (`.vscode/settings.json`).
 
 ## Commands
@@ -88,7 +91,10 @@ under `crates/` with uncommitted changes, or all when the toolchain, lockfile, w
 changed); `--no-x2apic` for `run`/`qemu-test` hides x2APIC (tests the xAPIC path);
 `--hostfwd <port>` for `run` forwards host 127.0.0.1:<port> to the guest's echo server (10.0.2.15:7; try
 `nc 127.0.0.1 <port>`); `--redis <port>` for `run` forwards it to the Redis server (10.0.2.15:6379; try
-`redis-cli -p <port>`);
+`redis-cli -p <port>`); `--net user|tap` for `run` and `bench` (default `user`, QEMU's slirp): `tap` puts the guest on
+the host tap `sifr0` at 10.0.3.2 (address passed through fw_cfg `opt/sifrdb/net`; no forwards, try
+`redis-cli -h 10.0.3.2`; vhost-net when `/dev/vhost-net` is usable; one VM at a time, a lock and a queue check refuse
+a second; `bench --net tap --redis-baseline` puts the Redis guest on the same tap);
 `--filter <substring>` for `qemu-test`/`check` runs only kernel tests whose name contains it (passed to the kernel
 through QEMU `fw_cfg`, no rebuild; `harness = false` binaries boot only if their name contains it; 0 tests in total is
 an error). Every kernel build checks each function's stack frame against a 16 KiB budget (`xtask/src/frames.rs`,

@@ -51,7 +51,7 @@ const MIRI_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool", "virtio-core", "
 /// `no_std` crates the kernel uses (or will): built for the kernel's target, so a `std` use fails CI before the kernel
 /// depends on them.
 const NO_STD_CRATES: &[&str] =
-    &["spsc-ring", "timeconv", "exec", "pci", "dma-pool", "virtio-core", "resp", "shard", "kv"];
+    &["spsc-ring", "timeconv", "exec", "pci", "dma-pool", "virtio-core", "resp", "shard", "kv", "netcfg"];
 
 /// The kernel's target triple.
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
@@ -1007,6 +1007,8 @@ mod tests {
         // `shard` has no `unsafe`; `kv`'s values are raw allocations lent across cores (roadmap 4.5).
         assert!(NO_STD_CRATES.contains(&"shard") && !MIRI_CRATES.contains(&"shard"));
         assert!(NO_STD_CRATES.contains(&"kv") && MIRI_CRATES.contains(&"kv"));
+        // `netcfg` (roadmap 4.3a) is a pure parser without `unsafe`.
+        assert!(NO_STD_CRATES.contains(&"netcfg") && !MIRI_CRATES.contains(&"netcfg"));
     }
 
     #[test]

@@ -785,3 +785,31 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
   - Follow-ups: rerun the baseline over tap after 4.3; pipelined SET trailing Redis is the first target for perf work
     (M9; perf-analyst once the network is not the bottleneck); memtier is not installed (redis-benchmark only); a
     release-profile clippy run in `ci` would catch release-only warnings.
+
+### 4.3a Tap networking, single queue
+
+- [x] **4.3a Tap networking, single queue** (4.3 split into 4.3a and 4.3b with the author, 2026-12-15): the guest on
+  a host tap device, its address from fw_cfg, `run`/`bench --net tap`.
+  - Done: `scripts/tap-setup.sh` (run by the author with sudo after every WSL restart) creates `sifr0`: a persistent
+    multi-queue tap owned by the user, host 10.0.3.1/24, guest 10.0.3.2, no bridge/NAT; it refuses to recreate a
+    device with queues attached. New no_std crate `crates/netcfg`: parses `<address>/<prefix> <gateway>` with address
+    class checks on both (no loopback, multicast, broadcast, network or own address as gateway; no leading-zero
+    prefixes), unit tests plus a proptest round trip. The kernel reads it from fw_cfg `opt/sifrdb/net`
+    (`drivers::fw_cfg::read_string`, shared with the test filter) in `kernel/src/net/config.rs`; no file means slirp's
+    10.0.2.15/24 via 10.0.2.2, so tests, ci and e2e are unchanged; a bad file panics at boot with the reason (falling
+    back to slirp addresses on a tap would give a server that looks up but can't be reached), checked by two
+    `harness = false` binaries (`net_config_bad`, `net_config_oversize`) booted with their own fw_cfg file. xtask:
+    `--net user|tap` for `run` and `bench` (refused elsewhere); tap opens `sifr0` with `queues=2` (Linux refuses a
+    single-queue open of a multi-queue tap; QEMU disables the second), `vhost=on` when `/dev/vhost-net` opens; one VM
+    at a time via an flock on `/tmp/sifrdb-sifr0.lock` (host-wide, released by the kernel if xtask dies) plus a check
+    that no queues are attached (an orphaned QEMU); failures get a hint naming the setup script. bench records
+    `vm.net`/`vm.vhost` and each Redis section's own network (`redis.guest.vm`); runs on another network than the
+    baseline flag nothing, and Redis figures are only used for ratios and kept on `--save-baseline` when measured on
+    the same network. The Debian guest gets a netplan file (DHCP plus static 10.0.3.2/24) so `--redis-baseline` works
+    on either network.
+  - Measured (KVM, tap + vhost, one serving core, medians of 3, saved as `bench/baseline.json`): no retried cases,
+    max latency ≤ 2 ms on both sides (slirp: 200–1100 ms spikes). SifrDB/Redis 7.0.15 throughput: PING 1.43–1.66×,
+    pipelined SET c8/c12 1.33×/1.77×, the other SET/GET cases 0.76–0.98× (GET c8 P16 lowest); p99 lower in every case
+    (×0.52–0.99). Unpipelined c1 runs are bound by the round trip (~5k req/s on both).
+  - Follow-ups: 4.3b spreads connections over all cores (only the BSP serves today); GET c8 P16 at 0.76× is the
+    first single-core target (M9).

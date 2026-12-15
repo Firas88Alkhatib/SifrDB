@@ -39,8 +39,10 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 - [x] **4.4 `crates/resp`**: [notes](history.md#44-cratesresp)
 - [x] **4.5 In-memory KV + commands**: [notes](history.md#45-in-memory-kv--commands)
 - [x] **4.6 Benchmark setup**: [notes](history.md#46-benchmark-setup)
-- [ ] **4.3 Multiqueue**: one queue pair per core, hash steering. Needs a host tap setup script (the user runs it with
-  sudo). Tests: connections land on several cores.
+- [x] **4.3a Tap networking, single queue**: [notes](history.md#43a-tap-networking-single-queue)
+- [ ] **4.3b Multiqueue**: one virtio-net queue pair, smoltcp instance and server set per core on the same IP; tun
+  automq steering with vhost (no RSS), misdirected frames forwarded to the owning core over the mesh. Tests:
+  connections land on several cores; a flow that moves queues keeps working.
 
 ## M5 NVMe
 

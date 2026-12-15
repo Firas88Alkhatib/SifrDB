@@ -1,7 +1,9 @@
 //! The Redis baseline guest of `cargo xtask bench --redis-baseline` (roadmap 4.6, ADR 0007): real Redis
 //! (`redis-server` from Debian 12) in a Linux VM of the same shape as SifrDB's (`qemu::VM_SMP` CPUs, `qemu::VM_MEM`,
-//! q35, the same accelerator and `-cpu`, a modern virtio-net device on QEMU user networking with a host port forwarded
-//! to the guest's port 6379), so `bench` can run the same matrix against both.
+//! q35, the same accelerator and `-cpu`, a modern virtio-net device on the same network: QEMU user networking with a
+//! host port forwarded to the guest's port 6379, or with `--net tap` the host tap device, where the guest takes
+//! SifrDB's tap address 10.0.3.2 from the netplan file the preparation writes), so `bench` can run the same matrix
+//! against both over the same path.
 //!
 //! First use (needs network access; the author approved the download):
 //! 1. downloads Debian's `genericcloud` qcow2 image and `SHA512SUMS` with `curl` into `target/bench/` and checks the
@@ -33,7 +35,7 @@ use std::{
 
 use crate::{
     Result, e2e,
-    qemu::{self, QemuOptions, Service},
+    qemu::{self, Net, QemuOptions, Service},
     redis,
 };
 
@@ -96,6 +98,21 @@ write_files:
       appendonly no
       EOF
       systemctl enable redis-server
+      # The network of later boots (netplan, rendered by systemd-networkd): DHCP for QEMU's user network, and the
+      # static tap address for `bench --net tap` (no DHCP server there; redis-server does not wait for DHCP). Each
+      # address is unused on the other network.
+      rm -f /etc/netplan/*.yaml
+      cat > /etc/netplan/90-sifrdb.yaml <<'EOF'
+      network:
+        version: 2
+        ethernets:
+          nic:
+            match:
+              name: "en*"
+            dhcp4: true
+            addresses: [{tap_ip}/{tap_prefix}]
+      EOF
+      chmod 600 /etc/netplan/90-sifrdb.yaml
       # Background work that would perturb measurements.
       for unit in unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer man-db.timer \
           e2scrub_all.timer fstrim.timer; do
@@ -111,7 +128,9 @@ runcmd:
 power_state:
   mode: poweroff
   condition: true
-"#
+"#,
+        tap_ip = qemu::TAP_GUEST_IP,
+        tap_prefix = qemu::TAP_PREFIX
     )
 }
 
@@ -418,9 +437,8 @@ fn guest_command(disk: &Path, snapshot: bool, netdev: &str, smbios: Option<&str>
     Ok(cmd)
 }
 
-/// Whether a Redis server answers PING on 127.0.0.1:`port` within a second or two.
-fn pings(port: u16) -> bool {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+/// Whether a Redis server answers PING at `addr` within a second or two.
+fn pings(addr: SocketAddr) -> bool {
     let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else { return false };
     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
     if s.write_all(&redis::resp(&[b"PING"])).is_err() {
@@ -430,37 +448,51 @@ fn pings(port: u16) -> bool {
     s.read_exact(&mut buf).is_ok() && &buf == b"+PONG\r\n"
 }
 
-/// The running guest: QEMU, the forwarded host port, the serial log.
+/// The running guest: QEMU, where its Redis server is (a forwarded host port, or the guest's tap address), the serial
+/// log, and with `Net::Tap` the tap device's lease (released with the guest).
 pub struct Guest {
     pub service: Service,
-    pub port: u16,
+    pub addr: SocketAddr,
     pub log: PathBuf,
+    _tap: Option<qemu::TapLease>,
 }
 
-/// Boots the prepared guest (`ensure_prepared` first) with a free host port forwarded to its Redis server, until it
-/// answers PING (at most `boot_timeout`); QEMU ends after `lifetime` at the latest.
-pub fn boot(boot_timeout: Duration, lifetime: Duration) -> Result<Guest> {
+/// Boots the prepared guest (`ensure_prepared` first) on `net` (`Net::User`: with a free host port forwarded to its
+/// Redis server; `Net::Tap`: on the host tap device, at `qemu::TAP_GUEST_IP`, which the prepared netplan gives it)
+/// until it answers PING (at most `boot_timeout`); QEMU ends after `lifetime` at the latest.
+pub fn boot(net: Net, boot_timeout: Duration, lifetime: Duration) -> Result<Guest> {
     let disk = bench_dir().join(PREPARED_NAME);
     let log = serial_log("redis-guest")?;
     for attempt in 1..=PORT_ATTEMPTS {
-        let port = e2e::free_port()?;
         let _ = fs::remove_file(&log);
-        let cmd = guest_command(&disk, true, &qemu::netdev(None, Some(port)), None, &log)?;
+        let (netdev, addr, tap) = match net {
+            Net::User => {
+                let port = e2e::free_port()?;
+                (qemu::netdev(None, Some(port)), SocketAddr::from((Ipv4Addr::LOCALHOST, port)), None)
+            }
+            Net::Tap => {
+                let tap = qemu::claim_tap()?;
+                (qemu::tap_netdev(qemu::vhost_usable()), crate::bench::tap_redis_addr(), Some(tap))
+            }
+        };
+        let cmd = guest_command(&disk, true, &netdev, None, &log)?;
         let mut service = qemu::spawn_command(&cmd, lifetime)?;
         let deadline = Instant::now() + boot_timeout;
         loop {
-            if pings(port) {
-                return Ok(Guest { service, port, log });
+            if pings(addr) {
+                return Ok(Guest { service, addr, log, _tap: tap });
             }
             if let Some(code) = service.exited() {
                 let output = service.stop();
-                if e2e::forward_failed(&output) && attempt < PORT_ATTEMPTS {
+                if net == Net::User && e2e::forward_failed(&output) && attempt < PORT_ATTEMPTS {
                     break;
                 }
+                let hint = qemu::tap_failure_hint(&output).filter(|_| net == Net::Tap);
                 return Err(format!(
-                    "the Redis guest's QEMU exited (status {code:?}): {}; serial log {}",
+                    "the Redis guest's QEMU exited (status {code:?}): {}; serial log {}{}",
                     String::from_utf8_lossy(&output).trim(),
-                    log.display()
+                    log.display(),
+                    hint.map_or(String::new(), |h| format!("; {h}"))
                 )
                 .into());
             }
@@ -469,8 +501,8 @@ pub fn boot(boot_timeout: Duration, lifetime: Duration) -> Result<Guest> {
                 let serial = String::from_utf8_lossy(&fs::read(&log).unwrap_or_default()).into_owned();
                 let (tail, _) = crate::output::tail(&serial, 20);
                 return Err(format!(
-                    "the Redis guest did not answer PING on 127.0.0.1:{port} within {} s (`--timeout`); last serial \
-                     lines (all in {}):\n{tail}",
+                    "the Redis guest did not answer PING at {addr} within {} s (`--timeout`); last serial lines (all \
+                     in {}):\n{tail}",
                     boot_timeout.as_secs(),
                     log.display()
                 )
@@ -487,9 +519,9 @@ pub fn info_field<'a>(info: &'a str, field: &str) -> Option<&'a str> {
     info.lines().find_map(|l| l.trim_end_matches('\r').strip_prefix(field)?.strip_prefix(':'))
 }
 
-/// `INFO server` from 127.0.0.1:`port`: the server's text.
-pub fn info_server(port: u16) -> Result<String> {
-    let mut s = redis::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
+/// `INFO server` from the server at `addr`: its text.
+pub fn info_server(addr: SocketAddr) -> Result<String> {
+    let mut s = redis::connect(addr)?;
     s.write_all(&redis::resp(&[b"INFO", b"server"])).map_err(|e| format!("INFO: {e}"))?;
     let mut reply = Vec::new();
     let mut buf = [0u8; 4096];
@@ -560,6 +592,10 @@ mod tests {
             "touch /etc/cloud/cloud-init.disabled",
             "runcmd:\n  - [sh, /root/sifrdb-prepare.sh]\n",
             "power_state:\n  mode: poweroff\n",
+            "rm -f /etc/netplan/*.yaml\n",
+            "      cat > /etc/netplan/90-sifrdb.yaml <<'EOF'\n      network:\n        version: 2\n",
+            "            match:\n              name: \"en*\"\n            dhcp4: true\n",
+            "            addresses: [10.0.3.2/24]\n      EOF\n",
         ] {
             assert!(u.contains(want), "user-data lacks {want:?}:\n{u}");
         }

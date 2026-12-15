@@ -16,7 +16,7 @@ mod workspace;
 
 use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
-use qemu::QemuOptions;
+use qemu::{Net, QemuOptions};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -59,6 +59,10 @@ options:
   --no-x2apic         run, qemu-test: hide x2APIC from the guest CPU (the kernel then uses xAPIC MMIO)
   --full              ci: run loom and miri for every crate (default: only for the crates under crates/ with
                       uncommitted changes, or all when the toolchain, lockfile, workspace manifest or ci code changed)
+  --net user|tap      run, bench: the guest's network (default user): `user` is QEMU's user network (slirp; the host
+                      reaches the guest through forwarded ports); `tap` is the host tap device sifr0 (create it once
+                      per host boot with `sudo scripts/tap-setup.sh`): the guest is 10.0.3.2, the host 10.0.3.1, no
+                      forwards (`run --net tap`, then `redis-cli -h 10.0.3.2`); one VM at a time
   --hostfwd <port>    run: forward 127.0.0.1:<port> on the host to the guest's TCP echo server (10.0.2.15:7), e.g.
                       `cargo xtask run --hostfwd 5555`, then `nc 127.0.0.1 5555` and type a line
   --redis <port>      run: forward 127.0.0.1:<port> on the host to the guest's Redis server (10.0.2.15:6379), e.g.
@@ -214,6 +218,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
                     .ok_or_else(|| format!("`--redis` needs a TCP port 1-65535, got `{value}`"))?;
                 qemu_opts.redis_fwd = Some(port);
             }
+            "--net" => {
+                let value = args.next().ok_or_else(|| format!("`--net` needs `user` or `tap`\n\n{USAGE}"))?;
+                qemu_opts.net = Net::parse(&value)?;
+            }
             "--filter" => {
                 let value = args.next().ok_or_else(|| format!("`--filter` needs a value\n\n{USAGE}"))?;
                 qemu_test::check_filter(&value)?;
@@ -226,7 +234,20 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
 
     let (parsed, accepted): (Command, &[&str]) = match command.as_str() {
         "build" => (Command::Build(opts), &["--release", "--features"]),
-        "run" => (Command::Run(opts, qemu_opts), &["--release", "--features", "--no-x2apic", "--hostfwd", "--redis"]),
+        "run" => {
+            if qemu_opts.net == Net::Tap && (qemu_opts.hostfwd.is_some() || qemu_opts.redis_fwd.is_some()) {
+                return Err(format!(
+                    "`--hostfwd` and `--redis` forward ports of QEMU's user network; with `--net tap` reach the guest \
+                     directly at {}",
+                    qemu::TAP_GUEST_IP
+                )
+                .into());
+            }
+            (
+                Command::Run(opts, qemu_opts),
+                &["--release", "--features", "--no-x2apic", "--hostfwd", "--redis", "--net"],
+            )
+        }
         "test" => (Command::Test, &[]),
         "qemu-test" => (
             Command::QemuTest(opts, qemu_opts, filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)),
@@ -242,8 +263,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
                 strict,
                 save_baseline,
                 redis_baseline,
+                net: qemu_opts.net,
             }),
-            &["--timeout", "--repeat", "--strict", "--save-baseline", "--redis-baseline"],
+            &["--timeout", "--repeat", "--strict", "--save-baseline", "--redis-baseline", "--net"],
         ),
         "help" | "-h" | "--help" => (Command::Help, &[]),
         other => return Err(format!("unknown command `{other}`\n\n{USAGE}").into()),
@@ -299,8 +321,11 @@ mod tests {
             strict: false,
             save_baseline: false,
             redis_baseline: false,
+            net: Net::User,
         };
         assert_eq!(parse("bench").unwrap(), Command::Bench(bench));
+        assert_eq!(parse("bench --net tap").unwrap(), Command::Bench(bench::BenchOptions { net: Net::Tap, ..bench }));
+        assert_eq!(parse("bench --net user").unwrap(), Command::Bench(bench));
         assert_eq!(
             parse("bench --repeat 3 --strict --save-baseline --timeout 30").unwrap(),
             Command::Bench(bench::BenchOptions {
@@ -309,6 +334,7 @@ mod tests {
                 strict: true,
                 save_baseline: true,
                 redis_baseline: false,
+                net: Net::User,
             })
         );
         assert_eq!(
@@ -351,6 +377,24 @@ mod tests {
             Command::QemuTest(DEBUG, no_x2apic, None, DEFAULT_TEST_TIMEOUT)
         );
         assert_eq!(parse("ci --timeout 9").unwrap(), Command::Ci(Duration::from_secs(9), false));
+    }
+
+    #[test]
+    fn parses_the_network() {
+        let tap = QemuOptions { net: Net::Tap, ..QemuOptions::default() };
+        assert_eq!(parse("run --net tap").unwrap(), Command::Run(DEBUG, tap));
+        assert_eq!(parse("run --net user").unwrap(), Command::Run(DEBUG, QemuOptions::default()));
+        let fwd = QemuOptions { redis_fwd: Some(6380), ..QemuOptions::default() };
+        assert_eq!(parse("run --net user --redis 6380").unwrap(), Command::Run(DEBUG, fwd));
+        assert!(parse("run --net").unwrap_err().contains("`--net` needs `user` or `tap`"));
+        assert!(parse("run --net bridge").unwrap_err().contains("got `bridge`"));
+        assert!(parse("run --net tap --redis 6380").unwrap_err().contains("reach the guest directly at 10.0.3.2"));
+        assert!(parse("run --hostfwd 5555 --net tap").unwrap_err().contains("with `--net tap`"));
+        // The kernel tests and e2e run on the user network (their addresses are slirp's).
+        for command in ["qemu-test", "e2e", "check", "ci", "build"] {
+            let e = parse(&format!("{command} --net tap")).unwrap_err();
+            assert!(e.contains(&format!("`--net` does not apply to `{command}`")), "{e}");
+        }
     }
 
     #[test]

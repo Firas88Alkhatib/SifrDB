@@ -156,7 +156,8 @@ pub fn run_jobs(
 ) -> Vec<Finished> {
     sched::parallel_map(jobs, workers, |i, job| {
         let start = Instant::now();
-        let (result, output) = match qemu::run_test(&job.test.image, job.qemu, job.filter, timeout) {
+        let files = extra_fw_cfg(&job.test.name);
+        let (result, output) = match qemu::run_test(&job.test.image, job.qemu, job.filter, &files, timeout) {
             Ok(out) => (Ok(out.run), out.output),
             Err(e) => (Err(e.to_string()), Vec::new()),
         };
@@ -174,6 +175,19 @@ pub fn run_jobs(
         done(i, &finished);
         finished
     })
+}
+
+/// fw_cfg files (`(name, contents)`) a test executable gets besides the filter and the probe: the `net_config_*`
+/// expected-panic tests get a broken `opt/sifrdb/net` (an invalid one, and one longer than the kernel's 64-byte
+/// `MAX_NET_CONFIG_LEN`). Every other executable gets none, so it boots on slirp's addresses.
+pub fn extra_fw_cfg(test_name: &str) -> Vec<(&'static str, String)> {
+    match test_name {
+        "net_config_bad" => vec![(qemu::NET_CONFIG_FW_CFG, "10.0.3.2/24 10.0.4.1".to_owned())],
+        "net_config_oversize" => {
+            vec![(qemu::NET_CONFIG_FW_CFG, format!("{}{}", qemu::tap_net_config(), " ".repeat(64)))]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The counts in the last `test result: ok. <passed> passed; <filtered> filtered out; <total> total` line of `output`.
@@ -380,6 +394,25 @@ pub mod tests {
             "FAILED (exited without reporting, status 0)"
         );
         assert_eq!(verdict(&Err("no qemu".to_owned()), t), "FAILED (could not run: no qemu)");
+    }
+
+    /// The broken net files reach only their tests, with the sizes and texts the kernel tests expect.
+    #[test]
+    fn only_the_net_config_tests_get_a_net_file() {
+        let root = crate::workspace_root();
+        let read = |name: &str| std::fs::read_to_string(root.join("kernel/tests").join(name)).unwrap();
+        let bad = extra_fw_cfg("net_config_bad");
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].0, "opt/sifrdb/net");
+        assert!(read("net_config_bad.rs").contains(&format!("fw_cfg opt/sifrdb/net is `{}`: ", bad[0].1)));
+        let oversize = extra_fw_cfg("net_config_oversize");
+        assert_eq!(oversize[0].0, "opt/sifrdb/net");
+        assert!(oversize[0].1.trim_end_matches(['\0', '\n']).len() > 64, "must exceed MAX_NET_CONFIG_LEN");
+        let message = format!("fw_cfg opt/sifrdb/net is {} bytes, max 64", oversize[0].1.len());
+        assert!(read("net_config_oversize.rs").contains(&message), "{message}");
+        for other in ["sifrdb_kernel", "page_fault", "net_config", "ap_panic"] {
+            assert!(extra_fw_cfg(other).is_empty(), "{other}");
+        }
     }
 
     #[test]

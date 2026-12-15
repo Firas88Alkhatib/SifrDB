@@ -57,7 +57,222 @@ pub struct QemuOptions {
     /// Forward this host port on 127.0.0.1 to the guest's TCP port `GUEST_ECHO_PORT` (`e2e`).
     pub hostfwd: Option<u16>,
     /// Forward this host port on 127.0.0.1 to the guest's Redis port `GUEST_REDIS_PORT` (`e2e`, `run --redis`).
+    /// Both forwards are for `Net::User` only.
     pub redis_fwd: Option<u16>,
+    /// The network backend of the guest's virtio-net device.
+    pub net: Net,
+}
+
+/// The network backend of the guest's virtio-net device (`--net`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Net {
+    /// QEMU's user network (slirp): the guest is `GUEST_IP`, reached from the host through `hostfwd` ports.
+    #[default]
+    User,
+    /// The host tap device `TAP_DEV` (made by `sudo scripts/tap-setup.sh`): the guest is `TAP_GUEST_IP`, the host
+    /// `TAP_HOST_IP`, reached directly; the kernel gets its address through the fw_cfg file `NET_CONFIG_FW_CFG`. One
+    /// VM at a time (`claim_tap`).
+    Tap,
+}
+
+impl Net {
+    /// `--net`'s value.
+    pub fn parse(value: &str) -> std::result::Result<Net, String> {
+        match value {
+            "user" => Ok(Net::User),
+            "tap" => Ok(Net::Tap),
+            other => Err(format!("`--net` must be `user` or `tap`, got `{other}`")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Net::User => "user",
+            Net::Tap => "tap",
+        }
+    }
+
+    /// The guest's address on this network.
+    pub fn guest_ip(self) -> &'static str {
+        match self {
+            Net::User => GUEST_IP,
+            Net::Tap => TAP_GUEST_IP,
+        }
+    }
+}
+
+/// The host tap device of `--net tap` and the addresses on it (`scripts/tap-setup.sh`).
+pub const TAP_DEV: &str = "sifr0";
+pub const TAP_HOST_IP: &str = "10.0.3.1";
+pub const TAP_GUEST_IP: &str = "10.0.3.2";
+pub const TAP_PREFIX: u8 = 24;
+/// fw_cfg file with the guest's IPv4 configuration (`kernel/src/net/config.rs`, `NET_CONFIG_FILE`): without it the
+/// kernel uses slirp's addresses.
+pub const NET_CONFIG_FW_CFG: &str = "opt/sifrdb/net";
+/// What to do when the tap device is missing or wrong.
+const TAP_HINT: &str = "create it with `sudo scripts/tap-setup.sh` (again after every host or WSL restart)";
+
+/// The kernel's configuration on the tap device: `<guest>/<prefix> <host>`.
+pub fn tap_net_config() -> String {
+    format!("{TAP_GUEST_IP}/{TAP_PREFIX} {TAP_HOST_IP}")
+}
+
+/// The tap backend on `TAP_DEV`. `queues=2`: the device is multi-queue (for 4.3b), and Linux refuses a single-queue
+/// open of a multi-queue tap (`TUNSETIFF`: EINVAL); with `queues=2` QEMU opens it multi-queue, and since the
+/// virtio-net device does not offer `VIRTIO_NET_F_MQ` (QEMU's `mq=off` default) QEMU detaches the second queue
+/// (`ip -d link` shows `numqueues 1 numdisabled 1`), so all traffic goes through one queue pair. `vhost`: the
+/// in-kernel vhost-net data path (needs `/dev/vhost-net` read-write; `vhost_usable`).
+pub fn tap_netdev(vhost: bool) -> String {
+    format!("tap,id=n0,ifname={TAP_DEV},script=no,downscript=no,queues=2,vhost={}", if vhost { "on" } else { "off" })
+}
+
+/// Whether this user can open `/dev/vhost-net` (group `kvm` on Debian/Ubuntu). Prints a note once when not.
+pub fn vhost_usable() -> bool {
+    static USABLE: OnceLock<bool> = OnceLock::new();
+    *USABLE.get_or_init(|| {
+        let usable = OpenOptions::new().read(true).write(true).open("/dev/vhost-net").is_ok();
+        if !usable {
+            eprintln!(
+                "xtask: note: /dev/vhost-net is not usable by this user (add yourself to its group, e.g. `kvm`); the \
+                 tap runs without vhost (slower: QEMU's own thread moves the packets)"
+            );
+        }
+        usable
+    })
+}
+
+/// What `claim_tap` reads about `TAP_DEV` (sysfs and `ip -d link`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TapState {
+    /// `/sys/class/net/<dev>/tun_flags`; `None` if the device is not a tun/tap device.
+    pub tun_flags: Option<u32>,
+    /// `/sys/class/net/<dev>/owner` (-1: none).
+    pub owner: i64,
+    /// `IFF_UP` in `/sys/class/net/<dev>/flags`.
+    pub up: bool,
+    /// Queues attached by some process, enabled and disabled (`numqueues` + `numdisabled`), if `ip` told.
+    pub attached: Option<u32>,
+}
+
+/// Linux's `IFF_TAP` in `tun_flags`.
+const IFF_TAP: u32 = 0x0002;
+
+/// Why `TAP_DEV` in `state` (`None`: no such device) cannot be used by the user `uid`, if it cannot.
+pub fn tap_problem(state: Option<TapState>, uid: u32) -> Option<String> {
+    let Some(s) = state else { return Some(format!("there is no network device `{TAP_DEV}`: {TAP_HINT}")) };
+    if s.tun_flags.is_none_or(|f| f & IFF_TAP == 0) {
+        return Some(format!("`{TAP_DEV}` is not a tap device: delete it and {TAP_HINT}"));
+    }
+    if s.owner != i64::from(uid) {
+        return Some(format!("tap `{TAP_DEV}` is owned by uid {}, not by you (uid {uid}): {TAP_HINT}", s.owner));
+    }
+    if !s.up {
+        return Some(format!("tap `{TAP_DEV}` is down on the host (no {TAP_HOST_IP}): {TAP_HINT}"));
+    }
+    if let Some(n) = s.attached.filter(|&n| n > 0) {
+        return Some(format!(
+            "tap `{TAP_DEV}` is in use: another QEMU holds {n} of its queues (only one VM can use it at a time; see \
+             `pgrep -a qemu-system`)"
+        ));
+    }
+    None
+}
+
+/// `numqueues` + `numdisabled` from `ip -d link show <tap>` output, if both are there.
+pub fn attached_queues(ip_output: &str) -> Option<u32> {
+    let field = |name: &str| {
+        let mut words = ip_output.split_whitespace();
+        words.find(|w| *w == name)?;
+        words.next()?.parse::<u32>().ok()
+    };
+    Some(field("numqueues")? + field("numdisabled")?)
+}
+
+/// A sysfs hex attribute (`0x1003\n`, as `flags` and `tun_flags` read).
+fn sysfs_hex(text: &str) -> Option<u32> {
+    u32::from_str_radix(text.trim().strip_prefix("0x")?, 16).ok()
+}
+
+fn tap_state() -> Option<TapState> {
+    let dir = Path::new("/sys/class/net").join(TAP_DEV);
+    let read = |name: &str| fs::read_to_string(dir.join(name)).ok();
+    let flags = sysfs_hex(&read("flags")?)?;
+    let attached = Command::new("ip")
+        .args(["-d", "link", "show", TAP_DEV])
+        .output()
+        .ok()
+        .and_then(|o| attached_queues(&String::from_utf8_lossy(&o.stdout)));
+    Some(TapState {
+        tun_flags: read("tun_flags").as_deref().and_then(sysfs_hex),
+        owner: read("owner").and_then(|s| s.trim().parse().ok()).unwrap_or(-1),
+        up: flags & 1 != 0,
+        attached,
+    })
+}
+
+/// The lock file of `TAP_DEV`: a fixed path (not `$TMPDIR`, which can differ between shells), shared by every
+/// checkout and xtask process of this host.
+const TAP_LOCK: &str = "/tmp/sifrdb-sifr0.lock";
+
+/// Exclusive use of `TAP_DEV` for one VM: an advisory lock on `TAP_LOCK` (`lock_exclusive`; the kernel drops it when
+/// the process ends, however it ends), taken after checking
+/// that the device exists, is ours, is up and has no queue attached (by a QEMU that xtask did not start). Hold it
+/// while the VM runs. A multi-queue tap would otherwise let a second QEMU attach queues of its own and take a share of
+/// the first one's traffic.
+pub struct TapLease {
+    _lock: fs::File,
+}
+
+/// Takes the `TapLease`, or says clearly why the tap cannot be used.
+pub fn claim_tap() -> Result<TapLease> {
+    let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata("/proc/self").map_err(|e| format!("/proc/self: {e}"))?);
+    let lock = lock_exclusive(Path::new(TAP_LOCK)).map_err(|e| match e {
+        LockError::Busy => {
+            format!(
+                "tap `{TAP_DEV}` is in use by another xtask run (lock {TAP_LOCK}): only one VM can use it at a time"
+            )
+        }
+        LockError::Io(e) => format!("locking {TAP_LOCK}: {e}"),
+    })?;
+    if let Some(problem) = tap_problem(tap_state(), uid) {
+        return Err(problem.into());
+    }
+    Ok(TapLease { _lock: lock })
+}
+
+/// Why `lock_exclusive` failed.
+#[derive(Debug)]
+pub enum LockError {
+    /// Another open file holds the lock.
+    Busy,
+    Io(std::io::Error),
+}
+
+/// `path` (created if missing, never truncated) with an exclusive advisory lock (`flock`), or `Busy` if another open
+/// file holds it. The lock lasts as long as the returned file.
+pub fn lock_exclusive(path: &Path) -> std::result::Result<fs::File, LockError> {
+    let file = OpenOptions::new().create(true).truncate(false).write(true).open(path).map_err(LockError::Io)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(LockError::Busy),
+        Err(fs::TryLockError::Error(e)) => Err(LockError::Io(e)),
+    }
+}
+
+/// A hint for QEMU output that says it could not open the tap device or set up vhost-net for it, if it does.
+pub fn tap_failure_hint(output: &[u8]) -> Option<String> {
+    if contains(output, b"vhost") {
+        return Some(format!(
+            "QEMU could not set up vhost-net for tap `{TAP_DEV}`: check that /dev/vhost-net exists (`modprobe \
+             vhost_net`) and that you can open it read-write (its group, e.g. `kvm`)"
+        ));
+    }
+    (contains(output, b"/dev/net/tun") || contains(output, format!("ifname={TAP_DEV}").as_bytes())).then(|| {
+        format!(
+            "QEMU could not attach tap `{TAP_DEV}`: another VM may hold it (only one at a time), or it was recreated \
+             without multi_queue; {TAP_HINT}"
+        )
+    })
 }
 
 /// The guest's address on QEMU user networking and the port `hostfwd` forwards to (the kernel's echo server,
@@ -71,6 +286,12 @@ pub const GUEST_REDIS_PORT: u16 = 6379;
 /// kernel reports success.
 pub fn run(image: &Path, opts: QemuOptions) -> Result<ExitCode> {
     let mut vm = Vm::new(image, opts, None)?;
+    if opts.net == Net::Tap {
+        println!(
+            "xtask: the guest is {TAP_GUEST_IP} on tap {TAP_DEV} (the host is {TAP_HOST_IP}); once it prints `echo: \
+             listening`, try `redis-cli -h {TAP_GUEST_IP}` or `nc {TAP_GUEST_IP} {GUEST_ECHO_PORT}`"
+        );
+    }
     let status = vm.command.status().map_err(|e| format!("running qemu-system-x86_64: {e}"))?;
     Ok(match Outcome::from_status(status) {
         Outcome::Success | Outcome::NoReport(Some(0)) => ExitCode::SUCCESS,
@@ -104,10 +325,17 @@ pub struct TestOutput {
 }
 
 /// Boots `image` headless with no stdin, killing QEMU if it runs longer than `timeout`. `filter`, if any, is passed to
-/// the kernel's test runner through fw_cfg. QEMU's stdout and stderr are captured (not printed), so concurrent runs
-/// don't interleave their output.
-pub fn run_test(image: &Path, opts: QemuOptions, filter: Option<&str>, timeout: Duration) -> Result<TestOutput> {
-    let mut vm = Vm::new(image, opts, Some(TestArgs { filter }))?;
+/// the kernel's test runner through fw_cfg, and so are `files` (`(name, contents)`: what a test executable needs, e.g.
+/// a broken net configuration, `qemu_test::extra_fw_cfg`). QEMU's stdout and stderr are captured (not printed), so
+/// concurrent runs don't interleave their output.
+pub fn run_test(
+    image: &Path,
+    opts: QemuOptions,
+    filter: Option<&str>,
+    files: &[(&str, String)],
+    timeout: Duration,
+) -> Result<TestOutput> {
+    let mut vm = Vm::new(image, opts, Some(TestArgs { filter, files }))?;
     let mut child = vm
         .command
         .stdin(Stdio::null())
@@ -204,37 +432,51 @@ fn has_user_netdev(help: &str) -> bool {
 #[derive(Clone, Copy)]
 struct TestArgs<'a> {
     filter: Option<&'a str>,
+    /// Further fw_cfg files: `(name, contents)`.
+    files: &'a [(&'a str, String)],
 }
 
-/// A QEMU command line plus this run's private OVMF variable store, deleted when the run is over (drop).
+/// A QEMU command line plus this run's private OVMF variable store, deleted when the run is over (drop), and with
+/// `Net::Tap` the tap device's lease (released with it).
 struct Vm {
     command: Command,
     vars: PathBuf,
+    _tap: Option<TapLease>,
 }
 
 impl Vm {
     /// `test`: a test run (gets the probe and, if any, the filter through fw_cfg); `None` for `run`.
     fn new(image: &Path, opts: QemuOptions, test: Option<TestArgs>) -> Result<Vm> {
         let (code, vars_template) = ovmf()?;
-        user_networking()?;
+        let tap = match opts.net {
+            Net::User => {
+                user_networking()?;
+                None
+            }
+            Net::Tap => Some(claim_tap()?),
+        };
+        let vhost = opts.net == Net::Tap && vhost_usable();
         // OVMF writes to its variable store, so each run gets a fresh, writable copy of its own (see `vars_path`).
         remove_stale_vars(image);
         static RUNS: AtomicU32 = AtomicU32::new(0);
         let vars = vars_path(image, process::id(), RUNS.fetch_add(1, Ordering::Relaxed));
         fs::copy(vars_template, &vars).map_err(|e| format!("copying OVMF vars to {}: {e}", vars.display()))?;
         // Owns `vars` from here on, so an early return below still deletes it.
-        let mut vm = Vm { command: Command::new("qemu-system-x86_64"), vars };
+        let mut vm = Vm { command: Command::new("qemu-system-x86_64"), vars, _tap: tap };
 
         let forced = env::var(ACCEL_ENV).ok();
         let accel = choose_accel(forced.as_deref(), kvm_available())?;
         if accel == Accel::Tcg && forced.is_none() {
             eprintln!("xtask: /dev/kvm is not usable, falling back to TCG (slow)");
         }
-        vm.command.args(qemu_args(accel, opts, code, &vm.vars, image, &nvme_image()?));
+        vm.command.args(qemu_args(accel, opts, vhost, code, &vm.vars, image, &nvme_image()?));
         if let Some(test) = test {
             vm.command.args(fw_cfg_string_args(TEST_PROBE_FW_CFG, probe_value(test.filter.is_some())));
             if let Some(filter) = test.filter {
                 vm.command.args(fw_cfg_string_args(TEST_FILTER_FW_CFG, filter));
+            }
+            for (name, value) in test.files {
+                vm.command.args(fw_cfg_string_args(name, value));
             }
         }
         Ok(vm)
@@ -277,8 +519,16 @@ fn nvme_image() -> Result<PathBuf> {
 pub const VM_SMP: u32 = 4;
 pub const VM_MEM: &str = "4G";
 
-/// The QEMU arguments shared by `run` and `qemu-test`.
-fn qemu_args(accel: Accel, opts: QemuOptions, ovmf_code: &Path, vars: &Path, image: &Path, nvme: &Path) -> Vec<String> {
+/// The QEMU arguments shared by `run` and `qemu-test`; `vhost` only matters with `Net::Tap`.
+fn qemu_args(
+    accel: Accel,
+    opts: QemuOptions,
+    vhost: bool,
+    ovmf_code: &Path,
+    vars: &Path,
+    image: &Path,
+    nvme: &Path,
+) -> Vec<String> {
     let mut args: Vec<String> = vec!["-machine".to_owned(), "q35".to_owned()];
     args.extend(["-m".to_owned(), VM_MEM.to_owned(), "-smp".to_owned(), VM_SMP.to_string()]);
     args.extend(["-display", "none", "-no-reboot"].map(str::to_owned));
@@ -304,7 +554,8 @@ fn qemu_args(accel: Accel, opts: QemuOptions, ovmf_code: &Path, vars: &Path, ima
     args.extend(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"].map(str::to_owned));
     // The devices the database drives (ADR 0003): an NVMe controller on a small scratch disk (`snapshot=on`, as
     // above: writes go to a temporary overlay) behind a PCIe root port (so enumeration crosses a bridge: the NVMe
-    // sits on bus 1), and a modern-only virtio-net device on QEMU user networking.
+    // sits on bus 1), and a modern-only virtio-net device on QEMU user networking or the host tap device (whose
+    // address the kernel reads from fw_cfg).
     args.push("-drive".to_owned());
     args.push(format!("if=none,id=nvm0,format=raw,snapshot=on,file={}", nvme.display()));
     args.extend(
@@ -316,7 +567,13 @@ fn qemu_args(accel: Accel, opts: QemuOptions, ovmf_code: &Path, vars: &Path, ima
         ]
         .map(str::to_owned),
     );
-    args.extend(["-netdev".to_owned(), netdev(opts.hostfwd, opts.redis_fwd)]);
+    match opts.net {
+        Net::User => args.extend(["-netdev".to_owned(), netdev(opts.hostfwd, opts.redis_fwd)]),
+        Net::Tap => {
+            args.extend(["-netdev".to_owned(), tap_netdev(vhost)]);
+            args.extend(fw_cfg_string_args(NET_CONFIG_FW_CFG, &tap_net_config()));
+        }
+    }
     args.extend(["-device", "virtio-net-pci,netdev=n0,disable-legacy=on"].map(str::to_owned));
     args
 }
@@ -644,7 +901,8 @@ mod tests {
     fn command_line() {
         let args = qemu_args(
             Accel::Kvm,
-            QemuOptions { no_x2apic: true, hostfwd: None, redis_fwd: None },
+            QemuOptions { no_x2apic: true, hostfwd: None, redis_fwd: None, net: Net::User },
+            false,
             Path::new("/o/code.fd"),
             Path::new("/t/k.img.vars.7.fd"),
             Path::new("/t/k.img"),
@@ -665,6 +923,7 @@ mod tests {
         let default = qemu_args(
             Accel::Tcg,
             QemuOptions::default(),
+            false,
             Path::new("c"),
             Path::new("v"),
             Path::new("i"),
@@ -683,11 +942,142 @@ mod tests {
             "user,id=n0,hostfwd=tcp:127.0.0.1:1-10.0.2.15:7,hostfwd=tcp:127.0.0.1:2-10.0.2.15:6379"
         );
         let opts = QemuOptions { hostfwd: Some(5555), ..QemuOptions::default() };
-        let args = qemu_args(Accel::Tcg, opts, Path::new("c"), Path::new("v"), Path::new("i"), Path::new("n"));
+        let args = qemu_args(Accel::Tcg, opts, false, Path::new("c"), Path::new("v"), Path::new("i"), Path::new("n"));
         assert!(args.join(" ").ends_with(concat!(
             "-netdev user,id=n0,hostfwd=tcp:127.0.0.1:5555-10.0.2.15:7 ",
             "-device virtio-net-pci,netdev=n0,disable-legacy=on"
         )));
+    }
+
+    #[test]
+    fn tap_networking_uses_sifr0_and_passes_the_address_through_fw_cfg() {
+        let opts = QemuOptions { net: Net::Tap, ..QemuOptions::default() };
+        let line = |vhost| {
+            qemu_args(Accel::Kvm, opts, vhost, Path::new("c"), Path::new("v"), Path::new("i"), Path::new("n")).join(" ")
+        };
+        assert!(line(true).ends_with(concat!(
+            "-netdev tap,id=n0,ifname=sifr0,script=no,downscript=no,queues=2,vhost=on ",
+            "-fw_cfg name=opt/sifrdb/net,string=10.0.3.2/24 10.0.3.1 ",
+            "-device virtio-net-pci,netdev=n0,disable-legacy=on"
+        )));
+        assert!(line(false).contains(",queues=2,vhost=off "));
+        assert!(!line(true).contains("-netdev user"));
+        // The user network passes no net file (the kernel then uses slirp's addresses).
+        let user = qemu_args(
+            Accel::Kvm,
+            QemuOptions::default(),
+            true,
+            Path::new("c"),
+            Path::new("v"),
+            Path::new("i"),
+            Path::new("n"),
+        );
+        assert!(!user.join(" ").contains(NET_CONFIG_FW_CFG) && !user.join(" ").contains("tap"));
+        assert_eq!((Net::User.guest_ip(), Net::Tap.guest_ip()), (GUEST_IP, "10.0.3.2"));
+        assert_eq!(Net::default(), Net::User);
+        for net in [Net::User, Net::Tap] {
+            assert_eq!(Net::parse(net.name()), Ok(net));
+        }
+        assert!(Net::parse("bridge").unwrap_err().contains("`user` or `tap`"));
+    }
+
+    /// The kernel's copy of the fw_cfg name, and the kernel's parser's format (`<ip>/<prefix> <gateway>`).
+    #[test]
+    fn tap_config_matches_the_kernel() {
+        let config = fs::read_to_string(crate::workspace_root().join("kernel/src/net/config.rs")).unwrap();
+        assert!(config.contains(&format!("pub const NET_CONFIG_FILE: &str = \"{NET_CONFIG_FW_CFG}\";")));
+        assert!(config.contains(&format!("parse(\"{}\")", tap_net_config())), "a kernel test parses our text");
+        let max: usize = config
+            .lines()
+            .find_map(|l| l.strip_prefix("pub const MAX_NET_CONFIG_LEN: usize = ")?.strip_suffix(';')?.parse().ok())
+            .expect("MAX_NET_CONFIG_LEN");
+        assert!(tap_net_config().len() <= max);
+        let setup = fs::read_to_string(crate::workspace_root().join("scripts/tap-setup.sh")).unwrap();
+        assert!(setup.contains(&format!("DEV={TAP_DEV}\n")), "scripts/tap-setup.sh: DEV");
+        assert!(setup.contains(&format!("HOST_ADDR={TAP_HOST_IP}/{TAP_PREFIX}\n")), "scripts/tap-setup.sh: HOST_ADDR");
+        assert!(setup.contains(TAP_GUEST_IP) && setup.contains("multi_queue"));
+    }
+
+    fn tap(owner: i64) -> TapState {
+        TapState { tun_flags: Some(0x1902), owner, up: true, attached: Some(0) }
+    }
+
+    #[test]
+    fn a_missing_foreign_down_or_busy_tap_is_explained() {
+        assert_eq!(tap_problem(Some(tap(1000)), 1000), None);
+        assert_eq!(tap_problem(Some(TapState { attached: None, ..tap(1000) }), 1000), None, "no `ip`: not checked");
+        let problem = |state, uid| tap_problem(state, uid).unwrap();
+        let missing = problem(None, 1000);
+        assert!(missing.contains("no network device `sifr0`") && missing.contains("sudo scripts/tap-setup.sh"));
+        assert!(problem(Some(tap(0)), 1000).contains("owned by uid 0, not by you (uid 1000)"));
+        assert!(problem(Some(tap(-1)), 1000).contains("sudo scripts/tap-setup.sh"));
+        assert!(problem(Some(TapState { tun_flags: None, ..tap(1000) }), 1000).contains("not a tap device"));
+        // A tun device (IFF_TUN = 1) is not a tap.
+        assert!(problem(Some(TapState { tun_flags: Some(0x1001), ..tap(1000) }), 1000).contains("not a tap device"));
+        assert!(problem(Some(TapState { up: false, ..tap(1000) }), 1000).contains("is down"));
+        let busy = problem(Some(TapState { attached: Some(2), ..tap(1000) }), 1000);
+        assert!(busy.contains("in use") && busy.contains("2 of its queues"), "{busy}");
+    }
+
+    #[test]
+    fn attached_queues_come_from_ip_link() {
+        // `ip -d link show sifr0` (iproute2 6.x), idle and with one VM attached (one queue enabled, one disabled).
+        let idle = "3: sifr0: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc mq state DOWN\n    link/ether \
+                    76:f0:46:14:10:bf brd ff:ff:ff:ff:ff:ff promiscuity 0\n    tun type tap pi off vnet_hdr off \
+                    multi_queue numqueues 0 numdisabled 0 persist on user firas";
+        assert_eq!(attached_queues(idle), Some(0));
+        assert_eq!(attached_queues(&idle.replace("numqueues 0 numdisabled 0", "numqueues 1 numdisabled 1")), Some(2));
+        assert_eq!(attached_queues("3: sifr0: <UP> mtu 1500"), None);
+        assert_eq!(attached_queues("numqueues x numdisabled 0"), None);
+    }
+
+    #[test]
+    fn qemu_tap_errors_get_a_hint() {
+        let einval = b"qemu-system-x86_64: -netdev tap,id=n0,ifname=sifr0,script=no: could not configure \
+                       /dev/net/tun (sifr0): Invalid argument\n";
+        let hint = tap_failure_hint(einval).unwrap();
+        assert!(hint.contains("another VM") && hint.contains("sudo scripts/tap-setup.sh"), "{hint}");
+        assert_eq!(tap_failure_hint(b"qemu-system-x86_64: terminating on signal 15"), None);
+        let vhost = tap_failure_hint(
+            b"qemu-system-x86_64: -netdev tap,vhost=on: vhost-net requested but could not \
+                                       be initialized\n",
+        )
+        .unwrap();
+        assert!(vhost.contains("/dev/vhost-net") && vhost.contains("modprobe vhost_net"), "{vhost}");
+    }
+
+    /// The tap's lock: a second lock of the same file is refused while the first is held (the lock is per open
+    /// file, so this works within one process), and works again once it is dropped. On a scratch file, never the
+    /// real `TAP_LOCK`.
+    #[test]
+    fn a_locked_file_is_refused_until_its_holder_drops_it() {
+        let dir = target_dir().join(format!("lock-test-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tap.lock");
+        let first = lock_exclusive(&path).expect("first lock");
+        assert!(matches!(lock_exclusive(&path), Err(LockError::Busy)));
+        drop(first);
+        let again = lock_exclusive(&path).expect("lock after the holder dropped it");
+        // Never truncated: what a holder wrote stays.
+        std::io::Write::write_all(&mut &again, b"x").unwrap();
+        drop(again);
+        drop(lock_exclusive(&path).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"x");
+        assert!(matches!(lock_exclusive(&dir.join("missing/tap.lock")), Err(LockError::Io(_))));
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(TAP_LOCK, "/tmp/sifrdb-sifr0.lock");
+    }
+
+    #[test]
+    fn sysfs_hex_attributes_parse() {
+        assert_eq!(sysfs_hex("0x1003\n"), Some(0x1003));
+        assert_eq!(sysfs_hex("0x1902"), Some(0x1902));
+        assert_eq!(sysfs_hex(" 0x0\n"), Some(0));
+        // Without the `0x` sysfs always writes, or not hex: not taken.
+        assert_eq!(sysfs_hex("1003"), None);
+        assert_eq!(sysfs_hex("0xzz"), None);
+        assert_eq!(sysfs_hex(""), None);
+        assert_eq!(sysfs_hex("0x1ffffffff"), None);
     }
 
     #[test]
@@ -822,7 +1212,7 @@ mod tests {
         if let Some(lifetime) = lifetime {
             command = bounded(&command, lifetime);
         }
-        let mut vm = Vm { command, vars };
+        let mut vm = Vm { command, vars, _tap: None };
         let mut child = vm.command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut readers = Vec::new();

@@ -5,10 +5,12 @@
 //!
 //! - [`device`]: the smoltcp `Device` adapter over a [`QueuePair`](crate::drivers::virtio_net::QueuePair), zero copy
 //!   (frames stay in the DMA buffers the device reads and writes), one publish and notification per pass.
-//! - [`Stack`]: the device, a smoltcp `Interface` (our MAC, 10.0.2.15/24, default route 10.0.2.2, a random seed from
-//!   RDRAND or the TSC, time from our TSC clock in µs) and a fixed `SocketSet`. [`Stack::poll`] is one bounded pass:
-//!   at most [`RX_BUDGET`] received frames through smoltcp, the [`App`] (the socket handlers), smoltcp's egress (at
-//!   most [`EGRESS_ROUNDS`] rounds, only when something happened or smoltcp's `poll_at` is due), then one flush.
+//! - [`config`]: our IPv4 address, prefix and gateway: from fw_cfg on a tap device (`--net tap`), else slirp's.
+//! - [`Stack`]: the device, a smoltcp `Interface` (our MAC, the [`NetConfig`]'s address and default route, a random
+//!   seed from RDRAND or the TSC, time from our TSC clock in µs) and a fixed `SocketSet`. [`Stack::poll`] is one
+//!   bounded pass: at most [`RX_BUDGET`] received frames through smoltcp, the [`App`] (the socket handlers), smoltcp's
+//!   egress (at most [`EGRESS_ROUNDS`] rounds, only when something happened or smoltcp's `poll_at` is due), then one
+//!   flush.
 //! - [`Served`]: a stack plus its app as a reactor [`DevicePoll`](crate::reactor::DevicePoll), so the owning core's
 //!   loop runs one pass per loop pass and busy-polls (`reactor::set_device_poll`).
 //! - [`echo`]: the TCP echo server on port 7 (the kernel's normal boot starts it, `echo::serve_forever`).
@@ -36,6 +38,7 @@
 //! (`remove`, `mem::swap`) has a lifetime the caller cannot name, so it cannot be stored past the call; the stack's
 //! drop removes whatever is still in the set. [`Stack::sockets`] gives read-only access.
 
+pub mod config;
 pub mod device;
 pub mod echo;
 
@@ -61,11 +64,12 @@ use crate::{
     reactor::{DevicePoll, DevicePollError},
     time,
 };
+pub use config::NetConfig;
 pub use device::{NetDevice, PhyStats};
 
-/// Our address on QEMU's user network (slirp hands 10.0.2.15 to the first guest).
+/// Our address on QEMU's user network (slirp hands 10.0.2.15 to the first guest): `NetConfig::SLIRP`, which the
+/// kernel tests run on. A tap device's address comes from fw_cfg instead (`config`).
 pub const OUR_IP: [u8; 4] = [10, 0, 2, 15];
-pub const PREFIX_LEN: u8 = 24;
 /// slirp's gateway (and the host, seen from the guest).
 pub const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 
@@ -79,7 +83,8 @@ pub const RX_BUDGET: usize = 64;
 pub const EGRESS_ROUNDS: usize = 64;
 
 /// How long `Stack::announce_and_wait` waits for the gateway's ARP reply (QEMU answers in well under a millisecond
-/// under KVM; TCG is far slower).
+/// under KVM; TCG is far slower; on a tap device the host answers once its side of the tap is up). Bounds the boot:
+/// without a reply the server starts anyway.
 pub const ANNOUNCE_TIMEOUT: time::Duration = time::Duration::from_secs(2);
 
 /// Why a stack operation failed.
@@ -291,6 +296,8 @@ pub struct Stack {
     // Field order is drop order: the device (reset) first, then the sockets, then the memory claim.
     dev: NetDevice,
     iface: Interface,
+    /// Our address, prefix and gateway (fixed for the stack's life).
+    config: NetConfig,
     sockets: SocketSet<'static>,
     /// Handles of the sockets added, in buffer order.
     handles: [Option<SocketHandle>; MAX_SOCKETS],
@@ -305,23 +312,25 @@ pub struct Stack {
 }
 
 impl Stack {
-    /// A stack over `net` on this core: our MAC, `OUR_IP`/24, default route via `GATEWAY_IP`, no sockets yet.
-    pub fn new(net: VirtioNet) -> Result<Stack, StackError> {
+    /// A stack over `net` on this core: our MAC, `config`'s address and prefix, default route via its gateway, no
+    /// sockets yet.
+    pub fn new(net: VirtioNet, config: NetConfig) -> Result<Stack, StackError> {
         let mut memory = MemoryClaim::take()?;
         let mut dev = NetDevice::new(net);
-        let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(dev.mac())));
-        config.random_seed = random_seed();
-        let mut iface = Interface::new(config, &mut dev, now());
+        let mut iface_config = Config::new(HardwareAddress::Ethernet(EthernetAddress(dev.mac())));
+        iface_config.random_seed = random_seed();
+        let mut iface = Interface::new(iface_config, &mut dev, now());
         iface.update_ip_addrs(|addrs| {
             // The vector holds `IFACE_MAX_ADDR_COUNT` (2) addresses and is empty: this push cannot fail.
-            let _ = addrs.push(IpCidr::new(Ipv4Address::from_octets(OUR_IP).into(), PREFIX_LEN));
+            let _ = addrs.push(IpCidr::new(Ipv4Address::from_octets(config.ip).into(), config.prefix));
         });
         // Room for 2 routes (smoltcp's default `IFACE_MAX_ROUTE_COUNT`) and none taken: cannot fail.
-        let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::from_octets(GATEWAY_IP));
+        let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::from_octets(config.gateway));
         let sockets = SocketSet::new(memory.sockets());
         Ok(Stack {
             dev,
             iface,
+            config,
             sockets,
             handles: [None; MAX_SOCKETS],
             used: 0,
@@ -395,6 +404,11 @@ impl Stack {
         self.stats
     }
 
+    /// Our address, prefix and gateway.
+    pub fn config(&self) -> NetConfig {
+        self.config
+    }
+
     /// smoltcp's next deadline as of the last pass.
     pub fn next_poll(&self) -> Option<Instant> {
         self.next_poll
@@ -403,7 +417,7 @@ impl Stack {
     /// Announces us on the link: an ARP request for the gateway (the gateway learns our MAC from it), then passes
     /// (with `app`) until its reply arrived and smoltcp took it (filling its neighbor cache), or `ANNOUNCE_TIMEOUT`.
     pub fn announce_and_wait(&mut self, app: &mut impl App) -> Result<[u8; 6], StackError> {
-        self.announce_and_wait_for(GATEWAY_IP, ANNOUNCE_TIMEOUT, app)
+        self.announce_and_wait_for(self.config.gateway, ANNOUNCE_TIMEOUT, app)
     }
 
     /// `announce_and_wait` for any `target` and `timeout` (tests ask for an address nobody has).
@@ -413,7 +427,7 @@ impl Stack {
         timeout: time::Duration,
         app: &mut impl App,
     ) -> Result<[u8; 6], StackError> {
-        self.dev.announce(OUR_IP, target).map_err(StackError::Device)?;
+        self.dev.announce(self.config.ip, target).map_err(StackError::Device)?;
         let deadline = time::now() + timeout;
         let result = loop {
             self.poll(app);

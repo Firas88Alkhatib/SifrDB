@@ -38,6 +38,11 @@ use crate::{
 
 /// The serial line the kernel prints once the echo server listens (`kernel/src/net/echo.rs`).
 pub const MARKER: &str = "echo: listening on 10.0.2.15:7";
+
+/// The marker of a guest at `ip` (`MARKER` on the user network).
+pub fn marker(ip: &str) -> String {
+    format!("echo: listening on {ip}:{}", qemu::GUEST_ECHO_PORT)
+}
 /// Listening sockets of the kernel's echo server (`ECHO_SOCKETS` in `kernel/src/net/echo.rs`; a unit test checks).
 pub const ECHO_SOCKETS: usize = 6;
 /// Host ports tried: a port picked free can be taken by someone else before QEMU binds it.
@@ -268,6 +273,27 @@ pub fn boot(image: &Path, boot_timeout: Duration, lifetime: Duration, log: &Tagg
         }
     }
     Err("no host port could be forwarded".into())
+}
+
+/// Boots QEMU on the host tap device (`Net::Tap`: no forwards, the guest is `qemu::TAP_GUEST_IP`) until the marker
+/// appears. QEMU's `timeout` ends it after `lifetime` at the latest. A QEMU that cannot attach the tap gets a hint.
+pub fn boot_tap(image: &Path, boot_timeout: Duration, lifetime: Duration, log: &Tagged) -> Result<Service> {
+    let opts = QemuOptions { net: qemu::Net::Tap, ..QemuOptions::default() };
+    let mut service = qemu::spawn_service(image, opts, lifetime)?;
+    let marker = marker(opts.net.guest_ip());
+    match service.wait_for(&marker, boot_timeout) {
+        Wait::Found => Ok(service),
+        Wait::Exited(code) => {
+            let output = service.stop();
+            log.block(&output);
+            let hint = qemu::tap_failure_hint(&output).map_or(String::new(), |h| format!(": {h}"));
+            Err(format!("QEMU exited (status {code:?}) before the echo server was up{hint}").into())
+        }
+        Wait::TimedOut => {
+            log.block(&service.stop());
+            Err(format!("no `{marker}` within {} s", boot_timeout.as_secs()).into())
+        }
+    }
 }
 
 /// A TCP port on 127.0.0.1 that was free a moment ago (bound, read, released).
@@ -702,6 +728,8 @@ mod tests {
         );
         assert!(echo.contains(&report), "kernel/src/net/echo.rs lacks {report}");
         assert_eq!(MARKER, format!("echo: listening on {}:{}", qemu::GUEST_IP, qemu::GUEST_ECHO_PORT));
+        assert_eq!(MARKER, marker(qemu::Net::User.guest_ip()));
+        assert_eq!(marker(qemu::Net::Tap.guest_ip()), "echo: listening on 10.0.3.2:7");
     }
 
     /// Against small host-side servers: one that closes without echoing is a refusal (`open` → `None`), one that

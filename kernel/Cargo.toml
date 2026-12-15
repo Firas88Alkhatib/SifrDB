@@ -90,6 +90,16 @@ harness = false
 name = "block_on_in_device_poll"
 harness = false
 
+# Expected-panic tests: a broken fw_cfg `opt/sifrdb/net` (invalid, oversized; xtask passes it to these binaries only)
+# stops the boot path with a clear message (roadmap 4.3a).
+[[test]]
+name = "net_config_bad"
+harness = false
+
+[[test]]
+name = "net_config_oversize"
+harness = false
+
 [dependencies]
 bootloader_api = "0.11.17"
 spin = "0.12.3"
@@ -113,6 +123,8 @@ pci_crate = { package = "pci", path = "../crates/pci" }
 dma-pool = { path = "../crates/pool" }
 # virtio logic (roadmap 4.1): virtio-pci common configuration and init steps, split virtqueues, virtio-net layouts.
 virtio-core = { path = "../crates/virtio" }
+# The guest IPv4 configuration parser (roadmap 4.3a): the fw_cfg `opt/sifrdb/net` text.
+netcfg = { path = "../crates/netcfg" }
 # Key-value logic (roadmap 4.5): the key hash, key-to-core routing and command table (`shard`); the per-core string
 # store with lendable values (`kv`, renamed so it doesn't clash with the kernel's own `kv` module); the RESP parser and
 # encoder.

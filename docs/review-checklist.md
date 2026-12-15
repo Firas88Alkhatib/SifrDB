@@ -95,3 +95,7 @@ these issues are fixed before review instead of after it. Add an item when a rev
 - Test-only hooks are `#[cfg(test)]` and listed in the report; don't widen module visibility for a test (re-export the
   hook under `cfg(test)` instead).
 - New dependency or feature flag: named in the task plan and approved by the author; say why in `Cargo.toml`.
+- Results merged from an older document keep their own setup tag (network, VM shape); comparisons check that tag, not
+  the new document's header.
+- Unit tests of a host-wide resource (a lock, a tap device) use a scratch instance; a test that silently passes when
+  the real resource is absent or busy tests nothing.

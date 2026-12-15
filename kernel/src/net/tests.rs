@@ -15,7 +15,7 @@ use smoltcp::{
 use virtio_core::net::MAX_FRAME;
 
 use super::{
-    App, GATEWAY_IP, MAX_SOCKETS, MemoryClaim, NetDevice, OUR_IP, SOCKET_BUFFER, Stack, StackError,
+    App, GATEWAY_IP, MAX_SOCKETS, MemoryClaim, NetConfig, NetDevice, OUR_IP, SOCKET_BUFFER, Stack, StackError,
     device::{Dir, MTU, arp_reply_from, capabilities, write_arp_request},
     echo::{self, Echo, Step, stalled, step},
     now, random_seed,
@@ -263,7 +263,7 @@ fn seen() -> Vec<Seen> {
 #[test_case]
 fn smoltcp_resolves_the_gateway_and_a_connect_to_a_closed_host_port_is_reset() {
     LOGGED.store(0, Ordering::Relaxed);
-    let mut stack = Stack::new(up()).expect("stack");
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
     stack.device().tap = Some(tap);
     let handle = stack.tcp_socket().expect("socket");
     stack.with_context_and_sockets(|cx, sockets| {
@@ -296,7 +296,7 @@ fn smoltcp_resolves_the_gateway_and_a_connect_to_a_closed_host_port_is_reset() {
 /// `announce_and_wait` sends our ARP request and returns the gateway's MAC from the reply.
 #[test_case]
 fn announce_learns_the_gateways_mac() {
-    let mut stack = Stack::new(up()).expect("stack");
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
     assert_eq!(stack.announce_and_wait(&mut NoApp), Ok(GATEWAY_MAC));
     assert_eq!(stack.device().arp_reply(), Some(GATEWAY_MAC));
 }
@@ -329,7 +329,7 @@ fn one_stack_memory_per_core_claimed_once_and_reused() {
     assert_eq!(again.memory, at, "the memory was allocated again");
     drop(again);
     // A stack holds the claim too.
-    let stack = Stack::new(up()).expect("stack");
+    let stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
     assert!(matches!(MemoryClaim::take(), Err(StackError::Busy)));
     drop(stack);
     drop(MemoryClaim::take().expect("claim after the stack"));
@@ -339,7 +339,7 @@ fn one_stack_memory_per_core_claimed_once_and_reused() {
 #[test_case]
 fn sockets_run_out_and_come_back_with_the_next_stack() {
     for round in 0..2 {
-        let mut stack = Stack::new(up()).expect("stack");
+        let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
         let mut buffers = Vec::new();
         for _ in 0..MAX_SOCKETS {
             let h = stack.tcp_socket().expect("socket");
@@ -356,7 +356,7 @@ fn sockets_run_out_and_come_back_with_the_next_stack() {
 /// The echo server's sockets listen on port 7 with Nagle and delayed ACKs off, keep-alive and a timeout set.
 #[test_case]
 fn echo_sockets_listen_on_port_7_with_latency_settings() {
-    let mut stack = Stack::new(up()).expect("stack");
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
     let mut app = Echo::new(&mut stack).expect("echo");
     let listening: Vec<_> = stack.sockets().iter().map(|(h, _)| h).collect();
     assert_eq!(listening.len(), echo::ECHO_SOCKETS);
@@ -424,7 +424,7 @@ fn clock_and_seed() {
 /// core that owns the NIC runs back to back, and of an idle reactor pass with it installed.
 #[test_case]
 fn measure_idle_pass_cost() {
-    let mut stack = Stack::new(up()).expect("stack");
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
     let mut app = Echo::new(&mut stack).expect("echo");
     // Settle: the first pass runs the app; let any frame slirp sends on link-up arrive and be handled.
     let deadline = time::now() + Duration::from_millis(50);
@@ -595,7 +595,7 @@ fn a_full_mtu_frame_crosses_both_ways() {
 /// take several passes, the first one exactly `RX_BUDGET`.
 #[test_case]
 fn a_stack_pass_takes_at_most_rx_budget_frames() {
-    let mut stack = Stack::new(up()).expect("stack");
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
     const REQUESTS: usize = 100;
     let mut best = 0;
     for _round in 0..3 {
@@ -647,7 +647,7 @@ fn the_apps_own_deadline_runs_it_without_input() {
             Some(self.at)
         }
     }
-    let mut stack = Stack::new(up()).expect("stack");
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
     let mut app = Timed { at: now() + smoltcp::time::Duration::from_secs(3600), runs: 0 };
     stack.poll(&mut app); // the first pass runs it (dirty)
     let runs = app.runs;
@@ -697,7 +697,7 @@ fn smoltcps_deadline_retransmits_without_input() {
     SYNS.store(0, Ordering::Relaxed);
     RX_SEEN.store(0, Ordering::Relaxed);
     RX_AT_SYN.iter().for_each(|s| s.store(usize::MAX, Ordering::Relaxed));
-    let mut stack = Stack::new(up()).expect("stack");
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
     assert_eq!(stack.announce_and_wait(&mut NoApp), Ok(GATEWAY_MAC));
     stack.device().tap = Some(syn_tap);
     let handle = stack.tcp_socket().expect("socket");
@@ -728,7 +728,7 @@ fn smoltcps_deadline_retransmits_without_input() {
 #[test_case]
 fn a_device_fault_stops_the_adapter_and_a_new_stack_starts_clean() {
     let before = packets_in_use();
-    let mut stack = Stack::new(up()).expect("stack");
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
     let mac = stack.device().mac();
     virtio_net::inject_tx_used_overrun(stack.device().virtio());
     assert_eq!(stack.device().error(), None, "a fault before any operation saw it");
@@ -761,7 +761,7 @@ fn a_device_fault_stops_the_adapter_and_a_new_stack_starts_clean() {
     assert_eq!(stack.device().error(), first, "the first error was replaced");
     drop(stack);
     assert_eq!(packets_in_use(), before, "a faulted stack leaked packet buffers");
-    let mut stack = Stack::new(up()).expect("stack after a fault");
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack after a fault");
     assert_eq!(stack.announce_and_wait(&mut NoApp), Ok(GATEWAY_MAC), "a new stack after a fault does not work");
     assert_eq!(stack.device().error(), None);
 }
@@ -817,7 +817,7 @@ fn the_first_claim_on_a_core_without_heap_memory_is_no_memory_and_released() {
 /// would accept connections nobody serves.
 #[test_case]
 fn echo_on_a_stack_without_room_fails_without_leaving_listeners() {
-    let mut stack = Stack::new(up()).expect("stack");
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
     let taken = MAX_SOCKETS - echo::ECHO_SOCKETS + 1;
     for _ in 0..taken {
         stack.tcp_socket().expect("socket");
@@ -848,7 +848,7 @@ fn dropping_a_stack_after_the_app_removed_a_socket_does_not_panic() {
             false
         }
     }
-    let mut stack = Stack::new(up()).expect("stack");
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
     let a = stack.tcp_socket().expect("socket");
     let b = stack.tcp_socket().expect("socket");
     let c = stack.tcp_socket().expect("socket");
@@ -862,7 +862,7 @@ fn dropping_a_stack_after_the_app_removed_a_socket_does_not_panic() {
     assert_eq!(stack.sockets().iter().map(|(h, _)| h).collect::<Vec<_>>(), [c]);
     assert!(!stack.remove_socket(a), "a socket the app removed was removed again");
     drop(stack);
-    let mut stack = Stack::new(up()).expect("stack after the drop");
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack after the drop");
     for _ in 0..MAX_SOCKETS {
         stack.tcp_socket().expect("a slot or buffer was not given back");
     }
@@ -872,7 +872,7 @@ fn dropping_a_stack_after_the_app_removed_a_socket_does_not_panic() {
 /// lent elsewhere if an app moved sockets around), so `sockets_left` does not grow.
 #[test_case]
 fn remove_socket_removes_once_and_keeps_the_buffers_taken() {
-    let mut stack = Stack::new(up()).expect("stack");
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
     assert_eq!(stack.sockets_left(), MAX_SOCKETS);
     let h = stack.tcp_socket().expect("socket");
     stack.with_sockets(|s| s.get_mut::<tcp::Socket>(h).listen(echo::ECHO_PORT)).expect("listen");
@@ -887,7 +887,7 @@ fn remove_socket_removes_once_and_keeps_the_buffers_taken() {
 /// later frames skip the check); a successful announce ends the watch too.
 #[test_case]
 fn a_missing_arp_reply_is_no_arp_reply_and_ends_the_watch() {
-    let mut stack = Stack::new(up()).expect("stack");
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
     // An address slirp does not own: it never answers.
     let nobody = [10, 0, 2, 200];
     let start = time::now();
@@ -897,6 +897,43 @@ fn a_missing_arp_reply_is_no_arp_reply_and_ends_the_watch() {
     assert_eq!(stack.device().arp_watch(), None, "still watching after the timeout");
     assert_eq!(stack.announce_and_wait(&mut NoApp), Ok(GATEWAY_MAC));
     assert_eq!(stack.device().arp_watch(), None, "still watching after the reply");
+}
+
+/// Sender and target address of the last ARP request the tap saw sent (`spa << 32 | tpa`), for
+/// `a_configured_address_is_used_and_a_silent_gateway_only_delays_the_start`.
+static LAST_ARP_REQUEST: AtomicU64 = AtomicU64::new(0);
+
+fn arp_request_tap(dir: Dir, f: &[u8]) {
+    if dir == Dir::Tx && f.len() >= 42 && f[12..14] == [0x08, 0x06] && f[20..22] == [0, 1] {
+        let spa = u32::from_be_bytes([f[28], f[29], f[30], f[31]]);
+        let tpa = u32::from_be_bytes([f[38], f[39], f[40], f[41]]);
+        LAST_ARP_REQUEST.store(u64::from(spa) << 32 | u64::from(tpa), Ordering::Relaxed);
+    }
+}
+
+/// A stack with a tap device's configuration (`--net tap`: 10.0.3.2/24 via 10.0.3.1), here on slirp, which owns
+/// neither address: the interface takes the configured address, the announce asks for the configured gateway from the
+/// configured address, and a gateway that never answers ends the announce after `ANNOUNCE_TIMEOUT` with
+/// `NoArpReply` (so a tap whose host side is down delays the boot by that much, never hangs it).
+#[test_case]
+fn a_configured_address_is_used_and_a_silent_gateway_only_delays_the_start() {
+    let tap_config = NetConfig { ip: [10, 0, 3, 2], prefix: 24, gateway: [10, 0, 3, 1] };
+    let mut stack = Stack::new(up(), tap_config).expect("stack");
+    assert_eq!(stack.config(), tap_config);
+    assert_eq!(stack.iface.ipv4_addr(), Some(Ipv4Address::new(10, 0, 3, 2)));
+    let cidr = stack.iface.ip_addrs()[0];
+    assert_eq!(cidr.prefix_len(), 24);
+    LAST_ARP_REQUEST.store(0, Ordering::Relaxed);
+    stack.device().tap = Some(arp_request_tap);
+    let start = time::now();
+    assert_eq!(stack.announce_and_wait(&mut NoApp), Err(StackError::NoArpReply));
+    let took = time::now() - start;
+    assert!(took >= super::ANNOUNCE_TIMEOUT, "gave up after {} ms", took.as_millis());
+    assert!(took < super::ANNOUNCE_TIMEOUT + TIMEOUT, "took {} ms", took.as_millis());
+    let request = LAST_ARP_REQUEST.load(Ordering::Relaxed);
+    assert_eq!(((request >> 32) as u32).to_be_bytes(), [10, 0, 3, 2], "sender address");
+    assert_eq!((request as u32).to_be_bytes(), [10, 0, 3, 1], "target address");
+    assert_eq!(stack.device().arp_watch(), None, "still watching after the timeout");
 }
 
 /// A token whose descriptor is gone after all (`TxFull` inside `consume`) drops the frame and counts it, without
@@ -933,7 +970,7 @@ fn a_full_ring_inside_a_transmit_token_drops_the_frame_without_a_fault() {
 /// Exactly the passes with input record the guest's time per pass (the e2e report), idle ones do not.
 #[test_case]
 fn passes_with_input_record_their_time() {
-    let mut stack = Stack::new(up()).expect("stack");
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
     stack.device().announce(OUR_IP, GATEWAY_IP).expect("announce");
     let deadline = time::now() + TIMEOUT;
     let mut idle = 0;
