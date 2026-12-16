@@ -41,6 +41,7 @@
 pub mod config;
 pub mod device;
 pub mod echo;
+pub mod forward;
 
 #[cfg(test)]
 mod tests;
@@ -60,7 +61,7 @@ use smoltcp::{
 
 use crate::{
     cpu::{get_cpu_id, smp::call::MAX_CPUS},
-    drivers::virtio_net::{NetError, VirtioNet},
+    drivers::virtio_net::{NetError, QueuePair, VirtioNet},
     reactor::{DevicePoll, DevicePollError},
     time,
 };
@@ -106,6 +107,16 @@ pub enum StackError {
     Listen(tcp::ListenError),
     /// The reactor refused the stack as its device poll.
     Reactor(DevicePollError),
+    /// Receive steering with several cores: the queue pair's index is not this core's (pair `i` serves core `i`).
+    WrongCore { pair: usize, core: usize },
+    /// Starting a stack on another core failed (`echo::serve_forever`): the control call, or the code it returned.
+    Remote { core: usize, code: u64 },
+}
+
+/// `Stack::with_pair` refused: why, and the pair (hand it back to its device: `VirtioNet::return_pair`).
+pub struct PairRefused {
+    pub error: StackError,
+    pub pair: Box<QueuePair>,
 }
 
 /// A zeroed `[u8; N]` on the heap, allocated zeroed in place: `Box::new([0; N])` builds the array in the caller's
@@ -315,8 +326,36 @@ impl Stack {
     /// A stack over `net` on this core: our MAC, `config`'s address and prefix, default route via its gateway, no
     /// sockets yet.
     pub fn new(net: VirtioNet, config: NetConfig) -> Result<Stack, StackError> {
-        let mut memory = MemoryClaim::take()?;
-        let mut dev = NetDevice::new(net);
+        let memory = MemoryClaim::take()?;
+        Stack::build(memory, NetDevice::new(net), config)
+    }
+
+    /// A stack over a queue pair another core's device lent (`VirtioNet::take_pair`), on this core: the device's
+    /// `mac`, `config`'s address, receive steering over `cores` serving cores. Refused, with the pair handed back
+    /// (for `VirtioNet::return_pair`), with `WrongCore` unless the pair's index is this core's when `cores > 1`, or
+    /// when this core's stack memory is not available.
+    pub fn with_pair(pair: QueuePair, mac: [u8; 6], config: NetConfig, cores: usize) -> Result<Stack, PairRefused> {
+        let core = get_cpu_id();
+        let index = usize::from(pair.index());
+        let refuse = |error, pair| PairRefused { error, pair: Box::new(pair) };
+        if cores > 1 && index != core {
+            return Err(refuse(StackError::WrongCore { pair: index, core }, pair));
+        }
+        let memory = match MemoryClaim::take() {
+            Ok(memory) => memory,
+            Err(e) => return Err(refuse(e, pair)),
+        };
+        // `build` refuses only a pair of another core, checked above with the same core id: the device (and with it
+        // the pair) would be dropped there, which leaks a lent pair (`NetDevice::with_pair`).
+        Stack::build(memory, NetDevice::with_pair(pair, mac, cores), config)
+            .map_err(|error| unreachable!("net: a checked pair refused: {error:?}"))
+    }
+
+    fn build(mut memory: MemoryClaim, mut dev: NetDevice, config: NetConfig) -> Result<Stack, StackError> {
+        let (me, cores) = dev.steering();
+        if cores > 1 && me != memory.cpu {
+            return Err(StackError::WrongCore { pair: me, core: memory.cpu });
+        }
         let mut iface_config = Config::new(HardwareAddress::Ethernet(EthernetAddress(dev.mac())));
         iface_config.random_seed = random_seed();
         let mut iface = Interface::new(iface_config, &mut dev, now());
@@ -427,24 +466,44 @@ impl Stack {
         timeout: time::Duration,
         app: &mut impl App,
     ) -> Result<[u8; 6], StackError> {
-        self.dev.announce(self.config.ip, target).map_err(StackError::Device)?;
-        let deadline = time::now() + timeout;
-        let result = loop {
-            self.poll(app);
-            if let Some(mac) = self.dev.arp_reply() {
-                break Ok(mac);
-            }
-            if let Some(e) = self.dev.error() {
-                break Err(StackError::Device(e));
-            }
-            if time::now() >= deadline {
-                break Err(StackError::NoArpReply);
+        let deadline = self.announce(target, timeout)?;
+        loop {
+            if let Some(result) = self.announce_step(app, deadline) {
+                return result;
             }
             core::hint::spin_loop();
+        }
+    }
+
+    /// The first half of `announce_and_wait_for`: sends the ARP request for `target`; returns the deadline for the
+    /// reply. Follow with `announce_step` until it returns `Some`.
+    pub(crate) fn announce(&mut self, target: [u8; 4], timeout: time::Duration) -> Result<time::Instant, StackError> {
+        self.dev.announce(self.config.ip, target).map_err(StackError::Device)?;
+        Ok(time::now() + timeout)
+    }
+
+    /// One pass of the announce wait (with `app`): `Some` once the reply arrived (the gateway's MAC), the device failed
+    /// or `deadline` passed (then the watch is stopped), `None` to go on. The boot runs these passes inside the
+    /// reactor (`echo::start`), so frames other cores forward here (the reply may land on another core's queue) reach
+    /// this stack.
+    pub(crate) fn announce_step(
+        &mut self,
+        app: &mut impl App,
+        deadline: time::Instant,
+    ) -> Option<Result<[u8; 6], StackError>> {
+        self.poll(app);
+        let result = if let Some(mac) = self.dev.arp_reply() {
+            Ok(mac)
+        } else if let Some(e) = self.dev.error() {
+            Err(StackError::Device(e))
+        } else if time::now() >= deadline {
+            Err(StackError::NoArpReply)
+        } else {
+            return None;
         };
         // A reply ends the watch itself; on failure stop it, so every later frame skips the check.
         self.dev.stop_arp_watch();
-        result
+        Some(result)
     }
 
     /// One bounded pass (module docs): received frames → smoltcp → `app` → smoltcp egress → one flush. Whether it did

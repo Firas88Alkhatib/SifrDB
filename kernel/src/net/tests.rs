@@ -113,8 +113,8 @@ fn transmit_tokens_write_in_place_and_one_flush_publishes_the_batch() {
             write_arp_request(f, mac, OUR_IP, GATEWAY_IP);
         });
     }
-    assert_eq!(dev.virtio().queues().tx_in_flight(), 4, "frames not queued");
-    assert_eq!(dev.virtio().queues().stats().tx_notifies, 0, "notified before flush");
+    assert_eq!(dev.queues().tx_in_flight(), 4, "frames not queued");
+    assert_eq!(dev.queues().stats().tx_notifies, 0, "notified before flush");
     dev.flush();
     let stats = dev.stats();
     assert_eq!((stats.tx_frames, stats.flushes, stats.tx_no_buffer), (4, 1, 0));
@@ -132,7 +132,7 @@ fn transmit_tokens_write_in_place_and_one_flush_publishes_the_batch() {
 fn tokens_are_refused_while_the_transmit_ring_is_full() {
     let mut dev = NetDevice::new(up());
     let mac = dev.mac();
-    let size = usize::from(dev.virtio().queues().sizes().1);
+    let size = usize::from(dev.queues().sizes().1);
     for i in 0..size {
         let mut f = TxFrame::new(60).expect("no transmit buffer");
         // An ethertype slirp ignores.
@@ -140,14 +140,14 @@ fn tokens_are_refused_while_the_transmit_ring_is_full() {
         f.frame_mut()[6..12].copy_from_slice(&mac);
         f.frame_mut()[12..14].copy_from_slice(&[0x88, 0xB5]);
         f.frame_mut()[14..18].copy_from_slice(&(i as u32).to_be_bytes());
-        dev.virtio().queues().send(f).map_err(|e| e.error).expect("send below the queue size");
+        dev.queues().send(f).map_err(|e| e.error).expect("send below the queue size");
     }
     assert!(dev.transmit(now()).is_none(), "a transmit token with the ring full");
     let held = dev.stats().rx_held;
     assert!(dev.receive(now()).is_none(), "a receive token with no room for a reply");
     assert_eq!(dev.stats().rx_held, held + 1);
     // Publish: the device completes them and room comes back.
-    dev.virtio().queues().flush().expect("flush");
+    dev.queues().flush().expect("flush");
     let deadline = time::now() + TIMEOUT;
     while dev.transmit(now()).is_none() {
         assert!(time::now() < deadline, "the transmit ring never drained");
@@ -173,7 +173,7 @@ fn a_transmit_without_a_pool_buffer_drops_the_frame_and_counts_it() {
     assert_eq!(wrote, 100, "the closure did not run on a buffer of the requested length");
     let stats = dev.stats();
     assert_eq!((stats.tx_no_buffer, stats.tx_frames), (1, 0));
-    assert_eq!(dev.virtio().queues().tx_in_flight(), 0);
+    assert_eq!(dev.queues().tx_in_flight(), 0);
     drop(hoard);
     let tx = dev.transmit(now()).expect("a descriptor is free");
     tx.consume(60, |f| f.fill(0));
@@ -463,7 +463,7 @@ fn queue_arp_request(dev: &mut NetDevice) {
     let mac = dev.mac();
     let mut f = TxFrame::new(42).expect("no transmit buffer");
     write_arp_request(f.frame_mut(), mac, OUR_IP, GATEWAY_IP);
-    dev.virtio().queues().send(f).map_err(|e| e.error).expect("send");
+    dev.queues().send(f).map_err(|e| e.error).expect("send");
 }
 
 /// A frame waiting while no transmit descriptor is free stays in the receive ring: `receive` refuses without taking
@@ -473,7 +473,7 @@ fn a_frame_held_for_lack_of_transmit_room_is_not_lost() {
     let mut dev = NetDevice::new(up());
     let mac = dev.mac();
     queue_arp_request(&mut dev);
-    dev.virtio().queues().flush().expect("flush");
+    dev.queues().flush().expect("flush");
     // Let slirp answer (it does in microseconds; the reply then waits in the receive ring).
     let settle = time::now() + Duration::from_millis(50);
     while time::now() < settle {
@@ -486,7 +486,7 @@ fn a_frame_held_for_lack_of_transmit_room_is_not_lost() {
         f.frame_mut()[..6].fill(0xff);
         f.frame_mut()[6..12].copy_from_slice(&mac);
         f.frame_mut()[12..14].copy_from_slice(&[0x88, 0xB5]);
-        match dev.virtio().queues().send(f) {
+        match dev.queues().send(f) {
             Ok(()) => queued += 1,
             Err(e) => {
                 assert_eq!(e.error, virtio_net::NetError::TxFull);
@@ -495,10 +495,10 @@ fn a_frame_held_for_lack_of_transmit_room_is_not_lost() {
         }
     }
     assert!(queued > 0);
-    let rx_before = dev.virtio().queues().stats().rx_frames;
+    let rx_before = dev.queues().stats().rx_frames;
     assert!(dev.receive(now()).is_none(), "a receive token with no room for a reply");
-    assert_eq!(dev.virtio().queues().stats().rx_frames, rx_before, "the refused receive took a frame");
-    dev.virtio().queues().flush().expect("flush");
+    assert_eq!(dev.queues().stats().rx_frames, rx_before, "the refused receive took a frame");
+    dev.queues().flush().expect("flush");
     assert_eq!(
         receive_until(&mut dev, |f| arp_reply_from(f, GATEWAY_IP, mac)),
         Some(GATEWAY_MAC),
@@ -537,12 +537,12 @@ fn transmit_tokens_lend_exactly_len_bytes_and_never_queue_more_than_the_mtu() {
     let stats = dev.stats();
     assert_eq!((stats.tx_frames, stats.tx_no_buffer), (8, 0));
     // Longer than the MTU: smoltcp never asks, and the adapter queues nothing if it did.
-    let in_flight = dev.virtio().queues().tx_in_flight();
+    let in_flight = dev.queues().tx_in_flight();
     let tx = dev.transmit(now()).expect("a descriptor is free");
     tx.consume(MTU + 1, |f| assert!(f.len() <= MTU));
     assert_eq!(dev.stats().tx_frames, 8, "a frame above the MTU was queued");
     assert_eq!(dev.stats().tx_dropped, 1, "a frame above the MTU was not counted as dropped");
-    assert!(dev.virtio().queues().tx_in_flight() <= in_flight);
+    assert!(dev.queues().tx_in_flight() <= in_flight);
     dev.flush();
     assert_eq!(dev.error(), None);
 }
@@ -602,7 +602,7 @@ fn a_stack_pass_takes_at_most_rx_budget_frames() {
         for _ in 0..REQUESTS {
             queue_arp_request(stack.device());
         }
-        stack.device().virtio().queues().flush().expect("flush");
+        stack.device().queues().flush().expect("flush");
         // Let the replies pile up in the receive ring (slirp answers within microseconds under KVM).
         let settle = time::now() + Duration::from_millis(100);
         while time::now() < settle {
@@ -730,7 +730,7 @@ fn a_device_fault_stops_the_adapter_and_a_new_stack_starts_clean() {
     let before = packets_in_use();
     let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
     let mac = stack.device().mac();
-    virtio_net::inject_tx_used_overrun(stack.device().virtio());
+    virtio_net::inject_tx_used_overrun(stack.device().queues());
     assert_eq!(stack.device().error(), None, "a fault before any operation saw it");
     // Two frames through tokens, then the rest of the ring straight to the queue pair, all unpublished (a published
     // frame would let the device rewrite `used.idx` and hide the fault).
@@ -738,7 +738,7 @@ fn a_device_fault_stops_the_adapter_and_a_new_stack_starts_clean() {
         let tx = stack.device().transmit(now()).expect("a descriptor is free");
         tx.consume(42, |f| write_arp_request(f, mac, OUR_IP, GATEWAY_IP));
     }
-    let size = usize::from(stack.device().virtio().queues().sizes().1);
+    let size = usize::from(stack.device().queues().sizes().1);
     for _ in 2..size {
         queue_arp_request(stack.device());
     }
@@ -942,14 +942,14 @@ fn a_configured_address_is_used_and_a_silent_gateway_only_delays_the_start() {
 fn a_full_ring_inside_a_transmit_token_drops_the_frame_without_a_fault() {
     let mut dev = NetDevice::new(up());
     let mac = dev.mac();
-    let size = usize::from(dev.virtio().queues().sizes().1);
+    let size = usize::from(dev.queues().sizes().1);
     for i in 0..size {
         let mut f = TxFrame::new(60).expect("no transmit buffer");
         f.frame_mut()[..6].fill(0xff);
         f.frame_mut()[6..12].copy_from_slice(&mac);
         f.frame_mut()[12..14].copy_from_slice(&[0x88, 0xB5]);
         f.frame_mut()[14..18].copy_from_slice(&(i as u32).to_be_bytes());
-        dev.virtio().queues().send(f).map_err(|e| e.error).expect("send below the queue size");
+        dev.queues().send(f).map_err(|e| e.error).expect("send below the queue size");
     }
     let before = dev.stats();
     let wrote = super::device::TxToken::unchecked(&mut dev).consume(60, |f| f.len());
@@ -958,7 +958,7 @@ fn a_full_ring_inside_a_transmit_token_drops_the_frame_without_a_fault() {
     assert_eq!((after.tx_dropped, after.tx_frames), (before.tx_dropped + 1, before.tx_frames));
     assert_eq!(after.tx_no_buffer, before.tx_no_buffer, "counted as a missing buffer");
     assert_eq!(dev.error(), None, "a full ring marked the device failed");
-    dev.virtio().queues().flush().expect("flush");
+    dev.queues().flush().expect("flush");
     let deadline = time::now() + TIMEOUT;
     while dev.transmit(now()).is_none() {
         assert!(time::now() < deadline, "the transmit ring never drained");

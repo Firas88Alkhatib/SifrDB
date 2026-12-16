@@ -490,3 +490,80 @@ fn idle_and_slow_but_progressing_connections_are_never_reaped() {
     assert_eq!(sim.client(0).state(), tcp::State::Established);
     assert_eq!(sim.client(1).state(), tcp::State::Established, "the idle connection died");
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Hardening (test-engineer, roadmap 4.3b): starting a stack on another core
+
+mod start_on_ap {
+    use super::super::{ApStart, serve_on};
+    use crate::{
+        cpu::cpu_count,
+        drivers::virtio_net,
+        net::{NetConfig, StackError, forward::Inbox},
+        reactor, run_on,
+    };
+
+    /// On the AP: 1 if it has a device poll (it is put back), else 0.
+    fn has_device_poll(_: usize) -> u64 {
+        match reactor::take_device_poll() {
+            Ok(poll) => {
+                let _ = reactor::set_device_poll(poll);
+                1
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// On the AP: 1 if its inbox slot is free (a registration succeeds; undone at once), else 0.
+    fn inbox_slot_free(_: usize) -> u64 {
+        match Inbox::register() {
+            Some(inbox) => {
+                // SAFETY: registered just above on this core, unregistered once, no reference to it.
+                unsafe { crate::net::forward::unregister(inbox) };
+                1
+            }
+            None => 0,
+        }
+    }
+
+    /// Pair 0 of a device taken out and the device dropped (reset), its buffers given back, so the pair can be lost
+    /// on another core without leaking pool buffers (only its rings, a few pages).
+    fn stale_pair() -> (crate::drivers::virtio_net::QueuePair, [u8; 6]) {
+        let mut net = virtio_net::init().expect("virtio-net");
+        let mac = net.mac();
+        let mut pair = net.take_pair(0).expect("pair 0");
+        drop(net);
+        // SAFETY: the device was just dropped (reset); no device gets this pair's rings again.
+        unsafe { virtio_net::release_stale_pair_buffers(&mut pair) };
+        (pair, mac)
+    }
+
+    /// Pair `i` serves core `i` only (`Stack::with_pair`): pair 0 sent to an AP while several cores serve fails there
+    /// with `WrongCore` (`serve_on` reports it as `Remote` code 6, with the pair handed back), leaving the AP without
+    /// a device poll and with its inbox slot free. The pair is a stale one (`stale_pair`).
+    #[test_case]
+    fn a_pair_started_on_a_core_that_is_not_its_own_fails_with_wrong_core() {
+        let cores = cpu_count();
+        assert!(cores >= 2, "needs an AP");
+        let (pair, mac) = stale_pair();
+        let job = ApStart { pair: Some(pair), mac, config: NetConfig::SLIRP, cores };
+        let Err((e, back)) = serve_on(1, job) else { panic!("pair 0 started on CPU 1") };
+        assert_eq!(e, StackError::Remote { core: 1, code: 6 });
+        assert!(back.is_some_and(|p| p.index() == 0), "the refused pair did not come back");
+        assert_eq!(run_on(1, has_device_poll, 0), Ok(0), "a failed start left a device poll on CPU 1");
+        assert_eq!(run_on(1, inbox_slot_free, 0), Ok(1), "a failed start left an inbox registered on CPU 1");
+        drop(virtio_net::init().expect("the claim was not released"));
+    }
+
+    /// A core that does not exist: the call never runs, `serve_on` reports `Remote` with `u64::MAX` and hands the pair
+    /// back.
+    #[test_case]
+    fn starting_on_a_core_that_does_not_exist_fails_without_running() {
+        let (pair, mac) = stale_pair();
+        let core = cpu_count();
+        let job = ApStart { pair: Some(pair), mac, config: NetConfig::SLIRP, cores: 1 };
+        let Err((e, back)) = serve_on(core, job) else { panic!("started on a core that does not exist") };
+        assert_eq!(e, StackError::Remote { core, code: u64::MAX });
+        assert!(back.is_some(), "the pair of a call that never ran did not come back");
+    }
+}

@@ -99,3 +99,5 @@ these issues are fixed before review instead of after it. Add an item when a rev
   the new document's header.
 - Unit tests of a host-wide resource (a lock, a tap device) use a scratch instance; a test that silently passes when
   the real resource is absent or busy tests nothing.
+- A counter that a gate or e2e check relies on counts exactly the event the check claims, not a superset (e.g. ARP
+  copies counted as steered TCP frames).

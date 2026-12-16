@@ -177,9 +177,18 @@ pub const fn select_features(offered: u64, supported: u64, required: u64) -> Res
 /// Steps 2–6 of 3.1.1 on a freshly reset device: ACKNOWLEDGE, DRIVER, reads the offered features, writes the accepted
 /// subset ([`select_features`]), sets FEATURES_OK and reads it back. Returns the accepted features.
 pub fn negotiate(cfg: &impl CommonCfg, supported: u64, required: u64) -> Result<u64, InitError> {
+    negotiate_with(cfg, |offered| select_features(offered, supported, required))
+}
+
+/// [`negotiate`] with the accepted subset chosen by `select` from the offered features (e.g. features that only go
+/// together, `net::accept_features`). `select`'s error leaves the device FAILED like `negotiate`'s.
+pub fn negotiate_with(
+    cfg: &impl CommonCfg,
+    select: impl FnOnce(u64) -> Result<u64, InitError>,
+) -> Result<u64, InitError> {
     cfg.write_u8(common::DEVICE_STATUS, status::ACKNOWLEDGE);
     cfg.write_u8(common::DEVICE_STATUS, status::ACKNOWLEDGE | status::DRIVER);
-    let accepted = match select_features(device_features(cfg), supported, required) {
+    let accepted = match select(device_features(cfg)) {
         Ok(accepted) => accepted,
         Err(e) => {
             fail(cfg);

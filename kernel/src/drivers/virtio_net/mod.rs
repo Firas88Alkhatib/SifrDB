@@ -1,23 +1,37 @@
-//! virtio-net (roadmap 4.1, ADR 0003): a polled driver for the modern virtio-pci network device (QEMU
-//! `virtio-net-pci,disable-legacy=on`, 1af4:1041) with one receive and one transmit queue, raw Ethernet frames, no
-//! interrupts. The device logic (init steps, split rings, header and length rules) is `crates/virtio` (`virtio_core`);
-//! this module maps the device's structures, provides the DMA memory and moves frames in `DmaBuf`s without copying.
+//! virtio-net (roadmap 4.1, 4.3b; ADR 0003): a polled driver for the modern virtio-pci network device (QEMU
+//! `virtio-net-pci,disable-legacy=on`, 1af4:1041) with one receive and one transmit queue per queue pair, one pair per
+//! serving core, raw Ethernet frames, no interrupts. The device logic (init steps, split rings, the control queue,
+//! header and length rules) is `crates/virtio` (`virtio_core`); this module maps the device's structures, provides
+//! the DMA memory and moves frames in `DmaBuf`s without copying.
 //!
 //! # Use
 //!
-//! [`init`] (lazily, on the core that will poll: boot does not wait for it) claims the first virtio-net function,
-//! runs the virtio 1.2 3.1.1 sequence (reset, ACKNOWLEDGE, DRIVER, features `VERSION_1 | MAC (| STATUS)`, FEATURES_OK,
-//! queues 0 and 1 with no MSI-X vector, bus mastering, receive buffers posted, DRIVER_OK) and returns the only
-//! [`VirtioNet`]; a second `init` while it lives is `AlreadyClaimed`. Dropping it resets the device and frees
-//! everything (or, if the reset does not complete, leaks the memory the device may still write).
+//! [`init`] (one pair) or [`init_multi`] (up to the given number of pairs; lazily, on the core that will poll pair 0:
+//! boot does not wait for it) claims the first virtio-net function, runs the virtio 1.2 3.1.1 sequence (reset,
+//! ACKNOWLEDGE, DRIVER, features `VERSION_1 | MAC (| STATUS)`, plus `CTRL_VQ | MQ` if more than one pair is wanted
+//! and both are offered, FEATURES_OK, the queues of every pair (receiveqN = 2(N−1), transmitqN = 2(N−1)+1) and the
+//! control queue (2 · `max_virtqueue_pairs`) with no MSI-X vector, bus mastering, pair 0's receive buffers posted,
+//! DRIVER_OK), then with several pairs the control command `MQ_VQ_PAIRS_SET` (5.1.6.5.5; polled for its ack, bounded;
+//! a refusal leaves one pair active; no answer or a broken control queue resets the device and brings it up again with
+//! one pair and no control queue), and returns the only [`VirtioNet`]; a second `init` while it lives is
+//! `AlreadyClaimed`. Dropping it resets the device and frees everything (or, if the reset does not complete, leaks the
+//! memory the device may still write).
 //!
-//! The hot path is [`QueuePair`] (`&mut self`, `Send`, not `Sync`: one core owns it; 4.3 gives each core its own):
+//! The pairs live in the `VirtioNet` until a core takes one ([`VirtioNet::take_pair`]) and gives it back
+//! ([`VirtioNet::return_pair`]); pair 0 stays with the device ([`VirtioNet::queues`]) unless taken too. A pair not
+//! returned when the device is dropped keeps working on a reset device (it receives nothing, its sends are never
+//! completed) and leaks its rings and buffers when it is dropped itself: no memory the device was given is freed
+//! while the device may still use it. Pairs other than 0 get their first receive buffers from their owner core's
+//! pool, at its first receive (the queue is empty until then; the device holds or drops what arrives for it).
+//!
+//! The hot path is [`QueuePair`] (`&mut self`, `Send`, not `Sync`: one core owns it):
 //!
 //! - Receive: [`QueuePair::receive`] / [`receive_batch`](QueuePair::receive_batch) hand out [`RxFrame`]s, each owning
 //!   the `DmaBuf` the device wrote (frame at offset 12, after the virtio-net header). Dropping a frame returns its
 //!   buffer to the pool of the core that allocated it (lock-free from any core); the queue is refilled from this
 //!   core's pool in batches (a quarter of the ring, or whenever a poll finds nothing new), one publish and at most one
-//!   notification per refill.
+//!   notification per refill. A frame can be handed to another core without a copy ([`RxFrame::into_raw`] /
+//!   [`RxFrame::from_raw`]: receive steering, `net::forward`).
 //! - Transmit: [`TxFrame::new`] takes a `DmaBuf` and zeroes the header; the caller writes the frame in place;
 //!   [`QueuePair::send`] pads runts to 60 bytes and posts the buffer (lent to the device until it is done); one
 //!   [`QueuePair::flush`] publishes the batch with one index store, notifies the device if it asks for it, and returns
@@ -28,28 +42,31 @@
 //!
 //! # DMA contract (`dma` module docs)
 //!
-//! Rings live in one zeroed `DmaRegion` per queue, reached only through the raw pointers inside `SplitQueue` (atomic
-//! indices, volatile entries; no `view`/`as_bytes` borrow while the device is live). Receive buffers are lent with
-//! `DmaBuf::into_raw` and rebuilt with `from_raw` once their used entry was validated (id in range and outstanding,
-//! length within the buffer), so no CPU reference exists while the device writes them. Transmit buffers are lent too
-//! (the device only reads them), so the caller cannot free one under the device. Bus mastering is cleared at the start
-//! of `init` and enabled only once both queues exist and the MAC checked out; memory given to the device is freed
-//! after a reset the device confirmed (then bus mastering is cleared again), or at once if bus mastering was never on;
-//! otherwise it is leaked.
+//! Rings live in one zeroed `DmaRegion` per queue, reached only through the raw pointers inside `SplitQueue` /
+//! `CtrlQueue` (atomic indices, volatile entries; no `view`/`as_bytes` borrow while the device is live); the control
+//! command and its ack byte live in the control queue's region after its rings, reached through raw pointers too.
+//! Receive buffers are lent with `DmaBuf::into_raw` and rebuilt with `from_raw` once their used entry was validated
+//! (id in range and outstanding, length within the buffer), so no CPU reference exists while the device writes them.
+//! Transmit buffers are lent too (the device only reads them), so the caller cannot free one under the device. Bus
+//! mastering is cleared at the start of `init` and enabled only once every queue exists and the MAC checked out;
+//! memory given to the device is freed after a reset the device confirmed (then bus mastering is cleared again), or
+//! at once if bus mastering was never on; otherwise it is leaked.
 //!
 //! A device that breaks the ring protocol (bad id, double completion, index overrun) makes the queue pair return
 //! [`NetError::Device`] once and [`NetError::Broken`] afterwards: the caller drops the device (reset) and may `init`
 //! again.
 
+use alloc::vec::Vec;
 use core::{
     mem::ManuallyDrop,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use pci_crate::{VIRTIO_VENDOR_ID, VirtioCap, virtio_cfg};
 use virtio_core::{
-    net::{self, MAX_FRAME, MIN_FRAME, NET_HDR_LEN, REQUIRED_FEATURES, SUPPORTED_FEATURES, net_feature},
-    queue::{Direction, RingLayout, SplitQueue, UsedError},
+    ctrl::CtrlQueue,
+    net::{self, MAX_FRAME, MIN_FRAME, NET_HDR_LEN, REQUIRED_FEATURES, ctrl, net_feature},
+    queue::{Direction, RING_ALIGN, RingLayout, SplitQueue, UsedError},
     status,
     transport::{self, CommonCfg, InitError, QueueAddrs},
 };
@@ -65,6 +82,9 @@ mod tests;
 /// Test hook (`net`'s device-fault tests): see `tests::inject_tx_used_overrun`.
 #[cfg(test)]
 pub(crate) use tests::inject_tx_used_overrun;
+/// Test hook (`net::echo`'s start tests): see `tests::release_stale_pair_buffers`.
+#[cfg(test)]
+pub(crate) use tests::release_stale_pair_buffers;
 
 /// PCI device ID of a modern (virtio 1.x only) network device: 0x1040 + device type 1.
 pub const VIRTIO_NET_DEVICE_ID: u16 = 0x1041;
@@ -75,6 +95,14 @@ pub const QUEUE_SIZE: u16 = 256;
 
 /// How long a reset may take before the device is given up (QEMU resets synchronously).
 const RESET_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Entries of the control queue we ask for: one command is in flight at a time (two descriptors).
+pub const CTRL_QUEUE_SIZE: u16 = 16;
+/// How long the device may take to answer a control command (QEMU answers in the notification's exit; generous for
+/// TCG). Without an answer by then, one queue pair stays active.
+const CTRL_TIMEOUT: Duration = Duration::from_secs(1);
+/// Most queue pairs a driver instance sets up (the device may offer up to 0x8000).
+pub const MAX_PAIRS: u16 = crate::cpu::smp::call::MAX_CPUS as u16;
 
 /// Why the driver failed or refused an operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +137,34 @@ pub enum NetError {
     Broken,
 }
 
+/// The outcome of the `MQ_VQ_PAIRS_SET` command at init ([`VirtioNet::mq_status`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MqStatus {
+    /// One pair was wanted, or the device offers no `MQ`: no command sent.
+    NotUsed,
+    /// The device acknowledged this many pairs.
+    Set(u16),
+    /// The device answered `ACK_ERR` (or another value): one pair stays active.
+    Refused(u8),
+    /// No answer within the timeout: one pair stays active (the command's memory stays with the device until reset;
+    /// `init_multi` then resets the device and starts again with one pair).
+    NoAnswer,
+    /// The control queue's used ring broke the protocol: one pair stays active.
+    Device(UsedError),
+}
+
+impl MqStatus {
+    /// The status for `MQ_VQ_PAIRS_SET(count)` given the control command's outcome ([`VirtioNet::control`]).
+    pub fn of_reply(reply: Result<Option<u8>, UsedError>, count: u16) -> MqStatus {
+        match reply {
+            Ok(Some(ctrl::ACK_OK)) => MqStatus::Set(count),
+            Ok(Some(ack)) => MqStatus::Refused(ack),
+            Ok(None) => MqStatus::NoAnswer,
+            Err(e) => MqStatus::Device(e),
+        }
+    }
+}
+
 /// A frame `send` could not take, handed back with the reason.
 #[derive(Debug)]
 pub struct SendError {
@@ -118,6 +174,9 @@ pub struct SendError {
 
 /// One instance at a time (4.1: one device). Set by `init`, cleared when the `VirtioNet` (or a failed init) is gone.
 static CLAIMED: AtomicBool = AtomicBool::new(false);
+
+/// Driver instances so far: a queue pair carries its instance's number, so it goes back only to its own device.
+static INSTANCES: AtomicU32 = AtomicU32::new(0);
 
 /// Holds `CLAIMED`; releases it on drop.
 struct Claim(());
@@ -197,6 +256,51 @@ fn reset(common: &Common) -> Result<(), InitError> {
     })
 }
 
+/// A queue's memory as `setup_ring` made it: its region (zeroed), the ring layout at its start, the queue's
+/// notification register, and the offset of the driver's extra bytes after the rings.
+struct RingMem {
+    region: DmaRegion,
+    layout: RingLayout,
+    notify: Reg<u16>,
+    extra_at: usize,
+}
+
+/// Allocates and enables queue `index` (after FEATURES_OK, before DRIVER_OK): at most `max` entries, and `extra` bytes
+/// of driver memory after the rings (at a `RING_ALIGN`ed offset) in the same region.
+fn setup_ring(
+    common: &Common,
+    notify_bar: &'static Mmio,
+    notify_cap: &VirtioCap,
+    index: u16,
+    max: u16,
+    extra: usize,
+) -> Result<RingMem, NetError> {
+    let size = transport::queue_size(common, index, max).map_err(NetError::Init)?;
+    let layout = RingLayout::new(size).expect("virtio: queue_size returned a size that is no power of two");
+    let extra_at = layout.total().next_multiple_of(RING_ALIGN);
+    // Bus mastering is off until `VirtioNet::new` enables it after every queue exists (it clears it first), so on the
+    // error paths below the region is simply dropped: the device cannot have written it.
+    let region = DmaRegion::new(extra_at + extra, RegionAlign::Page).map_err(|e| {
+        transport::fail(common);
+        NetError::Dma(e)
+    })?;
+    let phys = region.phys().as_u64();
+    let addrs = QueueAddrs {
+        desc: phys + layout.desc_offset() as u64,
+        driver: phys + layout.avail_offset() as u64,
+        device: phys + layout.used_offset() as u64,
+    };
+    let notify_off = transport::enable_queue(common, index, size, addrs).map_err(NetError::Init)?;
+    let Some(notify) =
+        transport::notify_offset(notify_cap.offset, notify_cap.length, notify_cap.notify_off_multiplier, notify_off)
+            .and_then(|offset| notify_bar.reg::<u16>(offset))
+    else {
+        transport::fail(common);
+        return Err(NetError::BadDevice("queue_notify_off outside the notify capability"));
+    };
+    Ok(RingMem { region, layout, notify, extra_at })
+}
+
 /// One virtqueue: the ring (in a region given to the device), its notification register and index.
 struct Vq {
     ring: SplitQueue,
@@ -208,34 +312,10 @@ struct Vq {
 }
 
 impl Vq {
-    /// Allocates and enables queue `index` (after FEATURES_OK, before DRIVER_OK).
+    /// Allocates and enables data queue `index` (after FEATURES_OK, before DRIVER_OK).
     fn setup(common: &Common, notify_bar: &'static Mmio, notify_cap: &VirtioCap, index: u16) -> Result<Vq, NetError> {
-        let size = transport::queue_size(common, index, QUEUE_SIZE).map_err(NetError::Init)?;
-        let layout = RingLayout::new(size).expect("virtio: queue_size returned a size that is no power of two");
-        // Bus mastering is off until `VirtioNet::new` enables it after both queues exist (it clears it first), so on
-        // the error paths below the region is simply dropped: the device cannot have written it.
-        let region = DmaRegion::new(layout.total(), RegionAlign::Page).map_err(|e| {
-            transport::fail(common);
-            NetError::Dma(e)
-        })?;
+        let RingMem { region, layout, notify, .. } = setup_ring(common, notify_bar, notify_cap, index, QUEUE_SIZE, 0)?;
         let base = region.ptr_at::<u8>(0).expect("virtio: a ring region of 0 bytes");
-        let phys = region.phys().as_u64();
-        let addrs = QueueAddrs {
-            desc: phys + layout.desc_offset() as u64,
-            driver: phys + layout.avail_offset() as u64,
-            device: phys + layout.used_offset() as u64,
-        };
-        let notify_off = transport::enable_queue(common, index, size, addrs).map_err(NetError::Init)?;
-        let Some(notify) = transport::notify_offset(
-            notify_cap.offset,
-            notify_cap.length,
-            notify_cap.notify_off_multiplier,
-            notify_off,
-        )
-        .and_then(|offset| notify_bar.reg::<u16>(offset)) else {
-            transport::fail(common);
-            return Err(NetError::BadDevice("queue_notify_off outside the notify capability"));
-        };
         // SAFETY: `base` is the start of a page-aligned region (≥ `RING_ALIGN`) of at least `layout.total()` bytes,
         // zeroed by `DmaRegion::new`, owned by the `Vq` below (in `ManuallyDrop`: freed only by `free`) and never
         // borrowed as a Rust reference: only the queue's raw pointers and the device touch it.
@@ -259,6 +339,84 @@ impl Vq {
         });
         // SAFETY: `mem` is dropped once, here; the device cannot access it (`free`'s contract) and the queue, its only
         // other user, is consumed.
+        unsafe { ManuallyDrop::drop(&mut self.mem) };
+    }
+}
+
+/// Bytes after the control queue's rings: the command (at 0) and its ack byte (at `CTRL_ACK`).
+const CTRL_ACK: usize = 32;
+const CTRL_EXTRA: usize = 64;
+const _: () = assert!(ctrl::MQ_VQ_PAIRS_SET_LEN <= CTRL_ACK && CTRL_ACK < CTRL_EXTRA);
+
+/// The control queue (with `MQ`): its ring, and the command and ack bytes in the same region (module docs, DMA).
+struct CtrlVq {
+    queue: CtrlQueue,
+    notify: Reg<u16>,
+    index: u16,
+    /// Offset of the command bytes in `mem`.
+    cmd_at: usize,
+    /// As `Vq::mem`: freed only by `free`.
+    mem: ManuallyDrop<DmaRegion>,
+}
+
+impl CtrlVq {
+    fn setup(common: &Common, notify_bar: &'static Mmio, notify_cap: &VirtioCap, index: u16) -> Result<Self, NetError> {
+        let RingMem { region, layout, notify, extra_at } =
+            setup_ring(common, notify_bar, notify_cap, index, CTRL_QUEUE_SIZE, CTRL_EXTRA)?;
+        let base = region.ptr_at::<u8>(0).expect("virtio: a ring region of 0 bytes");
+        // SAFETY: as in `Vq::setup`; the rings take the first `layout.total()` bytes, the command bytes come after
+        // them (`extra_at`), so the queue's pointers and ours never overlap.
+        let Some(queue) = (unsafe { CtrlQueue::new(base, layout) }) else {
+            transport::fail(common);
+            return Err(NetError::BadDevice("control queue of a single entry"));
+        };
+        Ok(CtrlVq { queue, notify, index, cmd_at: extra_at, mem: ManuallyDrop::new(region) })
+    }
+
+    /// Sends `cmd` and polls for the device's ack until `CTRL_TIMEOUT`: `Ok(Some(ack))`, `Ok(None)` without an answer.
+    /// After DRIVER_OK only (5.1.6.5).
+    fn command(&mut self, cmd: &[u8]) -> Result<Option<u8>, UsedError> {
+        let (Some(cmd_ptr), Some(ack_ptr)) =
+            (self.mem.ptr_at::<u8>(self.cmd_at), self.mem.ptr_at::<u8>(self.cmd_at + CTRL_ACK))
+        else {
+            unreachable!("virtio-net: the control region holds its command bytes (CTRL_EXTRA)");
+        };
+        debug_assert!(cmd.len() <= CTRL_ACK && !self.queue.in_flight());
+        // SAFETY: `cmd.len() <= CTRL_ACK` bytes from `cmd_ptr`, and the ack byte, lie in this queue's region after its
+        // rings (`setup`), which nothing else references; no command is in flight, so the device reads or writes
+        // neither now. Volatile: the device reads the command and writes the ack (no Rust reference to them exists).
+        unsafe {
+            for (i, &b) in cmd.iter().enumerate() {
+                cmd_ptr.add(i).write_volatile(b);
+            }
+            // Not a value the device sends: a missing write shows.
+            ack_ptr.write_volatile(0xFF);
+        }
+        let phys = self.mem.phys().as_u64();
+        let posted =
+            self.queue.post((phys + self.cmd_at as u64, cmd.len() as u32), (phys + (self.cmd_at + CTRL_ACK) as u64, 1));
+        match posted {
+            Ok(true) => self.notify.write(self.index),
+            Ok(false) => {}
+            Err(_) => unreachable!("virtio-net: a control command posted while another is in flight or empty"),
+        }
+        let deadline = time::now() + CTRL_TIMEOUT;
+        loop {
+            if self.queue.poll()?.is_some() {
+                // SAFETY: the device returned the chain (validated: one completion of head 0), so it no longer writes
+                // the ack byte; the byte is in this queue's region (as above).
+                return Ok(Some(unsafe { ack_ptr.read_volatile() }));
+            }
+            if time::now() >= deadline {
+                return Ok(None);
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Frees the region. Only once the device cannot access it (as `Vq::free`).
+    fn free(mut self) {
+        // SAFETY: dropped once, here; the device cannot access it (`free`'s contract); the queue is consumed.
         unsafe { ManuallyDrop::drop(&mut self.mem) };
     }
 }
@@ -290,6 +448,10 @@ pub struct NetStats {
 pub struct QueuePair {
     rx: Vq,
     tx: Vq,
+    /// Which pair of its device (0-based: receiveq`pair+1`).
+    pair: u16,
+    /// The driver instance it belongs to (`VirtioNet::return_pair` takes back only its own).
+    instance: u32,
     /// Refill once this many receive descriptors are free (a quarter of the ring).
     refill_batch: usize,
     broken: bool,
@@ -514,6 +676,11 @@ impl QueuePair {
     pub fn is_broken(&self) -> bool {
         self.broken
     }
+
+    /// Which pair of its device this is (0 = receiveq1/transmitq1).
+    pub fn index(&self) -> u16 {
+        self.pair
+    }
 }
 
 /// A received frame: owns the `DmaBuf` the device wrote. Dropping it (on any core) returns the buffer to its pool.
@@ -546,6 +713,43 @@ impl RxFrame {
     /// The buffer holding the frame.
     pub fn buf(&self) -> &DmaBuf {
         &self.buf
+    }
+
+    /// Gives up the frame for another core (zero copy): its buffer's id and the frame length, for
+    /// [`from_raw`](Self::from_raw) there. Never rebuilding it leaks the buffer.
+    #[inline]
+    pub fn into_raw(self) -> (BufId, usize) {
+        let RxFrame { buf, len } = self;
+        let (_, id) = buf.into_raw();
+        (id, len)
+    }
+
+    /// Rebuilds a frame given up with [`into_raw`](Self::into_raw), on any core. A `len` that does not fit the buffer
+    /// after the header (not what `into_raw` returned) drops the buffer and returns `None`.
+    ///
+    /// # Safety
+    ///
+    /// As `DmaBuf::from_raw`: `id` came from `into_raw` and this is its only rebuild.
+    #[inline]
+    pub unsafe fn from_raw(id: BufId, len: usize) -> Option<RxFrame> {
+        // SAFETY: forwarded from the caller (no device holds a frame given up by `into_raw`).
+        let buf = unsafe { DmaBuf::from_raw(id) };
+        // Receive buffers are packet-class (2 KiB), far longer than the header.
+        debug_assert!(buf.len() >= NET_HDR_LEN, "virtio-net: a {}-byte receive buffer", buf.len());
+        (len <= buf.len().saturating_sub(NET_HDR_LEN)).then_some(RxFrame { buf, len })
+    }
+
+    /// A frame holding a copy of `frame`, in a buffer of this core's packet pool (a frame delivered to several cores;
+    /// tests build received frames this way). `FrameTooLong` above `MAX_FRAME`.
+    pub fn copy_of(frame: &[u8]) -> Result<RxFrame, NetError> {
+        if frame.len() > MAX_FRAME {
+            return Err(NetError::FrameTooLong(frame.len()));
+        }
+        let mut buf = dma::alloc(SizeClass::Packet).map_err(NetError::Dma)?;
+        let bytes = buf.as_bytes_mut();
+        bytes[..NET_HDR_LEN].fill(0);
+        bytes[NET_HDR_LEN..NET_HDR_LEN + frame.len()].copy_from_slice(frame);
+        Ok(RxFrame { buf, len: frame.len() })
     }
 }
 
@@ -587,7 +791,8 @@ impl TxFrame {
     }
 }
 
-/// The virtio-net device: configuration, MAC address, and its queue pair. At most one exists ([`init`]).
+/// The virtio-net device: configuration, MAC address, and its queue pairs (and the control queue with `MQ`). At most
+/// one exists ([`init`]).
 pub struct VirtioNet {
     pci: &'static pci::Device,
     common: Common,
@@ -595,56 +800,142 @@ pub struct VirtioNet {
     config: (&'static Mmio, u64),
     mac: [u8; 6],
     features: u64,
-    /// Taken apart in `drop` (freed after a confirmed reset, or at once if bus mastering was never enabled).
-    queues: ManuallyDrop<QueuePair>,
+    /// The pairs set up, by index; `None` while a core holds it (`take_pair`). Taken apart in `drop`.
+    pairs: Vec<Option<QueuePair>>,
+    /// Pairs the device steers to (`MQ_VQ_PAIRS_SET` acknowledged; 1 without `MQ` or after a refusal).
+    active: u16,
+    /// `max_virtqueue_pairs` (1 without `MQ`).
+    max_pairs: u16,
+    mq: MqStatus,
+    /// The control queue (with `MQ`); freed like the pairs.
+    ctrl: Option<CtrlVq>,
+    instance: u32,
     /// Bus mastering was enabled: memory given to the device is freed only after a confirmed reset.
     bus_master: bool,
     /// Dropped last: the next `init` may start only after this one's reset and frees.
     _claim: Claim,
 }
 
-/// Brings up the first virtio-net device (module docs). Call once the DMA pools are up (`dma::init`), on the core
-/// that will poll the queue pair: the first receive buffers come from the calling core's pool and every refill from
-/// the polling core's, so calling it elsewhere leaves those first buffers to drain back through remote frees.
+/// Brings up the first virtio-net device with one queue pair (module docs). Call once the DMA pools are up
+/// (`dma::init`), on the core that will poll the queue pair: the first receive buffers come from the calling core's
+/// pool and every refill from the polling core's, so calling it elsewhere leaves those first buffers to drain back
+/// through remote frees.
 pub fn init() -> Result<VirtioNet, NetError> {
+    init_multi(1)
+}
+
+/// [`init`] with up to `pairs` queue pairs (one per serving core): as many as the device offers (`MQ`, its
+/// `max_virtqueue_pairs`), at least one. Call on the core that will poll pair 0.
+///
+/// If `MQ_VQ_PAIRS_SET` got no answer, or the control queue broke the ring protocol, the device is reset (dropped) and
+/// brought up again with one pair and without `CTRL_VQ`/`MQ`, so no command stays posted to a live device.
+pub fn init_multi(pairs: u16) -> Result<VirtioNet, NetError> {
     let device = pci::find(VIRTIO_VENDOR_ID, VIRTIO_NET_DEVICE_ID).next().ok_or(NetError::NoDevice)?;
-    VirtioNet::new(device)
+    let net = VirtioNet::new(device, pairs.clamp(1, MAX_PAIRS))?;
+    match net.mq_status() {
+        MqStatus::NoAnswer | MqStatus::Device(_) => {
+            warn!("virtio-net: control queue failed ({:?}); resetting the device for one queue pair", net.mq_status());
+            drop(net);
+            VirtioNet::new(device, 1)
+        }
+        _ => Ok(net),
+    }
 }
 
 impl VirtioNet {
-    fn new(device: &'static pci::Device) -> Result<VirtioNet, NetError> {
+    fn new(device: &'static pci::Device, wanted: u16) -> Result<VirtioNet, NetError> {
         let start = time::now();
         let claim = Claim::take()?;
+        let instance = INSTANCES.fetch_add(1, Ordering::Relaxed);
         let (common_bar, common_cap) = map_structure(device, virtio_cfg::COMMON, transport::common::LEN)?;
         let (notify_bar, notify_cap) = map_structure(device, virtio_cfg::NOTIFY, 2)?;
         let (config_bar, config_cap) = map_structure(device, virtio_cfg::DEVICE, net::config::LEN)?;
         device.enable_memory();
         let common = Common { bar: common_bar, base: u64::from(common_cap.offset) };
-        // No DMA until both queues and the MAC check succeeded (whatever the firmware or a previous driver left), so
+        // No DMA until every queue and the MAC check succeeded (whatever the firmware or a previous driver left), so
         // every failure before `enable_bus_master` below can free what it allocated.
         device.disable_bus_master();
 
         reset(&common).map_err(NetError::Init)?;
-        let features = transport::negotiate(&common, SUPPORTED_FEATURES, REQUIRED_FEATURES).map_err(NetError::Init)?;
+        let features = transport::negotiate_with(&common, |offered| {
+            transport::select_features(offered, net::accept_features(offered, wanted > 1), REQUIRED_FEATURES)
+        })
+        .map_err(NetError::Init)?;
         transport::disable_config_msix(&common).map_err(NetError::Init)?;
-        let rx = Vq::setup(&common, notify_bar, &notify_cap, net::RX_QUEUE)?;
-        let tx = match Vq::setup(&common, notify_bar, &notify_cap, net::TX_QUEUE) {
-            Ok(tx) => tx,
-            Err(e) => {
-                release(&common, device, [rx], false);
-                return Err(e);
+        let config = (config_bar, u64::from(config_cap.offset));
+        let (max_pairs, ctrl_index) = if features & net_feature::MQ != 0 {
+            if config_cap.length < net::config::LEN_MQ {
+                transport::fail(&common);
+                return Err(NetError::BadCapability(virtio_cfg::DEVICE));
             }
+            let (bar, base) = config;
+            let max =
+                transport::read_config(&common, || bar.read_u16(base + u64::from(net::config::MAX_VIRTQUEUE_PAIRS)))
+                    .map_err(NetError::Init)?;
+            let Some(ctrl_index) = net::ctrl_queue(max) else {
+                transport::fail(&common);
+                return Err(NetError::BadDevice("max_virtqueue_pairs outside 1..=0x8000"));
+            };
+            (max, Some(ctrl_index))
+        } else {
+            (1, None)
         };
-        let refill_batch = (usize::from(rx.ring.size()) / 4).max(1);
-        let queues = QueuePair { rx, tx, refill_batch, broken: false, rx_starved: false, stats: NetStats::default() };
+        let count = net::pairs_to_use(wanted, max_pairs);
+        let mut pairs = Vec::with_capacity(usize::from(count));
+        // Before bus mastering: what was built is freed at once (the device cannot have written it).
+        let fail = |common: &Common, vqs: Vec<Vq>, e: NetError| {
+            release(common, device, vqs, None, false);
+            e
+        };
+        for pair in 0..count {
+            // `count <= max_pairs <= 0x8000`, so both indices fit (`net::ctrl_queue` succeeded or `count` is 1).
+            let (Some(rx_index), Some(tx_index)) = (net::rx_queue(pair), net::tx_queue(pair)) else {
+                unreachable!("virtio-net: pair {pair} has no queue index");
+            };
+            let rx = match Vq::setup(&common, notify_bar, &notify_cap, rx_index) {
+                Ok(rx) => rx,
+                Err(e) => return Err(fail(&common, take_vqs(&mut pairs), e)),
+            };
+            let tx = match Vq::setup(&common, notify_bar, &notify_cap, tx_index) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    let mut all = take_vqs(&mut pairs);
+                    all.push(rx);
+                    return Err(fail(&common, all, e));
+                }
+            };
+            let refill_batch = (usize::from(rx.ring.size()) / 4).max(1);
+            pairs.push(Some(QueuePair {
+                rx,
+                tx,
+                pair,
+                instance,
+                refill_batch,
+                broken: false,
+                rx_starved: false,
+                stats: NetStats::default(),
+            }));
+        }
+        let ctrl = match ctrl_index {
+            Some(index) => match CtrlVq::setup(&common, notify_bar, &notify_cap, index) {
+                Ok(ctrl) => Some(ctrl),
+                Err(e) => return Err(fail(&common, take_vqs(&mut pairs), e)),
+            },
+            None => None,
+        };
         // From here, `VirtioNet`'s drop resets the device and frees or leaks everything.
         let mut net = VirtioNet {
             pci: device,
             common,
-            config: (config_bar, u64::from(config_cap.offset)),
+            config,
             mac: [0; 6],
             features,
-            queues: ManuallyDrop::new(queues),
+            pairs,
+            active: 1,
+            max_pairs,
+            mq: MqStatus::NotUsed,
+            ctrl,
+            instance,
             bus_master: false,
             _claim: claim,
         };
@@ -657,37 +948,82 @@ impl VirtioNet {
             transport::fail(&net.common);
             return Err(NetError::BadMac(net.mac));
         }
-        // SAFETY: from now on the device may DMA to every address it was given: the three rings of each queue (in
-        // regions owned by `net.queues`) and the receive buffers about to be posted (lent with `into_raw` until their
-        // completion), and read the transmit buffers (lent the same way). `bus_master` is set first, so every path
-        // from here (errors included) ends in `Drop`, which frees that memory only after the device confirmed a reset
-        // and otherwise leaks it. There is no IOMMU; nothing else was programmed into the device.
+        // SAFETY: from now on the device may DMA to every address it was given: the three rings of each queue and the
+        // control queue's rings and command bytes (in regions owned by `net`'s pairs and `ctrl`), the receive buffers
+        // about to be posted (lent with `into_raw` until their completion), and read the transmit buffers (lent the
+        // same way). `bus_master` is set first, so every path from here (errors included) ends in `Drop`, which
+        // frees that memory only after the device confirmed a reset and otherwise leaks it. There is no IOMMU;
+        // nothing else was programmed into the device.
         net.bus_master = true;
         unsafe { device.enable_bus_master() };
-        // Receive buffers before DRIVER_OK, published but not notified (no notification before DRIVER_OK).
-        net.queues.post_rx()?;
-        let _ = net.queues.rx.ring.publish();
+        // Pair 0's receive buffers before DRIVER_OK, published but not notified (no notification before DRIVER_OK).
+        // The other pairs are filled by their owner cores, from their own pools (module docs).
+        let first = net.pairs.first_mut().and_then(Option::as_mut).expect("virtio-net: pair 0 was set up");
+        first.post_rx()?;
+        let _ = first.rx.ring.publish();
         transport::driver_ok(&net.common).map_err(NetError::Init)?;
-        net.queues.rx.kick();
-        net.queues.stats.rx_notifies += 1;
+        let first = net.pairs.first_mut().and_then(Option::as_mut).expect("virtio-net: pair 0 was set up");
+        first.rx.kick();
+        first.stats.rx_notifies += 1;
+        let posted = first.rx.ring.outstanding();
+        let sizes = (first.rx.ring.size(), first.tx.ring.size());
+        if count > 1 {
+            let _ = net.set_pairs(count);
+        }
         info!(
-            "virtio-net {}: MAC {}, features {:#x}, queues {}+{}, {} receive buffers posted, up in {} us",
+            "virtio-net {}: MAC {}, features {:#x}, {} queue pairs of {}+{} ({} active, device max {}, {:?}), {} receive \
+             buffers posted, up in {} us",
             device.bdf(),
             MacDisplay(net.mac),
             net.features,
-            net.queues.rx.ring.size(),
-            net.queues.tx.ring.size(),
-            net.queues.rx.ring.outstanding(),
+            count,
+            sizes.0,
+            sizes.1,
+            net.active,
+            net.max_pairs,
+            net.mq,
+            posted,
             (time::now() - start).as_micros()
         );
         Ok(net)
+    }
+
+    /// Sends `MQ_VQ_PAIRS_SET(count)` and records the outcome ([`mq_status`](Self::mq_status)); the active pairs
+    /// become `count` only on the device's `ACK_OK`. Init does this with several pairs; call it again (control path)
+    /// only before any pair is handed out. `None` (nothing sent) without a control queue, with a command still posted
+    /// (an earlier one got no answer), or for a `count` outside `1..=` the pairs set up.
+    pub fn set_pairs(&mut self, count: u16) -> Option<MqStatus> {
+        if count == 0 || usize::from(count) > self.pairs.len() {
+            return None;
+        }
+        let cmd = ctrl::mq_vq_pairs_set(count)?;
+        self.mq = MqStatus::of_reply(self.control(&cmd)?, count);
+        if self.mq == MqStatus::Set(count) {
+            self.active = count;
+        } else {
+            warn!("virtio-net: the device did not take {count} queue pairs ({:?})", self.mq);
+        }
+        Some(self.mq)
+    }
+
+    /// Sends the control command `cmd` (class, command, data; virtio 1.2 5.1.6.5) and polls for the device's ack until
+    /// `CTRL_TIMEOUT`: `Ok(Some(ack))`, `Ok(None)` without an answer (the command then stays posted until a reset),
+    /// `Err` if the control queue broke the ring protocol. `None` (nothing sent) without a control queue (`CTRL_VQ`
+    /// not negotiated), with a command still posted, or for a `cmd` of 0 or more than 32 bytes. Control path, after
+    /// init (DRIVER_OK).
+    pub fn control(&mut self, cmd: &[u8]) -> Option<Result<Option<u8>, UsedError>> {
+        let ctrl = self.ctrl.as_mut()?;
+        if cmd.is_empty() || cmd.len() > CTRL_ACK || ctrl.queue.in_flight() {
+            return None;
+        }
+        Some(ctrl.command(cmd))
     }
 
     pub fn mac(&self) -> [u8; 6] {
         self.mac
     }
 
-    /// The negotiated features (`VERSION_1 | MAC`, plus `STATUS` if offered).
+    /// The negotiated features (`VERSION_1 | MAC`, plus `STATUS` if offered, plus `CTRL_VQ | MQ` with several pairs).
     pub fn features(&self) -> u64 {
         self.features
     }
@@ -695,6 +1031,51 @@ impl VirtioNet {
     /// The PCI function.
     pub fn pci(&self) -> &'static pci::Device {
         self.pci
+    }
+
+    /// Queue pairs the device steers received frames to (pairs `0..pairs()`); 1 without `MQ`.
+    pub fn pairs(&self) -> u16 {
+        self.active
+    }
+
+    /// The device's `max_virtqueue_pairs` (1 without `MQ`).
+    pub fn max_pairs(&self) -> u16 {
+        self.max_pairs
+    }
+
+    /// What became of `MQ_VQ_PAIRS_SET` at init.
+    pub fn mq_status(&self) -> MqStatus {
+        self.mq
+    }
+
+    /// Takes pair `index` out for a core to poll (`None` if there is no such active pair or it is out already). Move
+    /// it to its core; give it back with [`return_pair`](Self::return_pair) before dropping the device (module docs).
+    pub fn take_pair(&mut self, index: u16) -> Option<QueuePair> {
+        if index >= self.active {
+            return None;
+        }
+        self.pairs.get_mut(usize::from(index))?.take()
+    }
+
+    /// Puts back a pair `take_pair` handed out. Refused (handed back) for a pair of another driver instance or one
+    /// already back.
+    #[allow(clippy::result_large_err, reason = "cold path; the refused pair goes back to the caller, by value")]
+    pub fn return_pair(&mut self, pair: QueuePair) -> Result<(), QueuePair> {
+        if pair.instance != self.instance {
+            return Err(pair);
+        }
+        match self.pairs.get_mut(usize::from(pair.pair)) {
+            Some(slot @ None) => {
+                *slot = Some(pair);
+                Ok(())
+            }
+            _ => Err(pair),
+        }
+    }
+
+    /// Pairs out with a core now.
+    pub fn pairs_out(&self) -> usize {
+        self.pairs.iter().filter(|p| p.is_none()).count()
     }
 
     /// The link state from the device configuration, `None` without the `STATUS` feature.
@@ -717,32 +1098,51 @@ impl VirtioNet {
         self.device_status() & status::DEVICE_NEEDS_RESET != 0
     }
 
-    /// The queue pair (the hot path).
+    /// Pair 0 (tests and single-queue users).
+    ///
+    /// # Panics
+    ///
+    /// If pair 0 was taken out (`take_pair`).
     #[inline]
     pub fn queues(&mut self) -> &mut QueuePair {
-        &mut self.queues
+        self.pairs.first_mut().and_then(Option::as_mut).expect("virtio-net: queue pair 0 was taken out")
     }
+}
+
+/// The queues of every pair still in `pairs`.
+fn take_vqs(pairs: &mut Vec<Option<QueuePair>>) -> Vec<Vq> {
+    let mut vqs = Vec::with_capacity(2 * pairs.len());
+    for pair in pairs.drain(..).flatten() {
+        vqs.push(pair.rx);
+        vqs.push(pair.tx);
+    }
+    vqs
 }
 
 impl Drop for VirtioNet {
     fn drop(&mut self) {
-        // SAFETY: `queues` is taken once, here, and not used afterwards (`self` is being dropped).
-        let queues = unsafe { ManuallyDrop::take(&mut self.queues) };
-        release(&self.common, self.pci, [queues.rx, queues.tx], self.bus_master);
+        let out = self.pairs_out();
+        if out > 0 {
+            warn!("virtio-net: dropped with {out} queue pairs still out; their rings and buffers leak");
+        }
+        let vqs = take_vqs(&mut self.pairs);
+        release(&self.common, self.pci, vqs, self.ctrl.take(), self.bus_master);
     }
 }
 
 /// Resets the device and clears bus mastering. Frees every lent buffer and ring if the reset completed or bus mastering
 /// was never enabled (`bus_master` false: the device cannot have written them); otherwise leaks them (the device may
 /// still write them).
-fn release<const N: usize>(common: &Common, pci: &pci::Device, vqs: [Vq; N], bus_master: bool) {
+fn release(common: &Common, pci: &pci::Device, vqs: Vec<Vq>, ctrl: Option<CtrlVq>, bus_master: bool) {
     let reset_ok = reset(common).is_ok();
     // After a timeout too: stop new DMA even if the memory must stay leaked.
     pci.disable_bus_master();
     if reset_ok || !bus_master {
         vqs.into_iter().for_each(Vq::free);
+        ctrl.into_iter().for_each(CtrlVq::free);
     } else {
         warn!("virtio-net: the device did not complete its reset; leaking its rings and buffers");
+        // `Vq`s and `CtrlVq`s leak their regions when dropped (`ManuallyDrop`).
     }
 }
 

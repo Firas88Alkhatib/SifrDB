@@ -71,6 +71,8 @@ pub mod kinds {
     pub const KV: u32 = 2;
     /// One-way: loans of values that the requester is done with, given back to their owner (`kv`).
     pub const KV_RELEASE: u32 = 3;
+    /// One-way: a received frame for the core that owns its flow (`net::forward`, receive steering).
+    pub const NET_FRAME: u32 = 4;
     /// Test builds: never replies.
     #[cfg(test)]
     pub const TEST_SILENT: u32 = 13;
@@ -92,6 +94,7 @@ static HANDLERS: [Option<Handler>; kinds::COUNT] = {
     table[kinds::ECHO as usize] = Some(echo);
     table[kinds::KV as usize] = Some(crate::kv::handle_request);
     table[kinds::KV_RELEASE as usize] = Some(crate::kv::handle_release);
+    table[kinds::NET_FRAME as usize] = Some(crate::net::forward::handle_frame);
     #[cfg(test)]
     {
         table[kinds::TEST_SILENT as usize] = Some(super::tests::silent);

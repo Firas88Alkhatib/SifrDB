@@ -51,7 +51,7 @@ const MIRI_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool", "virtio-core", "
 /// `no_std` crates the kernel uses (or will): built for the kernel's target, so a `std` use fails CI before the kernel
 /// depends on them.
 const NO_STD_CRATES: &[&str] =
-    &["spsc-ring", "timeconv", "exec", "pci", "dma-pool", "virtio-core", "resp", "shard", "kv", "netcfg"];
+    &["spsc-ring", "timeconv", "exec", "pci", "dma-pool", "virtio-core", "resp", "shard", "kv", "netcfg", "steer"];
 
 /// The kernel's target triple.
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
@@ -86,9 +86,10 @@ enum Stage {
     QemuTestsXapic,
     HarnessSelftest,
     E2e,
+    E2eTap,
 }
 
-const CI_STAGES: [Stage; 13] = [
+const CI_STAGES: [Stage; 14] = [
     Stage::Fmt,
     Stage::Clippy,
     Stage::HostTests,
@@ -102,6 +103,7 @@ const CI_STAGES: [Stage; 13] = [
     Stage::QemuTestsXapic,
     Stage::HarnessSelftest,
     Stage::E2e,
+    Stage::E2eTap,
 ];
 
 const CHECK_STAGES: [Stage; 4] = [Stage::Fmt, Stage::Clippy, Stage::HostTests, Stage::QemuTests];
@@ -122,6 +124,7 @@ impl Stage {
             Stage::QemuTestsXapic => "qemu-tests-xapic",
             Stage::HarnessSelftest => "harness-selftest",
             Stage::E2e => "e2e",
+            Stage::E2eTap => "e2e-tap",
         }
     }
 
@@ -526,7 +529,7 @@ pub fn check_gate(filter: Option<&str>, timeout: Duration, jobs: usize) -> bool 
 fn kernel_stages(board: &Board, timeout: Duration, vm_slots: usize) {
     let builds_start = Instant::now();
     let Some(log) = stage_log(board, Stage::KernelBuilds) else {
-        for stage in CI_STAGES.iter().filter(|s| s.qemu().is_some() || **s == Stage::E2e) {
+        for stage in CI_STAGES.iter().filter(|s| s.qemu().is_some() || matches!(s, Stage::E2e | Stage::E2eTap)) {
             board.record(*stage, Err("no kernel-builds log".to_owned()), Duration::ZERO);
         }
         return;
@@ -573,15 +576,21 @@ fn kernel_stages(board: &Board, timeout: Duration, vm_slots: usize) {
     }
     jobs.sort_by_key(|(_, job)| !job.test.lib_unit_tests);
     let (owners, jobs): (Vec<usize>, Vec<Job>) = jobs.into_iter().unzip();
-    // `e2e` next to the pool; its block is printed when it ends.
+    // `e2e` and `e2e-tap` next to the pool; their blocks are printed when they end.
+    let tap_image = e2e_images.as_ref().ok().and_then(|images| images.iter().find(|(p, _)| *p == Profile::Release));
+    let tap_image = tap_image.map(|(_, image)| image.clone()).ok_or_else(|| "no release image".to_owned());
     let e2e = thread::scope(|s| {
         let e2e = s.spawn(|| e2e_stage(board, e2e_images, timeout));
+        let tap = s.spawn(|| e2e_tap_stage(board, tap_image, timeout));
         let finished = run_pool(&jobs, &owners, &qemu_stages, timeout, vm_slots);
-        (finished, e2e.join())
+        (finished, e2e.join(), tap.join())
     });
-    let (finished, e2e) = e2e;
+    let (finished, e2e, tap) = e2e;
     if e2e.is_err() {
         board.record(Stage::E2e, Err("the e2e thread panicked".to_owned()), Duration::ZERO);
+    }
+    if tap.is_err() {
+        board.record(Stage::E2eTap, Err("the e2e-tap thread panicked".to_owned()), Duration::ZERO);
     }
 
     let mut per_stage: Vec<Vec<qemu_test::Finished>> = qemu_stages.iter().map(|_| Vec::new()).collect();
@@ -621,6 +630,34 @@ fn e2e_stage(board: &Board, images: std::result::Result<Vec<(Profile, PathBuf)>,
         Ok(())
     });
     finish_captured(board, Stage::E2e, &log, result, start.elapsed(), &brief);
+}
+
+/// The `e2e-tap` stage (`cargo xtask e2e --net tap`) on the release image: skipped, with the reason, when the host tap
+/// is missing or held by another VM (one VM at a time on it; `e2e_tap::claim`). A skip shows in the summary.
+fn e2e_tap_stage(board: &Board, image: std::result::Result<PathBuf, String>, timeout: Duration) {
+    // Claimed once and held through the boot (and its retries): no other run can take the tap in between.
+    let lease = match crate::e2e_tap::claim() {
+        Ok(lease) => lease,
+        Err(reason) => {
+            board.skip(Stage::E2eTap, format!("tap unavailable: {reason}"));
+            return;
+        }
+    };
+    let Some(log) = stage_log(board, Stage::E2eTap) else { return };
+    let start = Instant::now();
+    let mut brief = String::new();
+    let result = guarded(|| {
+        let image = image.map_err(|e| format!("no image: {e}"))?;
+        let tagged = e2e::Tagged::new(&log, "tap, release");
+        let n = crate::e2e_tap::run_image(&image, timeout, &tagged, Some(lease)).map_err(|e| e.to_string())?;
+        // Confirms the checks ran, not only that nothing failed.
+        if n.connections == 0 || n.serving_cores < 2 {
+            return Err(format!("the checks did not run as expected: {n:?}"));
+        }
+        brief = format!("  {}\n", crate::e2e_tap::summary(&n));
+        Ok(())
+    });
+    finish_captured(board, Stage::E2eTap, &log, result, start.elapsed(), &brief);
 }
 
 /// One line per image for a passing `e2e` stage.
@@ -1060,6 +1097,7 @@ mod tests {
                 "qemu-tests-xapic",
                 "harness-selftest",
                 "e2e",
+                "e2e-tap",
             ]
         );
         let check: Vec<&str> = CHECK_STAGES.iter().map(|s| s.name()).collect();
@@ -1098,6 +1136,7 @@ mod tests {
             assert_eq!(e2e::build_options(p), BuildOptions { profile: p, features: None });
         }
         assert!(Stage::E2e.qemu().is_none(), "e2e is not a QEMU test stage (no test executables)");
+        assert!(Stage::E2eTap.qemu().is_none(), "e2e-tap is not a QEMU test stage (no test executables)");
         let n = e2e::Numbers {
             rtt_median: Duration::from_micros(95),
             rtt_p99: Duration::from_micros(240),

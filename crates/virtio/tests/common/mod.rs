@@ -127,6 +127,13 @@ impl FakeDevice {
         out
     }
 
+    /// Descriptor `id` as the driver wrote it (to follow a chain's `next`).
+    pub fn desc(&self, id: u16) -> Desc {
+        assert!(id < self.size, "descriptor {id} of a {}-entry queue", self.size);
+        // SAFETY: descriptor `id < size`, 16 bytes each, inside the descriptor table.
+        unsafe { self.desc.add(16 * usize::from(id)).cast::<Desc>().read_volatile() }
+    }
+
     /// Writes used element `elem` (id, len) at the current used position without publishing it.
     pub fn write_used(&mut self, offset: u16, id: u32, len: u32) {
         let pos = usize::from(self.used_idx.wrapping_add(offset) % self.size);

@@ -4,6 +4,7 @@ mod bench;
 mod changes;
 mod ci;
 mod e2e;
+mod e2e_tap;
 mod frames;
 mod image;
 mod output;
@@ -31,7 +32,8 @@ commands:
               is printed whole when it ends), report pass/fail per executable
   e2e         build the release image, boot it with a host port forwarded to the guest's TCP echo server (port 7),
               and test it from the host: echoes small and 1 MiB, concurrent connections, a client that closes
-              mid-stream, reconnects; logs round-trip times and throughput
+              mid-stream, reconnects; logs round-trip times and throughput. With `--net tap`: the release image on
+              the host tap with a queue pair per core: connections spread over the cores, flows that change queue
   bench       build the release image, boot it with the Redis server forwarded to a free host port, fill the keys and
               run redis-benchmark over a fixed matrix (PING_MBULK, SET, GET; 1, 8, 12 clients; pipeline 1 and 16);
               writes target/bench/latest.json, prints a table, compares with bench/baseline.json (throughput -10%,
@@ -59,7 +61,7 @@ options:
   --no-x2apic         run, qemu-test: hide x2APIC from the guest CPU (the kernel then uses xAPIC MMIO)
   --full              ci: run loom and miri for every crate (default: only for the crates under crates/ with
                       uncommitted changes, or all when the toolchain, lockfile, workspace manifest or ci code changed)
-  --net user|tap      run, bench: the guest's network (default user): `user` is QEMU's user network (slirp; the host
+  --net user|tap      run, bench, e2e: the guest's network (default user): `user` is QEMU's user network (slirp; the host
                       reaches the guest through forwarded ports); `tap` is the host tap device sifr0 (create it once
                       per host boot with `sudo scripts/tap-setup.sh`): the guest is 10.0.3.2, the host 10.0.3.1, no
                       forwards (`run --net tap`, then `redis-cli -h 10.0.3.2`); one VM at a time
@@ -100,7 +102,7 @@ enum Command {
     Test,
     QemuTest(BuildOptions, QemuOptions, Option<String>, Duration),
     Check(Option<String>, Duration),
-    E2e(Duration),
+    E2e(Duration, Net),
     Bench(bench::BenchOptions),
     Ci(Duration, bool),
     Help,
@@ -138,7 +140,12 @@ fn execute(command: Command) -> Result<ExitCode> {
             let workers = sched::vm_slots(sched::jobs()?, 0);
             Ok(exit_code(qemu_test::run(&opts, qemu_opts, filter.as_deref(), timeout, workers)?.passed()))
         }
-        Command::E2e(timeout) => {
+        Command::E2e(timeout, Net::Tap) => {
+            let n = e2e_tap::run(timeout, &output::Log::Terminal)?;
+            println!("e2e (tap): ok: {}", e2e_tap::summary(&n));
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::E2e(timeout, Net::User) => {
             for (profile, n) in e2e::run(timeout, &output::Log::Terminal)? {
                 println!("e2e ({}): ok: {}", e2e::profile_name(profile), e2e::summary(&n));
             }
@@ -255,7 +262,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
         ),
         "check" => (Command::Check(filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout", "--filter"]),
         "ci" => (Command::Ci(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT), full), &["--timeout", "--full"]),
-        "e2e" => (Command::E2e(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout"]),
+        "e2e" => (Command::E2e(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT), qemu_opts.net), &["--timeout", "--net"]),
         "bench" => (
             Command::Bench(bench::BenchOptions {
                 boot_timeout: timeout.unwrap_or(DEFAULT_TEST_TIMEOUT),
@@ -311,8 +318,9 @@ mod tests {
         assert_eq!(parse("ci").unwrap(), Command::Ci(DEFAULT_TEST_TIMEOUT, false));
         assert_eq!(parse("ci --full").unwrap(), Command::Ci(DEFAULT_TEST_TIMEOUT, true));
         assert!(parse("check --full").unwrap_err().contains("`--full` does not apply to `check`"));
-        assert_eq!(parse("e2e").unwrap(), Command::E2e(DEFAULT_TEST_TIMEOUT));
-        assert_eq!(parse("e2e --timeout 30").unwrap(), Command::E2e(Duration::from_secs(30)));
+        assert_eq!(parse("e2e").unwrap(), Command::E2e(DEFAULT_TEST_TIMEOUT, Net::User));
+        assert_eq!(parse("e2e --timeout 30").unwrap(), Command::E2e(Duration::from_secs(30), Net::User));
+        assert_eq!(parse("e2e --net tap").unwrap(), Command::E2e(DEFAULT_TEST_TIMEOUT, Net::Tap));
         assert!(parse("e2e --release").unwrap_err().contains("`--release` does not apply to `e2e`"));
         assert_eq!(parse("--help").unwrap(), Command::Help);
         let bench = bench::BenchOptions {
@@ -390,8 +398,8 @@ mod tests {
         assert!(parse("run --net bridge").unwrap_err().contains("got `bridge`"));
         assert!(parse("run --net tap --redis 6380").unwrap_err().contains("reach the guest directly at 10.0.3.2"));
         assert!(parse("run --hostfwd 5555 --net tap").unwrap_err().contains("with `--net tap`"));
-        // The kernel tests and e2e run on the user network (their addresses are slirp's).
-        for command in ["qemu-test", "e2e", "check", "ci", "build"] {
+        // The kernel tests run on the user network (their addresses are slirp's); `ci` runs the tap stage itself.
+        for command in ["qemu-test", "check", "ci", "build"] {
             let e = parse(&format!("{command} --net tap")).unwrap_err();
             assert!(e.contains(&format!("`--net` does not apply to `{command}`")), "{e}");
         }

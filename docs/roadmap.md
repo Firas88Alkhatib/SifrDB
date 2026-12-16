@@ -40,9 +40,10 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 - [x] **4.5 In-memory KV + commands**: [notes](history.md#45-in-memory-kv--commands)
 - [x] **4.6 Benchmark setup**: [notes](history.md#46-benchmark-setup)
 - [x] **4.3a Tap networking, single queue**: [notes](history.md#43a-tap-networking-single-queue)
-- [ ] **4.3b Multiqueue**: one virtio-net queue pair, smoltcp instance and server set per core on the same IP; tun
-  automq steering with vhost (no RSS), misdirected frames forwarded to the owning core over the mesh. Tests:
-  connections land on several cores; a flow that moves queues keeps working.
+- [x] **4.3b Multiqueue**: [notes](history.md#43b-multiqueue)
+- [ ] **4.3c Adaptive idle**: idle cores stop busy-polling: spin briefly after the last work, then enable the RX
+  queue's interrupt (MSI-X) and `hlt`; polled again on wake. Needs an ADR next to 0003 (interrupts only while idle).
+  Tests: no lost wake-up, wake latency, throughput over tap back above single queue; re-baseline.
 
 ## M5 NVMe
 

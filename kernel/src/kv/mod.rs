@@ -1,13 +1,13 @@
 //! The key-value service (roadmap 4.5, ADR 0005): one [`kv::Store`](kvstore::Store) per core, owning a slice of the
-//! keyspace, and the Redis server ([`server`]) that receives every request on the boot CPU (it alone has the NIC until
-//! 4.3) and runs each command on the owner of its key.
+//! keyspace, and the Redis server ([`server`]) that receives requests on every serving core (each with its own
+//! virtio-net queue pair, roadmap 4.3b) and runs each command on the owner of its key.
 //!
 //! # Ownership
 //!
 //! A key's owner is `shard::owner(hash, cpu_count())`, `hash` being the boot's key hash ([`hasher`], seeded once per
 //! boot from RDRAND, the same on every core). Only the owner touches its store, its table and its values' memory:
-//! values are allocated, mutated and freed on their owner only. The requester (the boot CPU) hashes the key once and
-//! sends the hash along, so the owner does not hash again.
+//! values are allocated, mutated and freed on their owner only. The requester (the core whose server received the
+//! request) hashes the key once and sends the hash along, so the owner does not hash again.
 //!
 //! # A command on another core
 //!

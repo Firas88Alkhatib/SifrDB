@@ -1,6 +1,7 @@
 //! Hardware-independent virtio logic for SifrDB's polled drivers (roadmap 4.1, ADR 0003): the modern virtio-pci
 //! common configuration and the device initialization steps ([`transport`]), split virtqueues of single-descriptor
-//! buffers ([`queue`]), and virtio-net's header, feature bits and device configuration ([`net`]).
+//! buffers ([`queue`]), a control queue with one two-descriptor command in flight ([`ctrl`]), and virtio-net's
+//! header, feature bits, device configuration, queue indices and control commands ([`net`]).
 //!
 //! The kernel supplies the register access (a [`transport::CommonCfg`] over an uncached BAR mapping) and the DMA
 //! memory (a zeroed block per queue); everything here is host-tested against fakes: a common configuration that
@@ -15,6 +16,7 @@
 
 #![no_std]
 
+pub mod ctrl;
 pub mod net;
 pub mod queue;
 pub mod transport;

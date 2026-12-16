@@ -360,7 +360,7 @@ fn prepare(dir: &Path, sha: &str) -> Result<()> {
     let seed = SeedServer::start()?;
     let log = serial_log("redis-guest-prepare")?;
     let smbios = format!("type=1,serial=ds=nocloud-net;s=http://{HOST_FROM_GUEST}:{}/", seed.port);
-    let cmd = guest_command(&part, false, &qemu::netdev(None, None), Some(&smbios), &log)?;
+    let cmd = guest_command(&part, false, (&qemu::netdev(None, None), USER_DEVICE), Some(&smbios), &log)?;
     println!(
         "bench: preparing the Redis guest (boot, apt-get install redis-server, power off; ~2 min on KVM, at most {} \
          min); serial log: {}",
@@ -418,9 +418,18 @@ fn serial_log(name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The NIC on the user network (as SifrDB's, `qemu::qemu_args`).
+const USER_DEVICE: &str = "virtio-net-pci,netdev=n0,disable-legacy=on";
+
 /// The guest's QEMU command: SifrDB's VM shape (CPUs, memory, machine, accelerator and `-cpu`, NIC model), with the
 /// disk on virtio-blk (`snapshot`: writes discarded) and the serial console in `log`.
-fn guest_command(disk: &Path, snapshot: bool, netdev: &str, smbios: Option<&str>, log: &Path) -> Result<Command> {
+fn guest_command(
+    disk: &Path,
+    snapshot: bool,
+    (netdev, device): (&str, &str),
+    smbios: Option<&str>,
+    log: &Path,
+) -> Result<Command> {
     let (accel, cpu) = qemu::accel_and_cpu(QemuOptions::default())?;
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.args(["-machine", "q35", "-m", qemu::VM_MEM, "-smp", &qemu::VM_SMP.to_string()])
@@ -430,7 +439,7 @@ fn guest_command(disk: &Path, snapshot: bool, netdev: &str, smbios: Option<&str>
         .arg(format!("file:{}", log.display()))
         .arg("-drive")
         .arg(format!("if=virtio,format=qcow2,snapshot={},file={}", if snapshot { "on" } else { "off" }, disk.display()))
-        .args(["-netdev", netdev, "-device", "virtio-net-pci,netdev=n0,disable-legacy=on"]);
+        .args(["-netdev", netdev, "-device", device]);
     if let Some(smbios) = smbios {
         cmd.args(["-smbios", smbios]);
     }
@@ -465,17 +474,23 @@ pub fn boot(net: Net, boot_timeout: Duration, lifetime: Duration) -> Result<Gues
     let log = serial_log("redis-guest")?;
     for attempt in 1..=PORT_ATTEMPTS {
         let _ = fs::remove_file(&log);
-        let (netdev, addr, tap) = match net {
+        let (netdev, device, addr, tap) = match net {
             Net::User => {
                 let port = e2e::free_port()?;
-                (qemu::netdev(None, Some(port)), SocketAddr::from((Ipv4Addr::LOCALHOST, port)), None)
+                (
+                    qemu::netdev(None, Some(port)),
+                    USER_DEVICE.to_owned(),
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                    None,
+                )
             }
+            // The same multiqueue NIC as SifrDB's (Linux's virtio-net uses one queue pair per vCPU).
             Net::Tap => {
                 let tap = qemu::claim_tap()?;
-                (qemu::tap_netdev(qemu::vhost_usable()), crate::bench::tap_redis_addr(), Some(tap))
+                (qemu::tap_netdev(qemu::vhost_usable()), qemu::tap_device(), crate::bench::tap_redis_addr(), Some(tap))
             }
         };
-        let cmd = guest_command(&disk, true, &netdev, None, &log)?;
+        let cmd = guest_command(&disk, true, (&netdev, &device), None, &log)?;
         let mut service = qemu::spawn_command(&cmd, lifetime)?;
         let deadline = Instant::now() + boot_timeout;
         loop {

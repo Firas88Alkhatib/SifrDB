@@ -166,6 +166,61 @@ fn features_are_exactly_version_1_mac_and_status_and_the_device_is_running() {
     assert_eq!(net.link_up(), Some(Ok(true)), "link down");
 }
 
+/// Asking for a pair per core on the test VM's NIC (QEMU's default `mq=off`: `CTRL_VQ` offered, `MQ` not) gives one
+/// pair and the single-queue feature set: the control queue alone is not taken, and no control command is sent.
+#[test_case]
+fn several_pairs_wanted_without_mq_offered_gives_one_pair_and_the_same_features() {
+    let net = super::init_multi(cpu_count() as u16).expect("init_multi");
+    assert_eq!(net.features(), feature::VERSION_1 | net_feature::MAC | net_feature::STATUS);
+    assert_eq!(net.features() & (net_feature::CTRL_VQ | net_feature::MQ), 0);
+    assert_eq!((net.pairs(), net.max_pairs(), net.mq_status()), (1, 1, super::MqStatus::NotUsed));
+    let running = status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK;
+    assert_eq!(net.device_status(), running);
+}
+
+/// A pair taken out comes back only once and only to its slot; pairs past the active ones do not exist; the device's
+/// pair 0 accessor works again once the pair is back, and a device dropped with every pair back frees its buffers.
+#[test_case]
+fn pairs_are_taken_once_and_given_back_once() {
+    let base = packets_in_use();
+    let mut net = up();
+    assert_eq!(net.pairs_out(), 0);
+    assert!(net.take_pair(1).is_none(), "a pair past the active ones");
+    let pair = net.take_pair(0).expect("pair 0");
+    assert_eq!(pair.index(), 0);
+    assert_eq!(pair.rx_posted(), usize::from(QUEUE_SIZE), "pair 0's receive buffers were not posted at init");
+    assert!(net.take_pair(0).is_none(), "pair 0 taken twice");
+    assert_eq!(net.pairs_out(), 1);
+    assert!(net.return_pair(pair).is_ok());
+    assert_eq!(net.pairs_out(), 0);
+    let again = net.take_pair(0).expect("pair 0 again");
+    net.return_pair(again).map_err(|_| ()).expect("returned twice");
+    assert_eq!(net.queues().index(), 0);
+    drop(net);
+    assert_eq!(packets_in_use(), base, "a device with every pair back did not free its receive buffers");
+}
+
+/// A frame given up with `into_raw` comes back whole with `from_raw`; a length that does not fit its buffer is refused
+/// and the buffer freed; `copy_of` refuses frames above the MTU.
+#[test_case]
+fn received_frames_travel_as_raw_ids_and_copies_respect_the_mtu() {
+    let base = packets_in_use();
+    let frame = RxFrame::copy_of(&[7; 100]).expect("copy_of");
+    assert_eq!((frame.len(), frame.frame()), (100, &[7u8; 100][..]));
+    let (id, len) = frame.into_raw();
+    assert_eq!(packets_in_use(), base + 1);
+    // SAFETY: given up just above; rebuilt once.
+    let back = unsafe { RxFrame::from_raw(id, len) }.expect("a valid length");
+    assert_eq!(back.frame(), &[7u8; 100][..]);
+    let (id, _) = back.into_raw();
+    // SAFETY: as above; the length is one past what the buffer holds after the header.
+    assert!(unsafe { RxFrame::from_raw(id, 2048 - NET_HDR_LEN + 1) }.is_none());
+    assert_eq!(packets_in_use(), base, "a refused rebuild kept its buffer");
+    assert!(matches!(RxFrame::copy_of(&[0; MAX_FRAME + 1]), Err(NetError::FrameTooLong(n)) if n == MAX_FRAME + 1));
+    assert_eq!(RxFrame::copy_of(&[1; MAX_FRAME]).map(|f| f.len()), Ok(MAX_FRAME));
+    assert_eq!(packets_in_use(), base);
+}
+
 #[test_case]
 fn queues_have_the_requested_size_and_the_receive_ring_starts_full() {
     let mut net = up();
@@ -441,10 +496,14 @@ fn measure_transmit_and_receive_cost() {
 
 /// Polls `reclaim_tx` until every transmit buffer is back (deadline).
 fn drain_tx(net: &mut VirtioNet) {
+    drain_pair_tx(net.queues());
+}
+
+fn drain_pair_tx(q: &mut QueuePair) {
     let deadline = time::now() + REPLY_TIMEOUT;
-    while net.queues().tx_in_flight() > 0 {
-        net.queues().reclaim_tx().expect("reclaim failed");
-        assert!(time::now() < deadline, "{} transmit buffers never completed", net.queues().tx_in_flight());
+    while q.tx_in_flight() > 0 {
+        q.reclaim_tx().expect("reclaim failed");
+        assert!(time::now() < deadline, "{} transmit buffers never completed", q.tx_in_flight());
         core::hint::spin_loop();
     }
 }
@@ -714,9 +773,8 @@ fn tx_free_reports_room_after_taking_back_completions() {
 /// published, as in `a_used_ring_protocol_violation_breaks_the_pair_until_reinit`). The next transmit-side operation
 /// that takes back completions (`reclaim_tx`, `flush`, a `tx_free` with no free descriptor) fails with
 /// `Device(IndexOverrun)`; nothing is reported before that.
-pub(crate) fn inject_tx_used_overrun(net: &mut VirtioNet) {
-    drain_tx(net);
-    let q = net.queues();
+pub(crate) fn inject_tx_used_overrun(q: &mut QueuePair) {
+    drain_pair_tx(q);
     let layout = RingLayout::new(q.tx.ring.size()).unwrap();
     let used_idx = q.tx.mem.ptr_at::<u16>(layout.used_offset() + 2).unwrap();
     // SAFETY: `used.idx` of the transmit ring, an aligned u16 inside its region; the device does not write it while
@@ -724,4 +782,96 @@ pub(crate) fn inject_tx_used_overrun(net: &mut VirtioNet) {
     let used_idx = unsafe { AtomicU16::from_ptr(used_idx) };
     let idx = used_idx.load(Ordering::Acquire);
     used_idx.store(idx.wrapping_add(1), Ordering::Release);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Hardening (test-engineer, roadmap 4.3b)
+
+/// A device dropped while a core still holds a pair (module docs): the device is reset and bus mastering cleared, but
+/// the pair's lent buffers are **not** freed (no memory the device was given is freed while the pair lives); the stale
+/// pair keeps working on the reset device (receives nothing, its send is never completed, no fault); the claim is
+/// released, and the next device refuses the stale pair (another instance).
+///
+/// Permanent state: the stale pair's two ring regions leak (a few pages of the frame allocator); its packet buffers are
+/// given back by the test once the device is reset (`release_stale_pair_buffers`), so the pools are whole again (the
+/// DMA exhaustion test counts them absolutely).
+#[test_case]
+fn a_device_dropped_with_a_pair_out_resets_and_leaves_the_pair_s_memory_alone() {
+    let base = packets_in_use();
+    let mut net = up();
+    let pci = net.pci();
+    let mut pair = net.take_pair(0).expect("pair 0");
+    let stale_instance = pair.instance;
+    assert_eq!(net.pairs_out(), 1);
+    drop(net);
+    let (bar, cap) = map_structure(pci, virtio_cfg::COMMON, transport::common::LEN).unwrap();
+    assert_eq!(bar.read_u8(u64::from(cap.offset) + u64::from(transport::common::DEVICE_STATUS)), 0, "not reset");
+    assert_eq!(pci.command() & pci_crate::command::BUS_MASTER, 0, "bus mastering left on");
+    assert_eq!(
+        packets_in_use(),
+        base + usize::from(QUEUE_SIZE),
+        "buffers lent by a pair still out were freed (or more taken)"
+    );
+    // Frames that arrived before the reset may still be taken; after it nothing more comes and nothing faults.
+    while let Some(frame) = pair.receive().expect("a stale pair faulted") {
+        drop(frame);
+    }
+    let settle = time::now() + Duration::from_millis(50);
+    while time::now() < settle {
+        assert!(pair.receive().expect("a stale pair faulted").is_none(), "a reset device delivered a frame");
+    }
+    let mut tx = TxFrame::new(ARP_LEN).expect("no transmit buffer");
+    arp_request(tx.frame_mut(), [0x52, 0x54, 0, 0x12, 0x34, 0x56], GATEWAY_IP);
+    pair.send(tx).map_err(|e| e.error).expect("send on a stale pair");
+    pair.flush().expect("flush on a stale pair");
+    let settle = time::now() + Duration::from_millis(50);
+    while time::now() < settle {
+        assert_eq!(pair.reclaim_tx(), Ok(0), "a reset device completed a send");
+    }
+    assert_eq!(pair.tx_in_flight(), 1);
+    assert_eq!(packets_in_use(), base + usize::from(QUEUE_SIZE) + 1);
+    // The claim is free again; the new instance refuses the stale pair and works.
+    let mut net = up();
+    assert_ne!(net.instance, stale_instance);
+    // Refused even into an empty slot (pair 0 of the new instance out): the instance check, not a full slot.
+    let own = net.take_pair(0).expect("pair 0 of the new device");
+    let mut pair = net.return_pair(pair).expect_err("a pair of a dropped device was taken back");
+    assert_eq!(net.pairs_out(), 1);
+    net.return_pair(own).map_err(|_| ()).expect("the new device's own pair 0 refused");
+    assert_eq!(net.pairs_out(), 0);
+    send_arp_request(&mut net);
+    net.queues().flush().unwrap();
+    assert_eq!(wait_for_replies(&mut net, 1).0, 1, "no reply from the new device");
+    drop(net);
+    assert_eq!(packets_in_use(), base + usize::from(QUEUE_SIZE) + 1, "the stale pair's buffers came back on their own");
+    // SAFETY: the pair's device was reset (dropped above), and its rings were never given to the new instance.
+    unsafe { release_stale_pair_buffers(&mut pair) };
+    assert_eq!(packets_in_use(), base);
+}
+
+/// Test helper: gives every buffer `pair` still has lent (receive and transmit) back to its pool, leaving the pair with
+/// nothing outstanding (its rings stay leaked when it is dropped). For tests that leave a pair stale on purpose.
+///
+/// # Safety
+///
+/// The pair's device was reset (its `VirtioNet` dropped) and no device was given this pair's rings since.
+pub(crate) unsafe fn release_stale_pair_buffers(pair: &mut QueuePair) {
+    for ring in [&mut pair.rx.ring, &mut pair.tx.ring] {
+        ring.drain_outstanding(|token| {
+            // SAFETY: an outstanding token is a `BufId` the driver lent with `into_raw` and has not rebuilt; the device
+            // was reset (the caller's contract), so nothing accesses the buffer any more.
+            drop(unsafe { crate::dma::DmaBuf::from_raw(super::token_to_id(token)) });
+        });
+    }
+}
+
+/// `take_pair` refuses indices at and past the active pairs (the device has one on slirp), up to `u16::MAX`.
+#[test_case]
+fn take_pair_refuses_every_index_past_the_active_pairs() {
+    let mut net = up();
+    assert_eq!(net.pairs(), 1);
+    for index in [1, 2, super::MAX_PAIRS - 1, super::MAX_PAIRS, u16::MAX] {
+        assert!(net.take_pair(index).is_none(), "pair {index}");
+    }
+    assert_eq!(net.pairs_out(), 0);
 }

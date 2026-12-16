@@ -100,6 +100,11 @@ harness = false
 name = "net_config_oversize"
 harness = false
 
+# virtio-net's control queue on a real device: xtask gives this binary alone a `mq=on` device (roadmap 4.3b).
+[[test]]
+name = "virtio_net_mq"
+harness = false
+
 [dependencies]
 bootloader_api = "0.11.17"
 spin = "0.12.3"
@@ -125,6 +130,8 @@ dma-pool = { path = "../crates/pool" }
 virtio-core = { path = "../crates/virtio" }
 # The guest IPv4 configuration parser (roadmap 4.3a): the fw_cfg `opt/sifrdb/net` text.
 netcfg = { path = "../crates/netcfg" }
+# Receive steering (roadmap 4.3b): which core owns a received frame, the per-core queue of forwarded frames.
+steer = { path = "../crates/steer" }
 # Key-value logic (roadmap 4.5): the key hash, key-to-core routing and command table (`shard`); the per-core string
 # store with lendable values (`kv`, renamed so it doesn't clash with the kernel's own `kv` module); the RESP parser and
 # encoder.

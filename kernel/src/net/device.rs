@@ -11,11 +11,18 @@
 //! dropped. `receive` returns `None` unless a descriptor is free (smoltcp may answer the frame with the transmit token
 //! it gets alongside).
 //!
+//! Receive steering (roadmap 4.3b, `steer` crate): with several serving cores (one queue pair each, the same address),
+//! `receive` first hands smoltcp the frames other cores forwarded here (this core's `forward::Inbox`), then takes its
+//! own queue's frames and sends each to the core that owns its flow (`forward::forward`, zero copy) unless that is
+//! this core, at most [`FORWARD_BUDGET`] per pass; ARP replies are delivered here and copied to every other core.
+//! With one serving core nothing is looked at.
+//!
 //! Capabilities: Ethernet, MTU 1514 (the frame without FCS, smoltcp's convention), checksums computed and checked in
 //! software (`Both`: no `CSUM`/`GUEST_CSUM` negotiated), `max_burst_size` `None`: the receive ring holds 256 posted
 //! buffers, more than the 45 full segments of a 64 KiB window, so smoltcp need not clamp its advertised window.
 
 use alloc::boxed::Box;
+use core::mem::ManuallyDrop;
 
 use smoltcp::{
     phy::{self, Device, DeviceCapabilities, Medium},
@@ -23,6 +30,9 @@ use smoltcp::{
 };
 use virtio_core::net::MAX_FRAME;
 
+use steer::Route;
+
+use super::forward::{self, Inbox};
 use crate::{
     drivers::virtio_net::{NetError, QueuePair, RxFrame, TxFrame, VirtioNet},
     memory::dma::DmaError,
@@ -30,12 +40,21 @@ use crate::{
 
 /// Ethernet frame size smoltcp may build or receive (header included, no FCS).
 pub const MTU: usize = MAX_FRAME;
+/// Most frames one pass forwards to other cores (the reactor's other inputs wait at most this long; the rest stay in
+/// the queue for the next pass).
+pub const FORWARD_BUDGET: usize = super::RX_BUDGET;
 
 /// Counters of the adapter (its owner core only).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PhyStats {
-    /// Frames handed to smoltcp.
+    /// Frames handed to smoltcp (from this core's queue or forwarded here).
     pub rx_frames: u64,
+    /// Of those, frames other cores forwarded here (receive steering).
+    pub rx_forwarded_in: u64,
+    /// TCP frames from this core's queue sent to the core owning their flow (ARP copies not included).
+    pub rx_steered_out: u64,
+    /// Copies of ARP replies sent to the other serving cores.
+    pub rx_copies_out: u64,
     /// `receive` found a frame waiting but no free transmit descriptor, and left the frame for a later pass.
     pub rx_held: u64,
     /// Frames queued for the device.
@@ -58,9 +77,20 @@ pub enum Dir {
     Tx,
 }
 
-/// A virtio-net device driven by smoltcp. Owns the device: dropping it resets the device (`VirtioNet`'s drop).
+/// A virtio-net queue pair driven by smoltcp. The adapter that brought the device up owns it too: dropping it gives the
+/// pair back and resets the device (`VirtioNet`'s drop).
 pub struct NetDevice {
-    net: VirtioNet,
+    pair: ManuallyDrop<QueuePair>,
+    /// The device, if this adapter owns it (`new`); `None` for a pair another core's device lent (`with_pair`).
+    net: Option<VirtioNet>,
+    mac: [u8; 6],
+    /// Receive steering: this core's index among the serving cores (its pair's index), and how many serve.
+    me: usize,
+    cores: usize,
+    /// This core's inbox of forwarded frames, if this device registered it (the first device on the core does).
+    inbox: Option<*mut Inbox>,
+    /// Frames forwarded in this pass (`FORWARD_BUDGET`; reset by `flush`).
+    forwarded: usize,
     stats: PhyStats,
     /// Frames queued since the last `flush`.
     unflushed: usize,
@@ -77,9 +107,33 @@ pub struct NetDevice {
 }
 
 impl NetDevice {
-    pub fn new(net: VirtioNet) -> NetDevice {
+    /// The adapter over `net`'s pair 0, owning the device; steering over `net.pairs()` cores.
+    ///
+    /// # Panics
+    ///
+    /// If pair 0 was taken out of `net`.
+    pub fn new(mut net: VirtioNet) -> NetDevice {
+        let pair = net.take_pair(0).expect("net: the device's queue pair 0 was taken out");
+        let (mac, cores) = (net.mac(), usize::from(net.pairs()));
+        NetDevice::build(pair, mac, cores, Some(net))
+    }
+
+    /// The adapter over a pair another core's device lent (`VirtioNet::take_pair`), with that device's MAC, steering
+    /// over `cores` serving cores (pair `i` on core `i`). Dropping it leaks the pair's rings and buffers (the device
+    /// lives elsewhere; module docs of `virtio_net`).
+    pub fn with_pair(pair: QueuePair, mac: [u8; 6], cores: usize) -> NetDevice {
+        NetDevice::build(pair, mac, cores, None)
+    }
+
+    fn build(pair: QueuePair, mac: [u8; 6], cores: usize, net: Option<VirtioNet>) -> NetDevice {
         NetDevice {
+            me: usize::from(pair.index()),
+            pair: ManuallyDrop::new(pair),
             net,
+            mac,
+            cores: cores.max(1),
+            inbox: Inbox::register(),
+            forwarded: 0,
             stats: PhyStats::default(),
             unflushed: 0,
             error: None,
@@ -92,12 +146,36 @@ impl NetDevice {
     }
 
     pub fn mac(&self) -> [u8; 6] {
-        self.net.mac()
+        self.mac
     }
 
-    /// The device (configuration, its own counters).
-    pub fn virtio(&mut self) -> &mut VirtioNet {
-        &mut self.net
+    /// The device, if this adapter owns it (configuration, its own counters).
+    pub fn virtio(&mut self) -> Option<&mut VirtioNet> {
+        self.net.as_mut()
+    }
+
+    /// The queue pair.
+    #[inline]
+    pub fn queues(&mut self) -> &mut QueuePair {
+        &mut self.pair
+    }
+
+    /// (this core's index, serving cores) for receive steering.
+    pub fn steering(&self) -> (usize, usize) {
+        (self.me, self.cores)
+    }
+
+    /// Test hook: steer as core `me` of `cores` (a single-queue device then forwards what other cores own).
+    #[cfg(test)]
+    pub(crate) fn set_steering(&mut self, me: usize, cores: usize) {
+        self.me = me;
+        self.cores = cores.max(1);
+    }
+
+    /// Frames waiting in this core's inbox, if this device has it (tests, diagnostics).
+    pub fn forwarded_waiting(&self) -> Option<usize> {
+        // SAFETY: registered by this device on this core, valid until its drop; shared access only (`forward`).
+        self.inbox.map(|inbox| unsafe { &*inbox }.len())
     }
 
     pub fn stats(&self) -> PhyStats {
@@ -107,11 +185,6 @@ impl NetDevice {
     /// The device fault that stopped the adapter (`Device`, then `Broken`), if any: drop the stack and start again.
     pub fn error(&self) -> Option<NetError> {
         self.error
-    }
-
-    #[inline]
-    fn queues(&mut self) -> &mut QueuePair {
-        self.net.queues()
     }
 
     /// Notes a queue pair error (the first one is kept).
@@ -139,6 +212,7 @@ impl NetDevice {
     /// completed transmit buffers to the pool. Called once at the end of every stack pass.
     #[inline]
     pub fn flush(&mut self) {
+        self.forwarded = 0;
         if self.unflushed == 0 {
             return;
         }
@@ -222,6 +296,89 @@ pub(super) fn arp_reply_from(f: &[u8], target: [u8; 4], mac: [u8; 6]) -> Option<
     (f[28..32] == target && f[32..38] == mac).then(|| f[22..28].try_into().unwrap_or([0; 6]))
 }
 
+impl NetDevice {
+    /// The next frame for this core's smoltcp: one forwarded here first, else one from this core's queue that this
+    /// core owns (module docs); misdirected ones go to their owner on the way.
+    #[inline]
+    fn next_frame(&mut self) -> Option<RxFrame> {
+        if let Some(inbox) = self.inbox {
+            // SAFETY: registered by this device on this core, valid until its drop; shared access only (`forward`).
+            if let Some(frame) = unsafe { &*inbox }.pop() {
+                self.stats.rx_forwarded_in += 1;
+                return Some(frame);
+            }
+        }
+        loop {
+            let frame = match self.pair.receive() {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return None,
+                Err(e) => {
+                    self.fault(e);
+                    return None;
+                }
+            };
+            if self.cores <= 1 {
+                return Some(frame);
+            }
+            match steer::route(frame.frame(), self.me, self.cores) {
+                Route::Local => return Some(frame),
+                Route::Everyone => {
+                    self.copy_to_others(&frame);
+                    return Some(frame);
+                }
+                Route::Core(owner) => {
+                    forward::forward(owner, frame);
+                    self.stats.rx_steered_out += 1;
+                    self.forwarded += 1;
+                    if self.forwarded >= FORWARD_BUDGET {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends a copy of `frame` to every other serving core (ARP replies: any core may have asked).
+    #[cold]
+    fn copy_to_others(&mut self, frame: &RxFrame) {
+        for core in (0..self.cores).filter(|&c| c != self.me) {
+            match RxFrame::copy_of(frame.frame()) {
+                Ok(copy) => {
+                    if forward::forward(core, copy) {
+                        self.stats.rx_copies_out += 1;
+                    }
+                }
+                Err(_) => forward::count_out_dropped(),
+            }
+        }
+    }
+}
+
+impl Drop for NetDevice {
+    fn drop(&mut self) {
+        if let Some(inbox) = self.inbox.take() {
+            // SAFETY: registered by this device (`build`) on this core (a `NetDevice` is used and dropped on the core
+            // that made it: it is not `Send`), unregistered once; no reference into it is live.
+            unsafe { forward::unregister(inbox) };
+        }
+        // SAFETY: taken once, here; `pair` is not used afterwards.
+        let pair = unsafe { ManuallyDrop::take(&mut self.pair) };
+        // A `QueuePair` has no `Drop`: one dropped here leaks its rings and lent buffers, which is what a pair whose
+        // device may still be live needs.
+        match self.net.as_mut() {
+            // Back into the device, which `net`'s drop (after this) resets and frees. Refused only for another
+            // device's pair (unreachable: `new` took it from `net`), which then leaks.
+            Some(net) => {
+                let _refused = net.return_pair(pair);
+            }
+            // The device lives elsewhere (`with_pair`).
+            None => {
+                let _leaked = pair;
+            }
+        }
+    }
+}
+
 impl Device for NetDevice {
     type RxToken<'a> = RxToken;
     type TxToken<'a> = TxToken<'a>;
@@ -237,14 +394,7 @@ impl Device for NetDevice {
             self.stats.rx_held += 1;
             return None;
         }
-        let frame = match self.queues().receive() {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return None,
-            Err(e) => {
-                self.fault(e);
-                return None;
-            }
-        };
+        let frame = self.next_frame()?;
         self.stats.rx_frames += 1;
         if let Some(target) = self.arp_watch {
             self.watch_arp(target, frame.frame());

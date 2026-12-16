@@ -61,6 +61,10 @@ pub struct QemuOptions {
     pub redis_fwd: Option<u16>,
     /// The network backend of the guest's virtio-net device.
     pub net: Net,
+    /// `Net::User` only: the virtio-net device with `mq=on`. QEMU then offers `CTRL_VQ | MQ` with
+    /// `max_virtqueue_pairs` 1 (slirp has one queue), so the control queue and `MQ_VQ_PAIRS_SET` run without the tap
+    /// (the `virtio_net_mq` test binary: `qemu_test::test_options`).
+    pub user_mq: bool,
 }
 
 /// The network backend of the guest's virtio-net device (`--net`).
@@ -117,13 +121,27 @@ pub fn tap_net_config() -> String {
     format!("{TAP_GUEST_IP}/{TAP_PREFIX} {TAP_HOST_IP}")
 }
 
-/// The tap backend on `TAP_DEV`. `queues=2`: the device is multi-queue (for 4.3b), and Linux refuses a single-queue
-/// open of a multi-queue tap (`TUNSETIFF`: EINVAL); with `queues=2` QEMU opens it multi-queue, and since the
-/// virtio-net device does not offer `VIRTIO_NET_F_MQ` (QEMU's `mq=off` default) QEMU detaches the second queue
-/// (`ip -d link` shows `numqueues 1 numdisabled 1`), so all traffic goes through one queue pair. `vhost`: the
-/// in-kernel vhost-net data path (needs `/dev/vhost-net` read-write; `vhost_usable`).
+/// The tap backend on `TAP_DEV` with one queue per vCPU (`queues=VM_SMP`, roadmap 4.3b): the guest drives one
+/// virtio-net queue pair per core (`mq=on` on the device, `tap_device`), and the host's tun driver steers each flow to
+/// the queue the guest last sent it on (automq). `vhost`: the in-kernel vhost-net data path, one vhost thread per
+/// queue (needs `/dev/vhost-net` read-write; `vhost_usable`).
 pub fn tap_netdev(vhost: bool) -> String {
-    format!("tap,id=n0,ifname={TAP_DEV},script=no,downscript=no,queues=2,vhost={}", if vhost { "on" } else { "off" })
+    format!(
+        "tap,id=n0,ifname={TAP_DEV},script=no,downscript=no,queues={VM_SMP},vhost={}",
+        if vhost { "on" } else { "off" }
+    )
+}
+
+/// The virtio-net device on the tap: modern only, multiqueue with `VM_SMP` pairs (QEMU then offers `MQ` with
+/// `max_virtqueue_pairs` = the netdev's queues), and `2 · VM_SMP + 2` MSI-X vectors (one per queue, one for the control
+/// queue, one for configuration changes: QEMU's sizing for `mq=on`; the guest polls and assigns none).
+pub fn tap_device() -> String {
+    format!("{},mq=on,vectors={}", user_device(false), 2 * VM_SMP + 2)
+}
+
+/// The virtio-net device on the user network: modern only; with `mq` multiqueue (one pair: `QemuOptions::user_mq`).
+pub fn user_device(mq: bool) -> String {
+    format!("virtio-net-pci,netdev=n0,disable-legacy=on{}", if mq { ",mq=on" } else { "" })
 }
 
 /// Whether this user can open `/dev/vhost-net` (group `kvm` on Debian/Ubuntu). Prints a note once when not.
@@ -285,7 +303,7 @@ pub const GUEST_REDIS_PORT: u16 = 6379;
 /// Boots `image` with serial (and the QEMU monitor, multiplexed) on stdio. Success when the user quits (exit 0) or the
 /// kernel reports success.
 pub fn run(image: &Path, opts: QemuOptions) -> Result<ExitCode> {
-    let mut vm = Vm::new(image, opts, None)?;
+    let mut vm = Vm::new(image, opts, None, None)?;
     if opts.net == Net::Tap {
         println!(
             "xtask: the guest is {TAP_GUEST_IP} on tap {TAP_DEV} (the host is {TAP_HOST_IP}); once it prints `echo: \
@@ -335,7 +353,7 @@ pub fn run_test(
     files: &[(&str, String)],
     timeout: Duration,
 ) -> Result<TestOutput> {
-    let mut vm = Vm::new(image, opts, Some(TestArgs { filter, files }))?;
+    let mut vm = Vm::new(image, opts, Some(TestArgs { filter, files }), None)?;
     let mut child = vm
         .command
         .stdin(Stdio::null())
@@ -445,15 +463,19 @@ struct Vm {
 }
 
 impl Vm {
-    /// `test`: a test run (gets the probe and, if any, the filter through fw_cfg); `None` for `run`.
-    fn new(image: &Path, opts: QemuOptions, test: Option<TestArgs>) -> Result<Vm> {
+    /// `test`: a test run (gets the probe and, if any, the filter through fw_cfg); `None` for `run`. `lease`: the tap
+    /// lease a caller already holds (`Net::Tap`; claimed here if `None`).
+    fn new(image: &Path, opts: QemuOptions, test: Option<TestArgs>, lease: Option<TapLease>) -> Result<Vm> {
         let (code, vars_template) = ovmf()?;
         let tap = match opts.net {
             Net::User => {
                 user_networking()?;
                 None
             }
-            Net::Tap => Some(claim_tap()?),
+            Net::Tap => Some(match lease {
+                Some(lease) => lease,
+                None => claim_tap()?,
+            }),
         };
         let vhost = opts.net == Net::Tap && vhost_usable();
         // OVMF writes to its variable store, so each run gets a fresh, writable copy of its own (see `vars_path`).
@@ -568,13 +590,16 @@ fn qemu_args(
         .map(str::to_owned),
     );
     match opts.net {
-        Net::User => args.extend(["-netdev".to_owned(), netdev(opts.hostfwd, opts.redis_fwd)]),
+        Net::User => {
+            args.extend(["-netdev".to_owned(), netdev(opts.hostfwd, opts.redis_fwd)]);
+            args.extend(["-device".to_owned(), user_device(opts.user_mq)]);
+        }
         Net::Tap => {
             args.extend(["-netdev".to_owned(), tap_netdev(vhost)]);
             args.extend(fw_cfg_string_args(NET_CONFIG_FW_CFG, &tap_net_config()));
+            args.extend(["-device".to_owned(), tap_device()]);
         }
     }
-    args.extend(["-device", "virtio-net-pci,netdev=n0,disable-legacy=on"].map(str::to_owned));
     args
 }
 
@@ -622,7 +647,18 @@ pub fn bounded(command: &Command, lifetime: Duration) -> Command {
 
 /// Boots `image` as a [`Service`] that QEMU's `timeout` ends after `lifetime` at the latest.
 pub fn spawn_service(image: &Path, opts: QemuOptions, lifetime: Duration) -> Result<Service> {
-    let vm = Vm::new(image, opts, None)?;
+    spawn_service_leased(image, opts, lifetime, None)
+}
+
+/// `spawn_service` on the tap lease the caller holds (`Net::Tap`; claimed if `None`): the tap is never free between
+/// the caller's claim and this VM (`Service::stop_keeping_tap` hands it back for the next boot).
+pub fn spawn_service_leased(
+    image: &Path,
+    opts: QemuOptions,
+    lifetime: Duration,
+    lease: Option<TapLease>,
+) -> Result<Service> {
+    let vm = Vm::new(image, opts, None, lease)?;
     let command = bounded(&vm.command, lifetime);
     spawn(command, Some(vm))
 }
@@ -720,6 +756,13 @@ impl Service {
     pub fn stop(mut self) -> Vec<u8> {
         self.kill();
         self.output()
+    }
+
+    /// `stop`, keeping the VM's tap lease (if any) for the caller's next boot instead of releasing it.
+    pub fn stop_keeping_tap(mut self) -> (Vec<u8>, Option<TapLease>) {
+        self.kill();
+        let lease = self._vm.as_mut().and_then(|vm| vm._tap.take());
+        (self.output(), lease)
     }
 
     fn kill(&mut self) {
@@ -901,7 +944,7 @@ mod tests {
     fn command_line() {
         let args = qemu_args(
             Accel::Kvm,
-            QemuOptions { no_x2apic: true, hostfwd: None, redis_fwd: None, net: Net::User },
+            QemuOptions { no_x2apic: true, hostfwd: None, redis_fwd: None, net: Net::User, user_mq: false },
             false,
             Path::new("/o/code.fd"),
             Path::new("/t/k.img.vars.7.fd"),
@@ -955,12 +998,18 @@ mod tests {
         let line = |vhost| {
             qemu_args(Accel::Kvm, opts, vhost, Path::new("c"), Path::new("v"), Path::new("i"), Path::new("n")).join(" ")
         };
+        let mq = QemuOptions { user_mq: true, ..QemuOptions::default() };
+        let user = qemu_args(Accel::Kvm, mq, false, Path::new("c"), Path::new("v"), Path::new("i"), Path::new("n"));
+        assert!(
+            user.join(" ").ends_with("-netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-legacy=on,mq=on")
+        );
         assert!(line(true).ends_with(concat!(
-            "-netdev tap,id=n0,ifname=sifr0,script=no,downscript=no,queues=2,vhost=on ",
+            "-netdev tap,id=n0,ifname=sifr0,script=no,downscript=no,queues=4,vhost=on ",
             "-fw_cfg name=opt/sifrdb/net,string=10.0.3.2/24 10.0.3.1 ",
-            "-device virtio-net-pci,netdev=n0,disable-legacy=on"
+            "-device virtio-net-pci,netdev=n0,disable-legacy=on,mq=on,vectors=10"
         )));
-        assert!(line(false).contains(",queues=2,vhost=off "));
+        assert_eq!(VM_SMP, 4, "the expected line above has 4 queues");
+        assert!(line(false).contains(",queues=4,vhost=off "));
         assert!(!line(true).contains("-netdev user"));
         // The user network passes no net file (the kernel then uses slirp's addresses).
         let user = qemu_args(
@@ -1054,14 +1103,25 @@ mod tests {
         let dir = target_dir().join(format!("lock-test-{}", process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tap.lock");
-        let first = lock_exclusive(&path).expect("first lock");
+        // Another test's `Command` forks this process: between its fork and exec the child holds a copy of every open
+        // file (close-on-exec acts only at the exec), so a lock just dropped here may read `Busy` for a moment.
+        let relock = |path: &Path| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match lock_exclusive(path) {
+                    Err(LockError::Busy) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                    other => break other,
+                }
+            }
+        };
+        let first = relock(&path).expect("first lock");
         assert!(matches!(lock_exclusive(&path), Err(LockError::Busy)));
         drop(first);
-        let again = lock_exclusive(&path).expect("lock after the holder dropped it");
+        let again = relock(&path).expect("lock after the holder dropped it");
         // Never truncated: what a holder wrote stays.
         std::io::Write::write_all(&mut &again, b"x").unwrap();
         drop(again);
-        drop(lock_exclusive(&path).unwrap());
+        drop(relock(&path).unwrap());
         assert_eq!(fs::read(&path).unwrap(), b"x");
         assert!(matches!(lock_exclusive(&dir.join("missing/tap.lock")), Err(LockError::Io(_))));
         fs::remove_dir_all(&dir).unwrap();

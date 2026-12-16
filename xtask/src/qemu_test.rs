@@ -157,7 +157,8 @@ pub fn run_jobs(
     sched::parallel_map(jobs, workers, |i, job| {
         let start = Instant::now();
         let files = extra_fw_cfg(&job.test.name);
-        let (result, output) = match qemu::run_test(&job.test.image, job.qemu, job.filter, &files, timeout) {
+        let opts = test_options(&job.test.name, job.qemu);
+        let (result, output) = match qemu::run_test(&job.test.image, opts, job.filter, &files, timeout) {
             Ok(out) => (Ok(out.run), out.output),
             Err(e) => (Err(e.to_string()), Vec::new()),
         };
@@ -188,6 +189,12 @@ pub fn extra_fw_cfg(test_name: &str) -> Vec<(&'static str, String)> {
         }
         _ => Vec::new(),
     }
+}
+
+/// The QEMU options of a test executable: `base` (the stage's), plus a virtio-net device offering multiqueue for
+/// `virtio_net_mq` (its control queue tests need `CTRL_VQ | MQ`, which slirp's default device does not offer).
+pub fn test_options(test_name: &str, base: QemuOptions) -> QemuOptions {
+    QemuOptions { user_mq: test_name == "virtio_net_mq", ..base }
 }
 
 /// The counts in the last `test result: ok. <passed> passed; <filtered> filtered out; <total> total` line of `output`.
@@ -394,6 +401,19 @@ pub mod tests {
             "FAILED (exited without reporting, status 0)"
         );
         assert_eq!(verdict(&Err("no qemu".to_owned()), t), "FAILED (could not run: no qemu)");
+    }
+
+    /// Only `virtio_net_mq` (which exists as a test binary) gets the multiqueue device; the rest keep the stage's
+    /// options.
+    #[test]
+    fn only_the_multiqueue_test_gets_a_multiqueue_device() {
+        let root = crate::workspace_root();
+        assert!(root.join("kernel/tests/virtio_net_mq.rs").is_file());
+        let base = QemuOptions { no_x2apic: true, ..QemuOptions::default() };
+        assert_eq!(test_options("virtio_net_mq", base), QemuOptions { user_mq: true, ..base });
+        for other in ["sifrdb_kernel", "virtio_net", "net_config_bad", "virtio_net_mq_x"] {
+            assert_eq!(test_options(other, base), base, "{other}");
+        }
     }
 
     /// The broken net files reach only their tests, with the sizes and texts the kernel tests expect.

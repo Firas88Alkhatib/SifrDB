@@ -813,3 +813,47 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     (×0.52–0.99). Unpipelined c1 runs are bound by the round trip (~5k req/s on both).
   - Follow-ups: 4.3b spreads connections over all cores (only the BSP serves today); GET c8 P16 at 0.76× is the
     first single-core target (M9).
+
+### 4.3b Multiqueue
+
+- [x] **4.3b Multiqueue**: one virtio-net queue pair, smoltcp stack and server set per core on the same IP; tun
+  automq steering with vhost (no RSS); misdirected frames forwarded to the owner over the mesh.
+  - Done: `crates/virtio` negotiates `CTRL_VQ | MQ` when offered (MQ only with CTRL_VQ), reads `max_virtqueue_pairs`
+    (config offset 8), lays out receiveqN = 2(N−1), transmitqN = 2(N−1)+1, controlq = 2·max pairs (virtio 1.2 §5.1),
+    and has a control queue (`ctrl.rs`, one command in flight, 2-descriptor chain, device-written ack). The driver
+    (`virtio_net::init_multi`) enables N = min(cores, max pairs) pairs with `VQ_PAIRS_SET` after DRIVER_OK (bounded
+    wait; no answer or a broken control queue → reset and one pair) and hands pairs out to cores (`take_pair` /
+    `return_pair`, each with its own notify address and RX buffers from the owning core's DMA pool). New no_std
+    `crates/steer`: frame classification (Ethernet/IPv4/TCP, IP options, fragments, truncation, ARP), a symmetric
+    4-tuple hash (murmur fmix), owner = hash scaled to N (multiply-shift), frames packed into one mesh word, a
+    `FrameQueue`. Each core runs its own `Stack` + Echo + KvServer on its pair (APs started with `run_on`; a failed
+    start stops the ones already serving and gives the pair back). Before smoltcp sees a frame, the device checks its
+    owner and forwards it over the mesh (`net/forward.rs`, kind `NET_FRAME`; the DMA buffer moves without a copy and
+    goes back to its pool by remote free; bounded per pass, dropped and counted when the inbox is full); ARP replies
+    are copied to every core so each learns the gateway. A core transmits only on its own TX queue, so tun learns the
+    flow from the SYN-ACK on: in steady state only first segments and segments after tun's flow expiry are
+    forwarded (bench: 3–11 forwarded frames per core against 8k–254k received). Reports gain a `net: core N` line
+    (frames in, TCP steered out, ARP copies out, forwarded in, dropped, connections). KV credits/PENDING stay per
+    core pair; no wait-for cycle with every core a server and an owner (documented in `kv`). Slirp offers no MQ, so
+    ci's VMs keep one pair on the BSP; `virtio_net_mq` (harness = false) boots `mq=on` on user networking (QEMU offers
+    MQ with one pair there) and checks `VQ_PAIRS_SET`, refusals (`ACK_ERR`) and every status mapping. xtask: tap
+    gets `queues=4,mq=on,vectors=10` (the Redis guest the same NIC); `e2e --net tap` checks 48 connections over 4
+    cores and that 16 connections idle past tun's flow expiry still work (TCP-only steering counter); ci's `e2e-tap`
+    stage runs it, skipped with the reason when `sifr0` is missing or busy (the claim is held through the boot).
+  - Tests: 11 virtio-core (control queue byte-exact commands, refusals, no answer, wraparound; miri), steer unit
+    tests and proptests (owner exact at every edge, symmetry, truncation), forward tests (three APs at once, budget
+    cutoff, inbox full while TX is full, refused pair handed back), device drop with a pair out, `serve_on` to the
+    wrong or a missing core; 8 mutation checks all caught. A forward test that failed under TCG (AP asleep with frames
+    sent while the mesh was detached) now wakes the AP. `echo::start`'s AP loop moved into its own frame (debug
+    frame 17.6 KiB > the 16 KiB budget).
+  - Measured (KVM, tap + vhost, perf-analyst, same-day A/B, PING req/s): single queue (HEAD) c12 P16 763k, c1 p50
+    0.143 ms; multiqueue 4 vCPUs 548k, 0.159 ms; multiqueue 2 vCPUs 900k, 0.135 ms. Regression at 4 cores: every
+    core busy-polls (`reactor::sleep` returns at once while a device poll is registered), so 4 vCPU threads and 4
+    vhost threads run at 100 % under nested KVM; it starts with the third spinning vCPU; pinning does not help; a
+    hlt with a nap timer does not either (KVM's 200 µs `halt_poll_ns` keeps the host thread spinning). Spread is not
+    the cause (all 8 connections on core 0 measured the same), nor is forwarding. The committed tap baseline (1.20M)
+    is not reproducible (same-day HEAD 763k) and is left unchanged until the idle fix.
+  - Follow-ups: 4.3c adaptive idle (spin briefly, then the RX queue's interrupt and hlt; needs an ADR next to 0003),
+    then re-baseline over tap; if that does not recover throughput, an option to serve on fewer cores (2 cores: 900k).
+    Untested: `serve_on`'s leak after a call timeout (it would poison the BSP→AP call slot for later tests). A tap boot
+    stalled in OVMF once (3 retries all stalled); 3 later runs and ci passed.

@@ -391,6 +391,61 @@ fn negotiation_accepts_exactly_version_1_mac_and_status_from_qemus_offer() {
     assert_eq!(transport::device_status(&cfg), s | status::FEATURES_OK);
 }
 
+/// With multiqueue wanted, QEMU's `mq=on` offer adds exactly `CTRL_VQ | MQ`; its default offer (`ctrl_vq=on`,
+/// `mq=off`) adds nothing (the control queue alone is of no use); a device breaking 5.1.3.1 (`MQ` without `CTRL_VQ`)
+/// gets one pair; without multiqueue wanted nothing changes.
+#[test]
+fn multiqueue_takes_ctrl_vq_and_mq_together_or_neither() {
+    let base = feature::VERSION_1 | net_feature::MAC | net_feature::STATUS;
+    assert_eq!(net::accept_features(QEMU_OFFER, true), base | net_feature::CTRL_VQ | net_feature::MQ);
+    assert_eq!(net::accept_features(QEMU_OFFER & !net_feature::MQ, true), base, "ctrl_vq alone");
+    assert_eq!(net::accept_features(QEMU_OFFER & !net_feature::CTRL_VQ, true), base, "MQ without CTRL_VQ");
+    assert_eq!(net::accept_features(QEMU_OFFER, false), base);
+    assert_eq!(net::accept_features(0, true), 0);
+    let cfg = FakeCommon::qemu();
+    reset(&cfg, || true).unwrap();
+    let accepted = transport::negotiate_with(&cfg, |offered| {
+        select_features(offered, net::accept_features(offered, true), REQUIRED_FEATURES)
+    })
+    .unwrap();
+    assert_eq!(accepted, base | net::MQ_FEATURES);
+    assert_eq!(cfg.driver_features.get(), accepted);
+    let cfg = FakeCommon::qemu();
+    reset(&cfg, || true).unwrap();
+    let refused = transport::negotiate_with(&cfg, |_| Err(InitError::MissingFeatures(1)));
+    assert_eq!(refused, Err(InitError::MissingFeatures(1)));
+    assert_ne!(transport::device_status(&cfg) & status::FAILED, 0, "a refusing select leaves the device FAILED");
+}
+
+/// Queue indices of 5.1.2, checked against Linux `virtio_net.c` (`rxq2vq(i) = 2i`, `txq2vq(i) = 2i + 1`, the control
+/// queue last at `2 · max_queue_pairs`): the control queue follows the device's maximum, not the pairs in use.
+#[test]
+fn queue_indices_follow_the_spec_and_the_control_queue_follows_the_maximum() {
+    assert_eq!((net::rx_queue(0), net::tx_queue(0)), (Some(net::RX_QUEUE), Some(net::TX_QUEUE)));
+    assert_eq!((net::rx_queue(3), net::tx_queue(3)), (Some(6), Some(7)));
+    assert_eq!((net::rx_queue(0x7FFF), net::tx_queue(0x7FFF)), (Some(0xFFFE), Some(0xFFFF)));
+    assert_eq!((net::rx_queue(0x8000), net::tx_queue(0x8000)), (None, None));
+    assert_eq!(net::ctrl_queue(4), Some(8));
+    assert_eq!(net::ctrl_queue(1), Some(2));
+    assert_eq!(net::ctrl_queue(0x7FFF), Some(0xFFFE));
+    assert_eq!(net::ctrl_queue(0x8000), None, "index 0x10000 does not fit queue_select");
+    assert_eq!(net::ctrl_queue(0), None, "0 pairs is not a valid maximum");
+    assert!(net::valid_max_pairs(1) && net::valid_max_pairs(0x8000));
+    assert!(!net::valid_max_pairs(0) && !net::valid_max_pairs(0x8001));
+    assert_eq!(net::config::MAX_VIRTQUEUE_PAIRS, 8);
+    assert_eq!(net::config::LEN_MQ, 10);
+}
+
+#[test]
+fn pairs_to_use_is_the_wanted_count_capped_by_the_device_and_at_least_one() {
+    assert_eq!(net::pairs_to_use(4, 4), 4);
+    assert_eq!(net::pairs_to_use(4, 2), 2);
+    assert_eq!(net::pairs_to_use(2, 8), 2);
+    assert_eq!(net::pairs_to_use(4, 1), 1);
+    assert_eq!(net::pairs_to_use(0, 8), 1);
+    assert_eq!(net::pairs_to_use(4, 0), 1);
+}
+
 #[test]
 fn negotiation_without_status_still_works() {
     let cfg = FakeCommon::new(QEMU_OFFER & !net_feature::STATUS, &[256, 256]);

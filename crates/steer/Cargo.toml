@@ -1,0 +1,13 @@
+[package]
+name = "steer"
+description = "SifrDB's receive steering: which core owns a received frame (TCP/IPv4 flow hash, ARP replies to all), and the per-core queue of frames forwarded to it"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }

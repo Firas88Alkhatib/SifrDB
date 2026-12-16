@@ -277,24 +277,62 @@ pub fn boot(image: &Path, boot_timeout: Duration, lifetime: Duration, log: &Tagg
 
 /// Boots QEMU on the host tap device (`Net::Tap`: no forwards, the guest is `qemu::TAP_GUEST_IP`) until the marker
 /// appears. QEMU's `timeout` ends it after `lifetime` at the latest. A QEMU that cannot attach the tap gets a hint.
-pub fn boot_tap(image: &Path, boot_timeout: Duration, lifetime: Duration, log: &Tagged) -> Result<Service> {
+///
+/// On this host OVMF sometimes stalls before it loads the boot disk when the tap was just used by another VM (seen in
+/// about a third of boots right after one, with or without vhost and multiqueue; never on the user network): a boot
+/// whose firmware does not reach `FIRMWARE_MARKER` within `FIRMWARE_WAIT` is stopped and retried, up to
+/// `TAP_BOOT_ATTEMPTS` times, each logged.
+///
+/// `lease`: the tap lease the caller already holds (claimed here if `None`); the retries keep it, so no other run can
+/// take the tap between them.
+pub fn boot_tap(
+    image: &Path,
+    boot_timeout: Duration,
+    lifetime: Duration,
+    log: &Tagged,
+    mut lease: Option<qemu::TapLease>,
+) -> Result<Service> {
     let opts = QemuOptions { net: qemu::Net::Tap, ..QemuOptions::default() };
-    let mut service = qemu::spawn_service(image, opts, lifetime)?;
     let marker = marker(opts.net.guest_ip());
-    match service.wait_for(&marker, boot_timeout) {
-        Wait::Found => Ok(service),
-        Wait::Exited(code) => {
-            let output = service.stop();
-            log.block(&output);
-            let hint = qemu::tap_failure_hint(&output).map_or(String::new(), |h| format!(": {h}"));
-            Err(format!("QEMU exited (status {code:?}) before the echo server was up{hint}").into())
+    for attempt in 1..=TAP_BOOT_ATTEMPTS {
+        let mut service = qemu::spawn_service_leased(image, opts, lifetime, lease.take())?;
+        match service.wait_for(FIRMWARE_MARKER, FIRMWARE_WAIT.min(boot_timeout)) {
+            Wait::Found => {}
+            Wait::TimedOut if attempt < TAP_BOOT_ATTEMPTS => {
+                lease = service.stop_keeping_tap().1;
+                log.line(&format!(
+                    "e2e: the firmware did not load the boot disk within {} s (attempt {attempt}); booting again",
+                    FIRMWARE_WAIT.as_secs()
+                ));
+                // Let the host finish tearing down the stopped VM's tap queues.
+                thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+            Wait::TimedOut | Wait::Exited(_) => {}
         }
-        Wait::TimedOut => {
-            log.block(&service.stop());
-            Err(format!("no `{marker}` within {} s", boot_timeout.as_secs()).into())
-        }
+        return match service.wait_for(&marker, boot_timeout) {
+            Wait::Found => Ok(service),
+            Wait::Exited(code) => {
+                let output = service.stop();
+                log.block(&output);
+                let hint = qemu::tap_failure_hint(&output).map_or(String::new(), |h| format!(": {h}"));
+                Err(format!("QEMU exited (status {code:?}) before the echo server was up{hint}").into())
+            }
+            Wait::TimedOut => {
+                log.block(&service.stop());
+                Err(format!("no `{marker}` within {} s", boot_timeout.as_secs()).into())
+            }
+        };
     }
+    unreachable!("the last attempt returns")
 }
+
+/// OVMF's line when it starts loading the boot disk (`boot_tap`).
+pub const FIRMWARE_MARKER: &str = "BdsDxe: loading";
+/// How long OVMF may take to get there (about 1 s under KVM; TCG is slower).
+const FIRMWARE_WAIT: Duration = Duration::from_secs(20);
+/// Boots `boot_tap` tries.
+const TAP_BOOT_ATTEMPTS: usize = 3;
 
 /// A TCP port on 127.0.0.1 that was free a moment ago (bound, read, released).
 pub fn free_port() -> Result<u16> {

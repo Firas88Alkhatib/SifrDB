@@ -16,8 +16,8 @@
 //! only then dequeued from the receive buffer, so no byte is ever lost. smoltcp cannot lend a socket's receive and
 //! transmit buffers at once, hence the one bounce copy; a later RESP server parses in place from `peek` instead.
 //!
-//! The kernel's normal boot runs it on the boot CPU ([`serve_forever`], from `main.rs`), always, on the same stack as
-//! the Redis server on port 6379 (`kv::server`, roadmap 4.5).
+//! The kernel's normal boot runs it on every serving core ([`serve_forever`], from `main.rs`: one per virtio-net queue
+//! pair, roadmap 4.3b), always, on the same stack as the Redis server on port 6379 (`kv::server`, roadmap 4.5).
 
 #[cfg(test)]
 mod tests;
@@ -30,9 +30,10 @@ use smoltcp::{
 
 use alloc::boxed::Box;
 
-use super::{App, MAX_SOCKETS, NetConfig, Served, Stack, StackError, config, zeroed_array};
+use super::{App, MAX_SOCKETS, NetConfig, Served, Stack, StackError, config, forward, zeroed_array};
 use crate::{
-    drivers::virtio_net::{self, MacDisplay},
+    cpu::{cpu_count, get_cpu_id, smp::call::run_on},
+    drivers::virtio_net::{self, MAX_PAIRS, MacDisplay, QueuePair},
     kv::{
         self,
         server::{KV_PORT, KvServer},
@@ -257,11 +258,15 @@ impl App for Echo {
     }
 }
 
-/// The kernel's services (from `main.rs`): brings up the key-value stores (`kv::init`), virtio-net and the stack on
-/// this core (the boot CPU) with our address from fw_cfg (`config::from_fw_cfg`, slirp's without the file), starts
-/// the echo server and the Redis server, announces us to the gateway, prints `kv: listening on <ip>:6379` and then
-/// `echo: listening on <ip>:7` (the marker `cargo xtask e2e` and `bench` wait for: both serve from then on) and makes
-/// this core's reactor poll the stack for ever. Returns only if something failed (with the reason).
+/// The kernel's services (from `main.rs`): brings up the key-value stores (`kv::init`), virtio-net with one queue pair
+/// per core if the device offers multiqueue (`virtio_net::init_multi`; one pair otherwise, e.g. on slirp), our
+/// address from fw_cfg (`config::from_fw_cfg`, slirp's without the file), and on every core with a pair its own
+/// stack with the echo and Redis servers as its reactor's device poll (pair `i` on core `i`; the APs first, through
+/// `run_on`, so their stacks take the copy of the gateway's ARP reply the boot CPU's announce brings: receive
+/// steering hands ARP replies to every core). Then the boot CPU announces us to the gateway, prints
+/// `kv: listening on <ip>:6379` and then `echo: listening on <ip>:7` (the marker `cargo xtask e2e` and `bench` wait
+/// for: every core serves from then on) and makes its own reactor poll its stack for ever. Returns only if something
+/// failed (with the reason).
 pub fn serve_forever() -> StackError {
     let served = match start() {
         Ok(served) => served,
@@ -292,23 +297,158 @@ fn start() -> Result<Box<Reported>, StackError> {
         error!("{e}");
         return Err(StackError::NoMemory);
     }
-    let net = virtio_net::init().map_err(StackError::Device)?;
+    let wanted = cpu_count().clamp(1, usize::from(MAX_PAIRS)) as u16;
+    let mut net = virtio_net::init_multi(wanted).map_err(StackError::Device)?;
     let mac = net.mac();
+    let pairs = net.pairs();
+    // Pair `i` serves core `i` (`Stack::with_pair` checks it): the APs' stacks first (function docs).
+    start_aps(&mut net, mac, config, pairs)?;
     let mut stack = Stack::new(net, config)?;
     let mut apps = apps(&mut stack)?;
-    match stack.announce_and_wait(&mut apps) {
+    match announce(&mut stack, &mut apps) {
         Ok(gateway) => {
-            info!("net: {} at {config} ({source}); the gateway is {}", MacDisplay(mac), MacDisplay(gateway));
+            info!(
+                "net: {} at {config} ({source}), {pairs} serving cores; the gateway is {}",
+                MacDisplay(mac),
+                MacDisplay(gateway)
+            );
         }
         // Not fatal: the gateway learnt our MAC from the request, or asks for it itself.
         Err(e) => {
             warn!(
-                "net: {} at {config} ({source}): no ARP reply from the gateway ({e:?}); serving anyway",
+                "net: {} at {config} ({source}), {pairs} serving cores: no ARP reply from the gateway ({e:?}); serving \
+                 anyway",
                 MacDisplay(mac)
             );
         }
     }
-    Ok(Box::new(Reported { served: Served { stack, app: apps }, report: Report::new() }))
+    Ok(Box::new(Reported::new(Served { stack, app: apps })))
+}
+
+/// `Stack::announce_and_wait` with each pass inside this core's reactor loop (`block_on`): its mesh poll delivers the
+/// copies of ARP replies that landed on other cores' queues (receive steering) to this stack's inbox.
+fn announce(stack: &mut Stack, apps: &mut impl App) -> Result<[u8; 6], StackError> {
+    let deadline = stack.announce(stack.config().gateway, super::ANNOUNCE_TIMEOUT)?;
+    reactor::block_on(core::future::poll_fn(|cx| match stack.announce_step(apps, deadline) {
+        Some(result) => core::task::Poll::Ready(result),
+        None => {
+            // Polled again after one more reactor pass.
+            cx.waker().wake_by_ref();
+            core::task::Poll::Pending
+        }
+    }))
+}
+
+/// What an AP needs to serve: its queue pair (from the boot CPU's device; the AP takes it, and puts it back if it
+/// cannot use it), the device's MAC, our address, and how many cores serve (receive steering).
+struct ApStart {
+    pair: Option<QueuePair>,
+    mac: [u8; 6],
+    config: NetConfig,
+    cores: usize,
+}
+
+/// Starts `job`'s stack and servers on core `core` (a control call; it then serves from its reactor loop). On failure
+/// also the pair, if the core handed it back (it does when `Stack::with_pair` refused it; never after a timeout).
+#[allow(
+    clippy::result_large_err,
+    reason = "control path, once per AP at boot; the pair is moved back, not copied twice"
+)]
+fn serve_on(core: usize, job: ApStart) -> Result<(), (StackError, Option<QueuePair>)> {
+    let job = Box::into_raw(Box::new(job));
+    let result = run_on(core, serve_here, job as usize);
+    if let Err(crate::cpu::smp::call::CallError::Timeout(_)) = result {
+        // The core may still run the call later (and use the job), so the job and its pair are leaked.
+        error!("net: starting the stack on CPU {core}: timed out");
+        return Err((StackError::Remote { core, code: u64::MAX }, None));
+    }
+    // SAFETY: from `Box::into_raw` above; the call ended (it only borrowed the job) or never ran, and no core keeps a
+    // reference to it.
+    let job = unsafe { Box::from_raw(job) };
+    match result {
+        Ok(0) => Ok(()),
+        Ok(code) => Err((StackError::Remote { core, code }, job.pair)),
+        Err(e) => {
+            error!("net: starting the stack on CPU {core}: {e}");
+            Err((StackError::Remote { core, code: u64::MAX }, job.pair))
+        }
+    }
+}
+
+/// Takes back (and drops, on that core) the device poll `serve_on` installed on `core`; logs a failure.
+#[cold]
+fn stop_on(core: usize) {
+    let stopped = run_on(core, |_| u64::from(reactor::take_device_poll().is_ok()), 0);
+    if stopped != Ok(1) {
+        error!("net: stopping CPU {core}'s stack: {stopped:?}");
+    }
+}
+
+/// On the AP (inside `run_on`): takes the pair out of the job, builds its stack and servers and installs them as its
+/// device poll. 0 on success, else a code for the error (`remote_code`), with the pair back in the job if
+/// `Stack::with_pair` refused it.
+fn serve_here(job: usize) -> u64 {
+    // SAFETY: `job` came from `Box::into_raw` in `serve_on`, which touches it again only after this call (run once)
+    // ended, or never (timeout); nothing else references it meanwhile.
+    let job = unsafe { &mut *(job as *mut ApStart) };
+    let Some(pair) = job.pair.take() else { return remote_code(StackError::Busy) };
+    match start_here(pair, job) {
+        Ok(()) => 0,
+        Err(e) => {
+            error!("net: CPU {} cannot serve: {e:?}", get_cpu_id());
+            remote_code(e)
+        }
+    }
+}
+
+/// `StackError` as `serve_here`'s result (nonzero).
+fn remote_code(e: StackError) -> u64 {
+    match e {
+        StackError::Busy => 1,
+        StackError::NoMemory => 2,
+        StackError::NoSocket => 3,
+        StackError::Listen(_) => 4,
+        StackError::Reactor(_) => 5,
+        StackError::WrongCore { .. } => 6,
+        _ => 7,
+    }
+}
+
+/// `serve_here`'s work in its own frame (the stack and servers move through it until boxed).
+#[inline(never)]
+fn start_here(pair: QueuePair, job: &mut ApStart) -> Result<(), StackError> {
+    let mut stack = match Stack::with_pair(pair, job.mac, job.config, job.cores) {
+        Ok(stack) => stack,
+        Err(refused) => {
+            job.pair = Some(*refused.pair);
+            return Err(refused.error);
+        }
+    };
+    let apps = apps(&mut stack)?;
+    let served = Box::new(Reported::new(Served { stack, app: apps }));
+    reactor::set_device_poll(served).map_err(|refused| StackError::Reactor(refused.error))
+}
+
+/// Starts the stacks of cores `1..pairs` on their pairs (the setup half of `start`, own frame: each `ApStart` and
+/// `serve_on`'s temporaries take stack only while it runs). On failure the cores already serving are stopped and a
+/// refused pair goes back into `net`.
+#[inline(never)]
+fn start_aps(net: &mut virtio_net::VirtioNet, mac: [u8; 6], config: NetConfig, pairs: u16) -> Result<(), StackError> {
+    for core in 1..pairs {
+        let Some(pair) = net.take_pair(core) else { unreachable!("net: active pair {core} is out already") };
+        let job = ApStart { pair: Some(pair), mac, config, cores: usize::from(pairs) };
+        if let Err((e, back)) = serve_on(usize::from(core), job) {
+            // A pair the core handed back goes into the device again (freed with it on return). The cores already
+            // serving stop (their stacks are dropped there, their pairs leak: `with_pair`), so none keeps polling a
+            // queue of the device dropped on return.
+            if let Some(pair) = back {
+                let _refused = net.return_pair(pair);
+            }
+            (1..core).for_each(|started| stop_on(usize::from(started)));
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// The echo and Redis servers on `stack`, on the heap (own frame: their setup's temporaries are released here).
@@ -322,25 +462,25 @@ fn apps(stack: &mut Stack) -> Result<Box<(Echo, KvServer)>, StackError> {
 /// Quiet time after traffic before the server prints its counters (`Report`).
 pub const REPORT_AFTER: time::Duration = time::Duration::from_millis(500);
 
-/// Prints the stack's and the echo server's counters once traffic stopped for `REPORT_AFTER` (so the slow serial
-/// port never delays a reply): `cargo xtask e2e` reads the last line to tell the guest's share of a round trip from
-/// what the host measures.
+/// Prints a core's counters once its traffic stopped for `REPORT_AFTER` (so the slow serial port never delays a
+/// reply): `cargo xtask e2e` reads the boot CPU's last echo line to tell the guest's share of a round trip from what
+/// the host measures, and the `net: core` lines to see which cores served.
 struct Report {
     /// Traffic since the last report, and when the stack last did anything.
     pending: bool,
     last_work: time::Instant,
 }
 
-impl Report {
-    fn new() -> Report {
-        Report { pending: false, last_work: time::now() }
-    }
-}
-
-/// The echo and Redis servers as this core's device poll, with the `Report`.
+/// The echo and Redis servers as a core's device poll, with the `Report`.
 struct Reported {
     served: Served<Box<(Echo, KvServer)>>,
     report: Report,
+}
+
+impl Reported {
+    fn new(served: Served<Box<(Echo, KvServer)>>) -> Reported {
+        Reported { served, report: Report { pending: false, last_work: time::now() } }
+    }
 }
 
 impl DevicePoll for Reported {
@@ -352,18 +492,39 @@ impl DevicePoll for Reported {
             self.report.last_work = time::now();
         } else if self.report.pending && time::now() >= self.report.last_work + REPORT_AFTER {
             self.report.pending = false;
-            print_report(&self.served);
+            print_report(&mut self.served);
         }
         worked
     }
 }
 
+/// The prefix of a core's network report line (`cargo xtask e2e`'s tap stage parses it: `NET_REPORT` in
+/// `xtask/src/e2e.rs`).
+pub const NET_REPORT: &str = "net: core ";
+
 #[cold]
-fn print_report(served: &Served<Box<(Echo, KvServer)>>) {
+fn print_report(served: &mut Served<Box<(Echo, KvServer)>>) {
     let s = served.stack.stats();
     let e = served.app.0.stats();
     let k = served.app.1.stats();
+    let p = served.stack.device().stats();
+    let me = get_cpu_id();
+    let f = forward::stats(me);
     let mean = s.rx_pass_ns.checked_div(s.rx_passes).unwrap_or(0);
+    // Per core: what it received and forwarded, and the connections it accepted (`cargo xtask e2e`'s tap stage checks
+    // that several cores accepted some).
+    s_println!(
+        "{NET_REPORT}{me}: {} frames in, {} steered out, {} ARP copies out, {} forwarded in, {} send drops, {} receive \
+         drops; {} kv connections, {} echo connections",
+        p.rx_frames,
+        p.rx_steered_out,
+        p.rx_copies_out,
+        f.in_taken,
+        f.out_dropped,
+        f.in_dropped,
+        k.accepted,
+        e.accepted
+    );
     // The Redis server's own passes (its share of a KV round trip, without the stack's ingress), printed first so the
     // echo line below, which `cargo xtask e2e` waits for, finds it complete.
     s_println!(
@@ -379,13 +540,16 @@ fn print_report(served: &Served<Box<(Echo, KvServer)>>) {
         k.pass_max_ns,
         k.passes
     );
-    // The line `cargo xtask e2e` parses (`xtask/src/e2e.rs`, `REPORT`).
-    s_println!(
-        "echo: report: {} connections, {} bytes, {} passes with input, guest pass mean {} ns, max {} ns",
-        e.accepted,
-        e.bytes,
-        s.rx_passes,
-        mean,
-        s.rx_pass_max_ns
-    );
+    // The line `cargo xtask e2e` parses (`xtask/src/e2e.rs`, `REPORT`); only the boot CPU's, which serves alone on
+    // slirp, so a report of another core cannot be taken for it.
+    if me == 0 {
+        s_println!(
+            "echo: report: {} connections, {} bytes, {} passes with input, guest pass mean {} ns, max {} ns",
+            e.accepted,
+            e.bytes,
+            s.rx_passes,
+            mean,
+            s.rx_pass_max_ns
+        );
+    }
 }

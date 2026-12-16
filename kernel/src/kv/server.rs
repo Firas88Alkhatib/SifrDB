@@ -1,6 +1,7 @@
-//! The Redis server (roadmap 4.5): RESP2 over TCP port [`KV_PORT`] on the boot CPU's network stack, an [`App`] next to
-//! the echo server. Each connection ([`Conn`]) parses requests in place, runs each command on the owner of its key
-//! (here, or over the mesh: `super` module docs) and writes the replies back in request order.
+//! The Redis server (roadmap 4.5): RESP2 over TCP port [`KV_PORT`] on every serving core's network stack (one per
+//! virtio-net queue pair, roadmap 4.3b; only the boot CPU's on a single-queue NIC), an [`App`] next to the echo server.
+//! Each connection ([`Conn`]) parses requests in place, runs each command on the owner of its key (here, or over the
+//! mesh: `super` module docs) and writes the replies back in request order.
 //!
 //! # A connection
 //!
@@ -26,6 +27,16 @@
 //! the requests to each core are bounded per core ([`Shared`]'s credits, a share of the reactor's `PENDING` table)
 //! and per connection and core (a quarter of that), and the server starts each pass at the next connection, so other
 //! cores' requests, every local command and the other connections keep going.
+//!
+//! Every serving core runs its own server, and every core owns keys, so each core both sends requests and answers
+//! them. That needs no more than the single-server design: each core's [`Shared`] credits bound only its own
+//! requests, which only its own `PENDING` table holds (the other cores' servers use theirs), so a core never has more
+//! than `PENDING - CREDIT_RESERVE` requests in flight; owners answer synchronously inside their mesh poll (no handler
+//! waits for anything), and the reactor's reply-room invariant (`reactor::request`: per ring at most half
+//! non-answers, at most `PENDING` answers) keeps room for every answer whatever the other direction carries. So no
+//! wait-for cycle forms when all cores forward to each other: a core that stops reading a peer never makes that peer
+//! wait on it to answer. Forwarded frames (`net::forward`) are non-answers too and share the same half of a ring: a
+//! full half refuses them (dropped, TCP retransmits) and makes requests wait for a credit or room, never blocks.
 //!
 //! Requests to one core leave in the order they were parsed (a request is not sent while an earlier one to the same
 //! core waits for a credit or ring room), so commands on one key run in order; local keys run at parse time, and no

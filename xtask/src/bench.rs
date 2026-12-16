@@ -313,7 +313,7 @@ pub fn run(opts: BenchOptions) -> Result<ExitCode> {
             (service, SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
         }
         Net::Tap => {
-            let service = e2e::boot_tap(&image, opts.boot_timeout, lifetime, &tagged)?;
+            let service = e2e::boot_tap(&image, opts.boot_timeout, lifetime, &tagged, None)?;
             let addr = tap_redis_addr();
             println!("bench: Redis server up after {:.1} s at {addr} (tap)", start.elapsed().as_secs_f64());
             (service, addr)
