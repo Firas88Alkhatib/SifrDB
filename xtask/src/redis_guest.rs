@@ -198,11 +198,9 @@ impl SeedServer {
             thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((stream, _)) => {
-                            if let Some(line) = serve_one(stream, &files) {
-                                requests.lock().unwrap_or_else(|p| p.into_inner()).push(line);
-                            }
-                        }
+                        Ok((stream, _)) => serve_one(stream, &files, |line| {
+                            requests.lock().unwrap_or_else(|p| p.into_inner()).push(line);
+                        }),
                         Err(_) => thread::sleep(Duration::from_millis(20)),
                     }
                 }
@@ -226,10 +224,12 @@ impl Drop for SeedServer {
     }
 }
 
-/// Reads one request head (up to 16 KiB, 5 s) and answers it; its request line, if one came.
-fn serve_one(mut stream: TcpStream, files: &[(&str, String)]) -> Option<String> {
-    stream.set_nonblocking(false).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+/// Reads one request head (up to 16 KiB, 5 s) and answers it. Its request line, if one came, goes to `record` before
+/// the answer is written, so a client that has read the whole answer also sees its request recorded.
+fn serve_one(mut stream: TcpStream, files: &[(&str, String)], record: impl FnOnce(String)) {
+    if stream.set_nonblocking(false).is_err() || stream.set_read_timeout(Some(Duration::from_secs(5))).is_err() {
+        return;
+    }
     let mut head = Vec::new();
     let mut buf = [0u8; 1024];
     while !qemu::contains(&head, b"\r\n\r\n") && head.len() < 16 * 1024 {
@@ -239,8 +239,10 @@ fn serve_one(mut stream: TcpStream, files: &[(&str, String)]) -> Option<String> 
         }
     }
     let head = String::from_utf8_lossy(&head).into_owned();
+    if let Some(line) = head.lines().next() {
+        record(line.to_owned());
+    }
     let _ = stream.write_all(&http_response(&head, files));
-    head.lines().next().map(str::to_owned)
 }
 
 /// Fails clearly if `tool --version` does not run.

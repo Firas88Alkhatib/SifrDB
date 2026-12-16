@@ -45,8 +45,7 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 
 ## M5 NVMe
 
-- [ ] **5.1 Controller init**: reset/enable, admin queue, Identify controller and namespace. Tests: QEMU
-  `-device nvme`, Identify fields.
+- [x] **5.1 Controller init**: [notes](history.md#51-controller-init)
 - [ ] **5.2 Per-core I/O queues**: one SQ/CQ pair per core, polled reads and writes, a block-device trait, an LBA range
   per core. Tests: write/read-back patterns from every core at once.
 

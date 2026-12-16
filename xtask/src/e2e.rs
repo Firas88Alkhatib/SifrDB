@@ -693,10 +693,14 @@ mod tests {
 
     #[test]
     fn free_ports_are_bindable_and_vary() {
-        let a = free_port().unwrap();
-        assert_ne!(a, 0);
-        // Free again after release: bind it ourselves.
-        drop(TcpListener::bind((Ipv4Addr::LOCALHOST, a)).unwrap());
+        // Free again after release: bind it ourselves. Another test running in parallel may take that very port in
+        // between (the race every user of `free_port` retries on), so a few attempts, each with a fresh port.
+        let rebound = (0..5).any(|_| {
+            let a = free_port().unwrap();
+            assert_ne!(a, 0);
+            TcpListener::bind((Ipv4Addr::LOCALHOST, a)).is_ok()
+        });
+        assert!(rebound, "no port from free_port could be bound again in 5 attempts");
         let ports: std::collections::HashSet<u16> = (0..8).map(|_| free_port().unwrap()).collect();
         assert!(ports.len() > 1, "the OS handed out one port every time");
     }

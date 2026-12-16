@@ -8,11 +8,11 @@ Phase 1 is a Redis-compatible key-value store; Phase 2 is relational SQL. Archit
 [docs/architecture.md](docs/architecture.md).
 Decisions: [docs/decisions/](docs/decisions/). Progress and next task: [docs/roadmap.md](docs/roadmap.md).
 
-Status: M0–M4 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA pools, polled
+Status: M0–M4 and 5.1 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA pools, polled
 virtio-net, smoltcp TCP echo, `crates/resp`, a Redis-compatible KV server on port 6379 with per-core stores and
 cross-core forwarding, checked with redis-cli in `cargo xtask e2e`, `cargo xtask bench` against a Redis guest,
-`--net tap`, multiqueue with a stack per core over tap, adaptive idle (ADR 0009)); next: roadmap 5.1 (NVMe
-controller init). Per-task details: [docs/history.md](docs/history.md).
+`--net tap`, multiqueue with a stack per core over tap, adaptive idle (ADR 0009), NVMe controller init and
+Identify); next: roadmap 5.2 (per-core NVMe I/O queues). Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work
 
@@ -69,7 +69,9 @@ the brief); briefs to agents point to files instead of pasting them.
   command table with Redis's error texts) and `kv` (per-core string store over hashbrown, memory accounting,
   refcounted copy-on-write values lent across cores) and `netcfg` (the guest IPv4 configuration from fw_cfg:
   `<address>/<prefix> <gateway>` parsing and checks) and `steer` (frame classification, the symmetric TCP/IPv4 flow
-  hash and its owner core for multiqueue steering, the forwarded-frame queue); loom models under `--cfg loom`). The kernel is a library
+  hash and its owner core for multiqueue steering, the forwarded-frame queue) and `nvme` (package `nvme-core`: NVMe
+  registers, controller enable/disable/shutdown sequences, commands, completions, ring indices, Identify parsing);
+  loom models under `--cfg loom`). The kernel is a library
   (`kernel/src/lib.rs`, crate `sifrdb_kernel`: all modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
   (`kernel/src/main.rs`). Kernel tests: `#[test_case]` unit tests inside the module they test (run by the lib's test
   binary); expected-panic and other own-entry-point tests in `kernel/tests/*.rs` with `harness = false`. Panic

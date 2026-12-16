@@ -1,0 +1,13 @@
+[package]
+name = "nvme-core"
+description = "SifrDB's NVMe logic: controller registers, the enable/disable/shutdown sequences, commands, completions, queue rings, Identify parsing"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }

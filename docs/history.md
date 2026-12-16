@@ -910,3 +910,41 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     when an assertion failed on the driver side (the other thread waited for ever; found as a 2-hour-old stuck run of
     a mutation check): a `StopOnDrop` guard sets the stop flag on every exit, panics included, and every wait checks
     it; checked by injecting a failing assertion (fails in 0.00 s).
+
+## M5 NVMe
+
+### 5.1 Controller init
+
+- [x] **5.1 Controller init**: reset/enable, admin queue, Identify controller and namespace; polled.
+  - Done: new no_std crate `crates/nvme` (package `nvme-core`, no `unsafe`): register offsets and fields (CAP, VS,
+    CC, CSTS, AQA, ASQ/ACQ, doorbells with DSTRD), the disable / enable / shutdown sequences over a `Registers` trait
+    (32-bit accesses; CAP checks: NVM command set, MPSMIN 0, MQES ≥ 1), submission/completion entries and the status
+    field, SQ/CQ indices with the phase tag, Identify Controller / Namespace / active-list parsing with validation
+    (LBADS 9..=12, no metadata, NSZE ≥ 1 and the size fits in a u64, SQES/CQES, overflow-safe MDTS). Kernel
+    `drivers/nvme`: finds the controller by class 01.08.02, maps BAR0, records memory decode and restores it on
+    teardown, `Admin` (claim, region, reset, admin queues of min(32, MQES + 1) entries) and `Controller` (enable,
+    one admin command in flight, Identify, shutdown via CC.SHN, reset, then free). DMA safety: every error after a
+    doorbell marks the controller broken; a command's buffer is kept (`lent`) and given back only after a confirmed
+    reset with bus mastering off; without a confirmed reset the admin queues and the buffer stay leaked. PRP1
+    alignment is a real check. `init` probes the controller last and shuts it down again (tests and 5.2 claim a
+    reset controller); every boot-probe wait is cut at `BOOT_PROBE_BUDGET` (10 s, logged) so a hung controller
+    cannot delay the network by more. The spec research was from memory: every offset was checked against QEMU's
+    `include/block/nvme.h`; two QEMU behaviours were wrong (a refused enable sets CSTS.CFS rather than leaving RDY 0
+    silently; IOSQES/IOCQES are not checked at enable).
+  - Tests: 44+ host tests (a fake controller modelled on QEMU's `nvme_write_bar`/`nvme_start_ctrl`, ring proptests
+    against a simulated device, queues of 2–4096 entries over phase wraps, every status code, CAP values to refuse,
+    Identify edge values: truncation, NSZE 0/huge, LBADS 8–13, FLBAS index vs NLBAF); 28 QEMU tests (Identify
+    fields vs QEMU's configuration: serial `sifr0`, VID 0x1b36, 64 MiB / 512 B namespace, active list [1]; init /
+    drop / init, every core, a bad opcode → Invalid Opcode + DNR, a real CSTS.CFS during a command, a timeout and an
+    unconfirmed reset (test hook `FAIL_NEXT_RESET`) leaking what the device may write, the boot probe leaving the
+    controller reset), on KVM, release, xAPIC and TCG; 8 mutation checks, 7 caught, 1 equivalent. Measured: init
+    ~2 ms, Identify 60–170 µs (KVM).
+  - Also in this commit (tooling): sequential `ci`/`check` stages (fmt, clippy, host tests, …) now log to
+    `target/xtask-logs/<pid>/<stage>.log` and a failure names the log. That found the unidentified host-test flakes
+    from 4.3c/5.1: `e2e::tests::free_ports_are_bindable_and_vary` (another parallel test could take the released
+    port; now any of 5 fresh ports must bind again) and `redis_guest::tests::the_seed_server_answers_over_tcp` (the
+    seed server recorded the request after answering; now before). 0 failures in 60 runs of the xtask tests
+    (before: about 1 in 30).
+  - Follow-ups: 5.2 keeps the probed `Controller` alive and hands it to the per-core queue setup (Set Features
+    Number of Queues before creating I/O queues, CQ before its SQ); DSTRD ≠ 0 is tested only on the host;
+    `ShutdownTimeout` only on the host fake.

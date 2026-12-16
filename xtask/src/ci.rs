@@ -50,8 +50,20 @@ const MIRI_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool", "virtio-core", "
 
 /// `no_std` crates the kernel uses (or will): built for the kernel's target, so a `std` use fails CI before the kernel
 /// depends on them.
-const NO_STD_CRATES: &[&str] =
-    &["spsc-ring", "timeconv", "exec", "pci", "dma-pool", "virtio-core", "resp", "shard", "kv", "netcfg", "steer"];
+const NO_STD_CRATES: &[&str] = &[
+    "spsc-ring",
+    "timeconv",
+    "exec",
+    "pci",
+    "dma-pool",
+    "virtio-core",
+    "resp",
+    "shard",
+    "kv",
+    "netcfg",
+    "steer",
+    "nvme-core",
+];
 
 /// The kernel's target triple.
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
@@ -272,11 +284,21 @@ impl Board {
     }
 }
 
-/// Runs a stage with its output on the terminal, and records it.
+/// Runs a stage, its output going into the stage's log file (`log_path`), then printed on the terminal in one piece,
+/// and records it; a failure names the log, so a flaky failure can still be read after the terminal output is gone.
+/// Without a log file (it cannot be created), the output goes straight to the terminal.
 fn sequential(gate: &str, board: &Board, stage: Stage, f: impl FnOnce(&Log) -> StageResult) {
     println!("\n==> {gate}: {}", stage.name());
     let start = Instant::now();
-    let result = guarded(|| f(&Log::Terminal));
+    let log = Log::file(&log_path(stage)).unwrap_or(Log::Terminal);
+    let result = guarded(|| f(&log));
+    let result = match log.contents() {
+        Some((path, text)) => {
+            Log::Terminal.block(&text);
+            result.map_err(|e| format!("{e} (log: {})", path.display()))
+        }
+        None => result,
+    };
     board.record(stage, result, start.elapsed());
 }
 
@@ -1044,6 +1066,8 @@ mod tests {
         // `shard` has no `unsafe`; `kv`'s values are raw allocations lent across cores (roadmap 4.5).
         assert!(NO_STD_CRATES.contains(&"shard") && !MIRI_CRATES.contains(&"shard"));
         assert!(NO_STD_CRATES.contains(&"kv") && MIRI_CRATES.contains(&"kv"));
+        // `nvme-core` has no `unsafe` and touches no memory (the kernel does the DMA accesses).
+        assert!(NO_STD_CRATES.contains(&"nvme-core") && !MIRI_CRATES.contains(&"nvme-core"));
         // `netcfg` (roadmap 4.3a) is a pure parser without `unsafe`.
         assert!(NO_STD_CRATES.contains(&"netcfg") && !MIRI_CRATES.contains(&"netcfg"));
     }

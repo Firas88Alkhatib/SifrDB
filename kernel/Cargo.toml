@@ -133,6 +133,8 @@ pci_crate = { package = "pci", path = "../crates/pci" }
 dma-pool = { path = "../crates/pool" }
 # virtio logic (roadmap 4.1): virtio-pci common configuration and init steps, split virtqueues, virtio-net layouts.
 virtio-core = { path = "../crates/virtio" }
+# NVMe logic (roadmap 5.1): controller registers and sequences, entries, ring indices, Identify parsing.
+nvme-core = { path = "../crates/nvme" }
 # The guest IPv4 configuration parser (roadmap 4.3a): the fw_cfg `opt/sifrdb/net` text.
 netcfg = { path = "../crates/netcfg" }
 # Receive steering (roadmap 4.3b): which core owns a received frame, the per-core queue of forwarded frames.

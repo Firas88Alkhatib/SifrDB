@@ -107,3 +107,7 @@ these issues are fixed before review instead of after it. Add an item when a rev
   never sleeps is visible.
 - Multi-threaded tests fail instead of hanging: every side sets the shared stop flag on exit, including by panic (a
   drop guard), and every wait checks it.
+- Whether DMA memory is leaked or rebuilt after a command is decided by one flag, and every error path after the
+  doorbell sets it, including paths that look unreachable.
+- An optional device probed during boot has a bounded total wait, so it cannot delay the core service (the network).
+- A test server records what it served before it answers (a client that read the answer may check the record at once).

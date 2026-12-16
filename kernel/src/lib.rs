@@ -44,13 +44,14 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     config
 };
 
-/// Brings up the boot CPU: serial, memory mapping, ACPI, the TSC clock, CPU map, frame allocator, heap and kernel stacks,
-/// per-CPU state (GDT/TSS, IDT, LAPIC, GS), the LAPIC timer calibration, PCIe enumeration (`pci`), then brings up every
-/// AP (the same per-core init, a "core ready" barrier and a TSC warp check), builds every core's DMA buffer pools
-/// (`dma`), the ring mesh (`mesh`) and every core's reactor (`reactor`). When it returns, every AP runs its reactor
-/// loop (sleeping in `hlt` when idle; it serves cross-core calls, `run_on`, mesh messages and its tasks), every core can
-/// `mesh::send` and `dma::alloc`, and interrupts are enabled on the boot CPU, which runs its own executor only inside
-/// `reactor::block_on`.
+/// Brings up the boot CPU: serial, memory mapping, ACPI, the TSC clock, CPU map, frame allocator, heap and kernel
+/// stacks, per-CPU state (GDT/TSS, IDT, LAPIC, GS), the LAPIC timer calibration, PCIe enumeration (`pci`), then
+/// brings up every AP (the same per-core init, a "core ready" barrier and a TSC warp check), builds every core's DMA
+/// buffer pools (`dma`), the ring mesh (`mesh`), every core's reactor (`reactor`), and probes the NVMe controller
+/// (`drivers::nvme`: logged, then shut down again; at most `BOOT_PROBE_BUDGET` plus a teardown grace). When it
+/// returns, every AP runs its reactor loop (sleeping in `hlt` when idle; it serves cross-core calls, `run_on`, mesh
+/// messages and its tasks), every core can `mesh::send` and `dma::alloc`, and interrupts are enabled on the boot CPU,
+/// which runs its own executor only inside `reactor::block_on`.
 pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     drivers::serial::init();
     info!("SifrDB Kernel starting...");
@@ -79,6 +80,9 @@ pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     // Needs the mesh (its run loop polls it) and every AP serving calls: each core builds its own reactor, then the
     // APs enter its run loop.
     reactor::init()?;
+    // Needs the DMA pools. Brings the NVMe controller up, logs its identity and shuts it down again; a missing or
+    // failing controller is only logged (the network server does not need it).
+    drivers::nvme::probe_at_boot();
 
     Ok(())
 }
@@ -92,6 +96,7 @@ fn test_kernel_start(boot_info: &'static mut BootInfo) -> ! {
     init(boot_info).unwrap_or_else(|e| panic!("init failed: {e}"));
     // Before any test touches a device: what `init` left in configuration space.
     pci::tests::snapshot_after_init();
+    drivers::nvme::snapshot_after_boot();
     test_main();
     // `test_runner` already exits; this covers a harness that returns.
     testing::exit_qemu(testing::QemuExitCode::Success)
