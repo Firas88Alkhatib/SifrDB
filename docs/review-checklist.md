@@ -101,3 +101,9 @@ these issues are fixed before review instead of after it. Add an item when a rev
   the real resource is absent or busy tests nothing.
 - A counter that a gate or e2e check relies on counts exactly the event the check claims, not a superset (e.g. ARP
   copies counted as steered TCP frames).
+- An app state change that takes a socket out of service (close, drain finished) schedules the app's next run itself
+  (`dirty` or a deadline): a sleeping core runs the app only on ingress or a deadline.
+- Every reason a sleep is called off (device can't arm, past deadline, re-check found work) is counted, so a core that
+  never sleeps is visible.
+- Multi-threaded tests fail instead of hanging: every side sets the shared stop flag on exit, including by panic (a
+  drop guard), and every wait checks it.

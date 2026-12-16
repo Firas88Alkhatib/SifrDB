@@ -8,7 +8,9 @@
 //!    driver's flow-table expiry, `TUN_FLOW_EXPIRE` = 3 s, swept by a timer of the same period), then another. After
 //!    the expiry tun picks each flow's receive queue by its own hash again, so most of the second round trips' first
 //!    segments land on a core that does not own the connection; the guest must forward them to the owner (its
-//!    `steered out` counts grow) and every round trip must still succeed.
+//!    `steered out` counts grow) and every round trip must still succeed. Idle cores sleep (roadmap 4.3c, ADR 0009):
+//!    every reporting core must have halted, and the round trips after the idle period must have woken at least one
+//!    core through its queue's interrupt (`device wakes`).
 //!
 //! The host side of the tap is shared by every run on this machine: one VM at a time (`qemu::claim_tap`); `ci` skips
 //! the stage with the reason when the tap is missing or busy ([`claim`]).
@@ -58,8 +60,9 @@ pub struct TapNumbers {
 }
 
 /// One core's report line: `net: core <i>: <a> frames in, <b> steered out, <c> ARP copies out, <d> forwarded in, <e>
-/// send drops, <f> receive drops; <g> kv connections, <h> echo connections`. `steered out` counts TCP frames only
-/// (sent to the core owning their flow); the copies of ARP replies every core gets are `ARP copies out`.
+/// send drops, <f> receive drops; <g> kv connections, <h> echo connections; <j> halts, <k> device wakes, <l> spurious
+/// wakes; sleeps called off: <m> busy, <n> cannot arm, <o> work, <p> past deadline`. `steered out` counts TCP frames
+/// only (sent to the core owning their flow); the copies of ARP replies every core gets are `ARP copies out`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CoreReport {
     pub core: usize,
@@ -71,6 +74,18 @@ pub struct CoreReport {
     pub receive_drops: u64,
     pub kv_connections: u64,
     pub echo_connections: u64,
+    /// Times the core came back from `hlt` (ADR 0009: idle cores sleep).
+    pub halts: u64,
+    /// Halts its device's interrupt ended.
+    pub device_wakes: u64,
+    /// Device wakes whose next pass found nothing.
+    pub spurious_wakes: u64,
+    /// Sleeps called off: the device had work, could not arm its interrupt, the re-check found work, the device's
+    /// deadline had passed.
+    pub calloff_busy: u64,
+    pub calloff_cannot_arm: u64,
+    pub calloff_work: u64,
+    pub calloff_past_deadline: u64,
 }
 
 /// Parses a core's report line (anything may come before the prefix); `None` unless it has exactly that shape.
@@ -78,7 +93,8 @@ pub fn parse_core_report(line: &str) -> Option<CoreReport> {
     let rest = &line[line.find(NET_REPORT)? + NET_REPORT.len()..];
     let words: String = rest.chars().filter(|c| !c.is_ascii_digit()).collect();
     let shape = ": frames in, steered out, ARP copies out, forwarded in, send drops, receive drops; kv connections, echo \
-                 connections";
+                 connections; halts, device wakes, spurious wakes; sleeps called off: busy, cannot arm, work, past \
+                 deadline";
     if words.split_whitespace().collect::<Vec<_>>().join(" ") != shape {
         return None;
     }
@@ -94,6 +110,13 @@ pub fn parse_core_report(line: &str) -> Option<CoreReport> {
         receive_drops: next()?,
         kv_connections: next()?,
         echo_connections: next()?,
+        halts: next()?,
+        device_wakes: next()?,
+        spurious_wakes: next()?,
+        calloff_busy: next()?,
+        calloff_cannot_arm: next()?,
+        calloff_work: next()?,
+        calloff_past_deadline: next()?,
     })
 }
 
@@ -210,6 +233,16 @@ fn checks(service: &mut Service, addr: SocketAddr, log: &Tagged) -> Result<TapNu
     })?;
     let steered_after_idle = total(&after, |c| c.steered_out) - before;
     log.line(&format!("e2e: after {} s idle: {}", IDLE.as_secs(), describe(&after)));
+    // ADR 0009: idle serving cores sleep, and the NIC's interrupt wakes them (the round trips after the idle period).
+    let never_halted: Vec<usize> = after.values().filter(|r| r.halts == 0).map(|r| r.core).collect();
+    if !never_halted.is_empty() {
+        return Err(format!("cores {never_halted:?} never halted while idle: {}", describe(&after)).into());
+    }
+    if total(&after, |c| c.device_wakes) == 0 {
+        return Err(
+            format!("no core was woken by its queue's interrupt after the idle period: {}", describe(&after)).into()
+        );
+    }
     Ok(TapNumbers { connections: opened, serving_cores, steered_after_idle })
 }
 
@@ -222,8 +255,20 @@ fn describe(reports: &BTreeMap<usize, CoreReport>) -> String {
         .values()
         .map(|r| {
             format!(
-                "core {}: {} kv conns, {} in, {} steered out, {} forwarded in",
-                r.core, r.kv_connections, r.frames_in, r.steered_out, r.forwarded_in
+                "core {}: {} kv conns, {} in, {} steered out, {} forwarded in, {} halts, {} device wakes ({} \
+                 spurious), sleeps called off: {} busy, {} cannot arm, {} work, {} past deadline",
+                r.core,
+                r.kv_connections,
+                r.frames_in,
+                r.steered_out,
+                r.forwarded_in,
+                r.halts,
+                r.device_wakes,
+                r.spurious_wakes,
+                r.calloff_busy,
+                r.calloff_cannot_arm,
+                r.calloff_work,
+                r.calloff_past_deadline
             )
         })
         .collect::<Vec<_>>()
@@ -288,7 +333,8 @@ mod tests {
     use super::*;
 
     const LINE: &str = "net: core 2: 37363 frames in, 14 steered out, 3 ARP copies out, 21 forwarded in, 0 send drops, 1 \
-                        receive drops; 13 kv connections, 5 echo connections";
+                        receive drops; 13 kv connections, 5 echo connections; 812 halts, 640 device wakes, 7 spurious \
+                        wakes; sleeps called off: 4 busy, 0 cannot arm, 95 work, 12 past deadline";
 
     #[test]
     fn parses_the_kernels_report_line() {
@@ -304,13 +350,28 @@ mod tests {
                 send_drops: 0,
                 receive_drops: 1,
                 kv_connections: 13,
-                echo_connections: 5
+                echo_connections: 5,
+                halts: 812,
+                device_wakes: 640,
+                spurious_wakes: 7,
+                calloff_busy: 4,
+                calloff_cannot_arm: 0,
+                calloff_work: 95,
+                calloff_past_deadline: 12
             }
         );
         assert_eq!(parse_core_report(&format!("[x] {LINE}")), Some(r), "anything may come before the prefix");
         assert_eq!(parse_core_report(&LINE.replace("steered out", "steered")), None);
         assert_eq!(parse_core_report(&LINE.replace(" 3 ARP copies out,", "")), None, "the old shape");
         assert_eq!(parse_core_report(&LINE.replace(", 5 echo connections", "")), None);
+        assert_eq!(
+            parse_core_report(
+                &LINE.replace("; sleeps called off: 4 busy, 0 cannot arm, 95 work, 12 past deadline", "")
+            ),
+            None,
+            "4.3c's first shape"
+        );
+        assert_eq!(parse_core_report(&LINE[..LINE.find("; 812 halts").unwrap()]), None, "4.3b's");
         assert_eq!(parse_core_report("echo: report: 1 connections"), None);
     }
 
@@ -338,6 +399,8 @@ mod tests {
             "frames in, {} steered out, {} ARP copies out, {} forwarded in, {} send drops, {} receive",
             "drops; {} kv \
              connections, {} echo connections",
+            "{} halts, {} device wakes, {} spurious wakes; sleeps called",
+            "off: {} busy, {} cannot arm, {} work, {} past deadline",
         ] {
             assert!(echo.contains(words), "kernel/src/net/echo.rs no longer prints `{words}`");
         }

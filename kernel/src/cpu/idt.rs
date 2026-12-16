@@ -26,6 +26,9 @@ pub const CALL_VECTOR: u8 = 0x30;
 /// Doorbell IPI of the reactor (`reactor`): wakes a core that announced it is about to sleep, when a remote wake or a
 /// mesh message arrives for it. Priority class 3, like `CALL_VECTOR`.
 pub const WAKE_VECTOR: u8 = 0x31;
+/// Device interrupts (ADR 0009): every NIC receive queue's MSI-X entry targets its owner core with this vector, armed
+/// only while that core sleeps. The handler only counts and EOIs; the woken reactor polls. Priority class 3.
+pub const DEVICE_VECTOR: u8 = 0x32;
 
 pub const SPURIOUS_VECTOR: u8 = 255;
 
@@ -177,6 +180,7 @@ pub fn get_idt() -> &'static InterruptDescriptorTable {
         kernel_cs(idt[CALL_VECTOR].set_handler_fn(call_ipi_handler));
         // 49 reactor doorbell
         kernel_cs(idt[WAKE_VECTOR].set_handler_fn(wake_ipi_handler));
+        kernel_cs(idt[DEVICE_VECTOR].set_handler_fn(device_interrupt_handler));
 
         #[cfg(test)]
         {
@@ -334,6 +338,23 @@ extern "x86-interrupt" fn wake_ipi_handler(_stack_frame: InterruptStackFrame) {
         asm!(
             "add qword ptr gs:[{offset}], 1",
             offset = const offset_of!(PerCPU, wake_ipis),
+            options(nostack),
+        );
+        eoi();
+    }
+}
+
+/// A device's MSI-X (`DEVICE_VECTOR`): only wakes the core from `hlt` (its reactor then polls the device), counts it
+/// on this core and retires it. Also harmless when it arrives after the reactor suppressed the device's interrupts
+/// again (one already decided by the device): a count and an EOI.
+extern "x86-interrupt" fn device_interrupt_handler(_stack_frame: InterruptStackFrame) {
+    // SAFETY: an MSI-X entry is aimed at a core only by that core's reactor (the device poll's `arm`), after its
+    // `per_cpu_init`, so GS points at this core's `PerCPU`, and EOI is valid (an MSI is LAPIC-delivered, edge).
+    unsafe {
+        // One unlocked GS-relative add: only this core writes the counter (see `PerCPU::device_irqs`).
+        asm!(
+            "add qword ptr gs:[{offset}], 1",
+            offset = const offset_of!(PerCPU, device_irqs),
             options(nostack),
         );
         eoi();

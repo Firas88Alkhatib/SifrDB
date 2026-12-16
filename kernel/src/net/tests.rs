@@ -3,7 +3,7 @@
 //! its stack) before it ends. Frames the tests do not expect are skipped, never asserted on.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use smoltcp::{
     iface::SocketSet,
@@ -1012,4 +1012,415 @@ fn the_served_echo_state_is_small_enough_to_move() {
         sizes[3]
     );
     assert!(sizes.iter().all(|&s| s <= 2048), "a net value grew past 2 KiB: {sizes:?}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Adaptive idle (roadmap 4.3c, ADR 0009): the BSP's reactor sleeps with the NIC's receive interrupt armed.
+
+/// Woken by the device polls below when their test is done (the only wake source besides the device and its
+/// deadlines: no timer-driven future, so a lost wake-up shows as a stall).
+struct DoneSignal {
+    done: core::cell::Cell<bool>,
+    waker: core::cell::RefCell<Option<core::task::Waker>>,
+}
+
+impl DoneSignal {
+    fn new() -> alloc::rc::Rc<DoneSignal> {
+        alloc::rc::Rc::new(DoneSignal { done: core::cell::Cell::new(false), waker: core::cell::RefCell::new(None) })
+    }
+
+    fn finish(&self) {
+        self.done.set(true);
+        if let Some(w) = self.waker.borrow_mut().take() {
+            w.wake();
+        }
+    }
+
+    /// Runs the BSP's reactor (with its installed device) until `finish`.
+    fn wait(&self) {
+        crate::reactor::block_on(core::future::poll_fn(|cx| {
+            if self.done.get() {
+                return core::task::Poll::Ready(());
+            }
+            *self.waker.borrow_mut() = Some(cx.waker().clone());
+            core::task::Poll::Pending
+        }));
+    }
+}
+
+fn xorshift(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+/// ARP round trips to slirp's gateway as the BSP's device poll, each request sent at a random moment relative to the
+/// core's arm point, so the reply lands before, during or after the arm / re-check / halt sequence. Per round, at
+/// random: from `poll` at a deadline the reactor sleeps until, followed by a random busy period (the arm point moves
+/// by up to 3 × `IDLE_SPIN`); or from `arm` itself, just before or just after the interrupt is enabled.
+struct ArpRounds {
+    net: VirtioNet,
+    seed: u64,
+    rounds: u32,
+    left: u32,
+    next: Send,
+    sent_at: Option<time::Instant>,
+    busy_until: time::Instant,
+    worst_ns: u64,
+    /// Rounds sent from `arm` (before, after enabling the interrupt).
+    from_arm: [u32; 2],
+    /// Finished on the BSP (`DoneSignal`) or, run on an AP, through a static flag the BSP watches.
+    signal: Option<alloc::rc::Rc<DoneSignal>>,
+    done: Option<&'static AtomicBool>,
+}
+
+/// When the next request goes out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Send {
+    None,
+    At(time::Instant),
+    ArmBefore,
+    ArmAfter,
+}
+
+/// A reply that takes longer than this was found by the fallback deadline, not by the interrupt (a lost wake-up).
+const LOST_WAKE: Duration = Duration::from_millis(500);
+
+impl ArpRounds {
+    fn send(&mut self) {
+        let mac = self.net.mac();
+        let mut tx = TxFrame::new(42).expect("no transmit buffer");
+        write_arp_request(tx.frame_mut(), mac, OUR_IP, GATEWAY_IP);
+        self.net.queues().send(tx).map_err(|e| e.error).expect("send");
+        self.net.queues().flush().expect("flush");
+        self.sent_at = Some(time::now());
+    }
+
+    fn schedule(&mut self, now: time::Instant) {
+        let spin = crate::reactor::IDLE_SPIN.as_nanos() as u64;
+        self.next = match xorshift(&mut self.seed) % 4 {
+            0 => Send::ArmBefore,
+            1 => Send::ArmAfter,
+            _ => Send::At(now + Duration::from_nanos(xorshift(&mut self.seed) % (4 * spin))),
+        };
+    }
+}
+
+impl crate::reactor::DevicePoll for ArpRounds {
+    fn poll(&mut self) -> bool {
+        let now = time::now();
+        if let Send::At(at) = self.next
+            && now >= at
+        {
+            self.next = Send::None;
+            self.send();
+            let spin = crate::reactor::IDLE_SPIN.as_nanos() as u64;
+            self.busy_until = now + Duration::from_nanos(xorshift(&mut self.seed) % (3 * spin));
+            return true;
+        }
+        if now < self.busy_until {
+            return true;
+        }
+        let mac = self.net.mac();
+        let mut worked = false;
+        while let Some(frame) = self.net.queues().receive().expect("receive") {
+            worked = true;
+            let Some(sent) = self.sent_at else { continue };
+            if arp_reply_from(frame.frame(), GATEWAY_IP, mac).is_none() {
+                continue;
+            }
+            self.sent_at = None;
+            let took = time::now() - sent;
+            self.worst_ns = self.worst_ns.max(took.as_nanos() as u64);
+            assert!(took < LOST_WAKE, "round {}: the reply was taken after {took:?}", self.rounds - self.left);
+            self.left -= 1;
+            if let Some(done) = self.done {
+                AP_ARP_LEFT.store(u64::from(self.left), Ordering::Release);
+                if self.left == 0 {
+                    done.store(true, Ordering::Release);
+                }
+            }
+            if self.left == 0 {
+                if let Some(signal) = &self.signal {
+                    signal.finish();
+                }
+            } else {
+                self.schedule(now);
+            }
+        }
+        worked
+    }
+
+    fn arm(&mut self) -> crate::reactor::DeviceSleep {
+        if self.next == Send::ArmBefore {
+            self.next = Send::None;
+            self.from_arm[0] += 1;
+            self.send();
+        }
+        if !self.net.queues().arm_rx_interrupt() {
+            return crate::reactor::DeviceSleep::Poll;
+        }
+        if self.next == Send::ArmAfter {
+            self.next = Send::None;
+            self.from_arm[1] += 1;
+            self.send();
+        }
+        // Waiting to send: until then. Waiting for a reply: a fallback well past `LOST_WAKE`, so a lost wake-up fails
+        // the round instead of hanging the test.
+        let at = match self.next {
+            Send::At(at) => Some(at),
+            _ => self.sent_at.map(|s| s + Duration::from_secs(2)),
+        };
+        crate::reactor::DeviceSleep::Until(at)
+    }
+
+    fn has_pending(&self) -> bool {
+        self.net.queues_ref().rx_pending()
+    }
+
+    fn disarm(&mut self) {
+        self.net.queues().disarm_rx_interrupt();
+    }
+}
+
+/// The BSP's reactor with a real NIC as its device: idle, it halts with the receive interrupt armed, and every reply
+/// that lands around the arm point (random send times and busy periods) is taken promptly: never lost, and the NIC's
+/// interrupt wakes the core (`device_wakes` rises).
+#[test_case]
+fn replies_landing_around_the_arm_point_always_wake_the_bsp() {
+    use crate::reactor::{self, device_wakes, halts, spurious_wakes};
+    let me = crate::cpu::get_cpu_id();
+    let (halts0, wakes0, spurious0) = (halts(me), device_wakes(me), spurious_wakes(me));
+    let seed = time::tsc::read() | 1;
+    let rounds = 300;
+    let signal = DoneSignal::new();
+    let probe = ArpRounds {
+        net: up(),
+        seed,
+        rounds,
+        left: rounds,
+        next: Send::At(time::now()),
+        sent_at: None,
+        busy_until: time::now(),
+        worst_ns: 0,
+        from_arm: [0; 2],
+        signal: Some(signal.clone()),
+        done: None,
+    };
+    let probe = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(probe));
+    // SAFETY: from `Box::into_raw` just above; the reactor owns it until `take_device_poll` hands it back.
+    assert!(reactor::set_device_poll(unsafe { alloc::boxed::Box::from_raw(probe) }).is_ok());
+    signal.wait();
+    let device = reactor::take_device_poll().expect("the device poll was lost");
+    // SAFETY: the box handed back is the `ArpRounds` installed above (the BSP's only device poll in this test).
+    let probe = unsafe { alloc::boxed::Box::from_raw(alloc::boxed::Box::into_raw(device).cast::<ArpRounds>()) };
+    let (halted, woke, spurious) = (halts(me) - halts0, device_wakes(me) - wakes0, spurious_wakes(me) - spurious0);
+    info!(
+        "net: {} rounds sent from arm (before, after enabling), worst reply taken after {} ns",
+        probe.from_arm[0] + probe.from_arm[1],
+        probe.worst_ns
+    );
+    assert!(probe.from_arm.iter().all(|&n| n > 0), "a send point was never exercised: {:?}", probe.from_arm);
+    drop(probe);
+    info!(
+        "net: {rounds} ARP rounds (seed {seed:#x}) on a sleeping BSP: {halted} halts, {woke} device wakes, \
+         {spurious} spurious"
+    );
+    assert!(halted > 0, "the BSP never halted with its NIC armed");
+    assert!(woke > 0, "no reply woke the BSP through its interrupt: the rounds tested nothing");
+}
+
+static DEADLINE_SYNS: AtomicUsize = AtomicUsize::new(0);
+static DEADLINE_SYN_AT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn deadline_syn_tap(dir: Dir, f: &[u8]) {
+    if dir == Dir::Tx && f.len() >= 54 && f[12..14] == [0x08, 0x00] && f[23] == 6 && f[30..34] == BLACKHOLE {
+        let n = DEADLINE_SYNS.fetch_add(1, Ordering::Relaxed);
+        if let Some(at) = DEADLINE_SYN_AT.get(n) {
+            at.store(time::now().as_nanos(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// A stack as the BSP's device sleeps through smoltcp's retransmission timeout and wakes for it: the deadline from
+/// `Stack::arm` arms the LAPIC timer (no frame arrives from the blackhole, no other timer runs).
+#[test_case]
+fn a_sleeping_stack_wakes_for_smoltcps_own_deadline() {
+    use crate::reactor::{self, halts};
+    struct Watch {
+        served: super::Served<NoApp>,
+        signal: alloc::rc::Rc<DoneSignal>,
+    }
+    impl crate::reactor::DevicePoll for Watch {
+        fn poll(&mut self) -> bool {
+            let worked = self.served.poll();
+            if DEADLINE_SYNS.load(Ordering::Relaxed) >= 2 {
+                self.signal.finish();
+            }
+            worked
+        }
+        fn arm(&mut self) -> crate::reactor::DeviceSleep {
+            self.served.arm()
+        }
+        fn has_pending(&self) -> bool {
+            self.served.has_pending()
+        }
+        fn disarm(&mut self) {
+            self.served.disarm();
+        }
+    }
+    DEADLINE_SYNS.store(0, Ordering::Relaxed);
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
+    assert_eq!(stack.announce_and_wait(&mut NoApp), Ok(GATEWAY_MAC));
+    stack.device().tap = Some(deadline_syn_tap);
+    let handle = stack.tcp_socket().expect("socket");
+    stack.with_context_and_sockets(|cx, sockets| {
+        let socket = sockets.get_mut::<tcp::Socket>(handle);
+        socket.connect(cx, (IpAddress::Ipv4(Ipv4Address::from_octets(BLACKHOLE)), 80), 49201).expect("connect");
+    });
+    let me = crate::cpu::get_cpu_id();
+    let halts0 = halts(me);
+    let signal = DoneSignal::new();
+    let watch = Watch { served: super::Served { stack, app: NoApp }, signal: signal.clone() };
+    assert!(reactor::set_device_poll(alloc::boxed::Box::new(watch)).is_ok());
+    signal.wait();
+    drop(reactor::take_device_poll().expect("the device poll was lost"));
+    let gap = DEADLINE_SYN_AT[1].load(Ordering::Relaxed).saturating_sub(DEADLINE_SYN_AT[0].load(Ordering::Relaxed));
+    info!("net: SYN retransmitted after {gap} ns, {} halts meanwhile", halts(me) - halts0);
+    assert!(halts(me) > halts0, "the BSP never slept while waiting for the retransmission");
+    // smoltcp's initial RTO is 1 s; a missed deadline would leave the core asleep (no other wake source).
+    assert!(gap < 3_000_000_000, "the retransmission came {gap} ns after the first SYN");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Hardening (test-engineer, roadmap 4.3c): the lost-wake rounds on an AP, a smoltcp deadline already past at arm.
+
+/// Set by CPU 1's `ArpRounds` when its last round is done; the rounds it still has to do.
+static AP_ARP_DONE: AtomicBool = AtomicBool::new(false);
+static AP_ARP_LEFT: AtomicU64 = AtomicU64::new(0);
+/// What CPU 1's `ArpRounds` reported when it was taken back: rounds sent from `arm` (before, after enabling the
+/// interrupt) and the worst time to take a reply (ns).
+static AP_ARP_RESULT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const AP_ARP_ROUNDS: u32 = 300;
+
+/// On CPU 1: brings the NIC up there (its receive interrupt then targets CPU 1) and installs the ARP rounds as its
+/// device poll. 0 on success.
+fn install_arp_rounds_here(seed: usize) -> u64 {
+    let now = time::now();
+    let probe = ArpRounds {
+        net: up(),
+        seed: seed as u64 | 1,
+        rounds: AP_ARP_ROUNDS,
+        left: AP_ARP_ROUNDS,
+        next: Send::At(now),
+        sent_at: None,
+        busy_until: now,
+        worst_ns: 0,
+        from_arm: [0; 2],
+        signal: None,
+        done: Some(&AP_ARP_DONE),
+    };
+    match crate::reactor::set_device_poll(alloc::boxed::Box::new(probe)) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// On CPU 1: takes the ARP rounds back, records their results and drops them (the NIC with them). 0 on success.
+fn take_arp_rounds_here(_: usize) -> u64 {
+    let Ok(device) = crate::reactor::take_device_poll() else { return 1 };
+    // SAFETY: the box is the `ArpRounds` `install_arp_rounds_here` installed (CPU 1's only device poll in this test).
+    let probe = unsafe { alloc::boxed::Box::from_raw(alloc::boxed::Box::into_raw(device).cast::<ArpRounds>()) };
+    AP_ARP_RESULT[0].store(u64::from(probe.from_arm[0]), Ordering::Relaxed);
+    AP_ARP_RESULT[1].store(u64::from(probe.from_arm[1]), Ordering::Relaxed);
+    AP_ARP_RESULT[2].store(probe.worst_ns, Ordering::Relaxed);
+    0
+}
+
+/// The BSP test above on an AP (CPU 1) with the real NIC: init there aims the receive queue's MSI-X entry at CPU 1's
+/// LAPIC; replies landing around its arm point always wake it (a lost one fails the round on CPU 1 after
+/// `LOST_WAKE`, or leaves it halted until the 2 s fallback, which the BSP's per-round watchdog catches), and the
+/// device's interrupt is what wakes it (`device_wakes` of CPU 1 rises; none of the BSP's).
+#[test_case]
+fn replies_landing_around_the_arm_point_always_wake_an_ap() {
+    use crate::reactor::{device_wakes, halts, is_sleeping, spurious_wakes};
+    let ap = 1;
+    assert!(crate::cpu::cpu_count() >= 2, "no APs");
+    AP_ARP_DONE.store(false, Ordering::SeqCst);
+    AP_ARP_LEFT.store(u64::from(AP_ARP_ROUNDS), Ordering::SeqCst);
+    let (halts0, wakes0, spurious0) = (halts(ap), device_wakes(ap), spurious_wakes(ap));
+    let bsp_wakes0 = device_wakes(0);
+    let seed = time::tsc::read();
+    assert_eq!(crate::run_on(ap, install_arp_rounds_here, seed as usize), Ok(0), "install refused");
+    // Per round: at most 4 + 3 IDLE_SPIN of waiting, a reply, and the 2 s lost-wake fallback is what this catches.
+    let mut left = u64::from(AP_ARP_ROUNDS);
+    while !AP_ARP_DONE.load(Ordering::Acquire) {
+        let deadline = time::now() + Duration::from_millis(1500);
+        while AP_ARP_LEFT.load(Ordering::Acquire) == left && !AP_ARP_DONE.load(Ordering::Acquire) {
+            assert!(
+                time::now() < deadline,
+                "seed {seed:#x}: CPU {ap} made no progress for 1.5 s with {left} rounds left (sleeping {}): a lost \
+                 wake-up",
+                is_sleeping(ap)
+            );
+            core::hint::spin_loop();
+        }
+        left = AP_ARP_LEFT.load(Ordering::Acquire);
+    }
+    assert_eq!(crate::run_on(ap, take_arp_rounds_here, 0), Ok(0), "take-back refused");
+    let (halted, woke, spurious) = (halts(ap) - halts0, device_wakes(ap) - wakes0, spurious_wakes(ap) - spurious0);
+    let from_arm = [AP_ARP_RESULT[0].load(Ordering::Relaxed), AP_ARP_RESULT[1].load(Ordering::Relaxed)];
+    info!(
+        "net: {AP_ARP_ROUNDS} ARP rounds on CPU {ap} (seed {seed:#x}): {halted} halts, {woke} device wakes, {spurious} \
+         spurious; {from_arm:?} sent from arm; worst reply taken after {} ns",
+        AP_ARP_RESULT[2].load(Ordering::Relaxed)
+    );
+    assert!(from_arm.iter().all(|&n| n > 0), "a send point was never exercised: {from_arm:?}");
+    assert!(halted > 0, "CPU {ap} never halted with its NIC armed");
+    assert!(woke > 0, "no reply woke CPU {ap} through its interrupt: the rounds tested nothing");
+    assert_eq!(device_wakes(0), bsp_wakes0, "CPU {ap}'s NIC interrupt woke the BSP");
+}
+
+/// A stack whose smoltcp deadline is already past when its core would sleep: `Stack::arm` still arms the receive
+/// interrupt and answers that deadline (the reactor then calls the sleep off: tested with a synthetic device in the
+/// reactor's tests); the next pass is due, polls, and moves the deadline ahead (or clears it), so the core can sleep
+/// at its next idle point instead of polling forever.
+#[test_case]
+fn a_stack_whose_deadline_is_past_answers_it_and_the_next_pass_moves_it_ahead() {
+    use crate::reactor::DeviceSleep;
+    let mut stack = Stack::new(up(), NetConfig::SLIRP).expect("stack");
+    assert_eq!(stack.announce_and_wait(&mut NoApp), Ok(GATEWAY_MAC));
+    // Settle: nothing dirty, nothing due.
+    let settle = time::now() + Duration::from_millis(20);
+    while time::now() < settle {
+        stack.poll(&mut NoApp);
+    }
+    assert!(!stack.dirty, "the stack stays dirty with nothing to do");
+    let past = Instant::from_micros(1);
+    stack.next_poll = Some(past);
+    let answer = x86_64::instructions::interrupts::without_interrupts(|| {
+        let answer = stack.arm(&NoApp);
+        stack.dev.disarm_interrupt();
+        answer
+    });
+    let now = time::now();
+    match answer {
+        DeviceSleep::Until(Some(at)) => assert!(at <= now, "a past deadline answered as {at:?} (now {now:?})"),
+        other => panic!("a past smoltcp deadline answered {other:?}"),
+    }
+    stack.poll(&mut NoApp);
+    let next = stack.next_poll;
+    assert!(next.is_none_or(|at| at > past), "the due pass left the deadline at {next:?}");
+    let answer = x86_64::instructions::interrupts::without_interrupts(|| {
+        let answer = stack.arm(&NoApp);
+        stack.dev.disarm_interrupt();
+        answer
+    });
+    let now = time::now();
+    match answer {
+        DeviceSleep::Until(None) => {}
+        DeviceSleep::Until(Some(at)) => assert!(at > now, "still past after the due pass: {at:?} (now {now:?})"),
+        other => panic!("the stack after its due pass answered {other:?}"),
+    }
 }

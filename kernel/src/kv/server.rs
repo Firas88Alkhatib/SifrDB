@@ -47,8 +47,14 @@
 //! QUIT and a protocol error (`-ERR Protocol error: ...`) end parsing; the socket is closed once that reply is
 //! queued. A peer that half-closes is answered, then closed. A connection that dies (reset, timeout) sends nothing
 //! more, but its requests already sent finish before the connection's state (arena, blocks) is reused: their owners
-//! may still read what they lend. Then the socket listens again. An owner that never answers keeps the socket out of
-//! service for good (counted, and logged after [`STALL`]).
+//! may still read what they lend. Then the socket listens again, in the same pass as the drain that retired the last
+//! request (a closed socket has no smoltcp deadline: a later pass may come only with the next frame, after the core
+//! slept). An owner that never answers keeps the socket out of service for good (counted, and logged after [`STALL`]),
+//! and keeps its core awake: every pass of a draining connection counts as work, so the core polls (ADR 0009's idle
+//! sleep never starts) until the owner answers.
+//!
+//! There is no listen backlog: a SYN that arrives while every socket is busy or still closing (its FIN handshake) is
+//! reset. Follow-up: spare listeners beyond the served connections.
 
 use alloc::{
     alloc::{Layout, alloc, dealloc},
@@ -1689,6 +1695,12 @@ impl KvServer {
     pub fn stats(&self) -> KvStats {
         self.shared.stats
     }
+
+    /// Connection `k`, the shared state and its socket (tests: a connection driven by hand, then cut).
+    #[cfg(test)]
+    pub(crate) fn parts(&mut self, k: usize) -> (&mut Conn, &mut Shared, SocketHandle) {
+        (&mut self.conns[k], &mut self.shared, self.handles[k])
+    }
 }
 
 impl App for KvServer {
@@ -1743,7 +1755,10 @@ impl App for KvServer {
                                 );
                             }
                         }
-                    } else if !socket.is_open() {
+                    }
+                    // Also in the pass whose drain retired the last request: no later pass may come (a closed socket
+                    // has no smoltcp deadline, so the core may sleep), and until it listens a SYN gets RST.
+                    if conn.queued() == 0 && !socket.is_open() {
                         conn.reset();
                         // Cannot fail: the socket is closed and the port is nonzero.
                         let _ = socket.listen(KV_PORT);

@@ -857,3 +857,56 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     then re-baseline over tap; if that does not recover throughput, an option to serve on fewer cores (2 cores: 900k).
     Untested: `serve_on`'s leak after a call timeout (it would poison the BSP→AP call slot for later tests). A tap boot
     stalled in OVMF once (3 retries all stalled); 3 later runs and ci passed.
+
+### 4.3c Adaptive idle
+
+- [x] **4.3c Adaptive idle** ([ADR 0009](decisions/0009-adaptive-idle-interrupts-while-idle.md), amends 0003): idle
+  cores stop busy-polling; device interrupts only while a core is idle.
+  - Done: MSI-X (`crates/pci/src/msix.rs`: control/entry encoding, the x86 MSI message, physical/fixed/edge, APIC IDs
+    ≤ 254 else the pair stays polled, Vector Control reserved bits kept; `kernel/src/pci/msix.rs`: table mapping,
+    enable with every entry masked, disable on teardown). virtio-net: RX queue N gets entry N aimed at its core's LAPIC
+    (`queue_msix_vector`; NO_VECTOR read back → polled), TX/control/config get none; `QueuePair::arm_rx_interrupt`
+    re-aims the entry when a pair changes core; a static `LIVE_INSTANCE` keeps a pair of a dropped device from
+    arming (it could re-aim the next device's entry). `DEVICE_VECTOR` 0x32 only counts and EOIs. Reactor:
+    `DevicePoll` gains `arm` / `has_pending` / `disarm` (`DeviceSleep`); after `IDLE_SPIN` (1 ms, from 50 µs / 200 µs /
+    1 ms A/B: shorter spins cost single-client SET up to 40 %) without work, `sleep` arms (clear
+    `VIRTQ_AVAIL_F_NO_INTERRUPT`, SeqCst fence, paired with QEMU's/vhost's `smp_mb` before reading the flag; no
+    EVENT_IDX), announces, re-checks (incl. the used ring, the forwarded-frame inbox and past deadlines), `sti; hlt`,
+    and disarms on wake. Busy cores never arm. `Stack::arm` wakes at the earliest smoltcp/app deadline; a past
+    deadline calls the sleep off and retries after one pass. Counters: halts, device wakes, spurious wakes and the
+    reasons a sleep was called off, in the `net: core N` line; e2e-tap fails if a core never halted.
+  - Found on the way: the KV server did not re-listen a socket in the pass whose drain emptied a dead connection (it
+    waited for the next ingress, which was the next SYN, answered with RST); hidden while cores busy-polled, 23/30
+    resets in a connect churn with adaptive idle, now 0/30 and 1/100 (HEAD's level; the server has no listen backlog,
+    so `connect_served` in the e2e retries a reset connect and logs the count). `bench` drove 12 connections from one
+    redis-benchmark thread, which was the limit (99.7 % CPU) while the guest was not saturated: it now passes
+    `--threads 4` to both servers (part of the setup tag, like the network), and each case runs ~4 s (with threads,
+    redis-benchmark stops on a 250 ms tick, which understated short cases by up to 50 %).
+  - Tests: MSI encoding (proptest), entry offsets at the largest table, the interrupt store-buffering race on
+    long-lived threads (300k rounds; removing the fence is caught, also by miri), lost wake-ups around the arm point
+    (synthetic device on an AP, the real NIC on the BSP and on an AP, 300–1000 rounds; KVM, TCG, xAPIC), busy cores
+    never arm, a past deadline, spurious interrupts after disarm, doorbell + device interrupt together, re-aiming a
+    pair BSP → CPU 1 → BSP, a stale pair after its device was dropped (bug found by the test-engineer, fixed), arming
+    with no RX buffers or a broken pair, teardown + init leaves every entry masked, a pipeline cut on a sleeping core
+    re-listens every socket; 8 mutation checks all caught.
+  - Measured (KVM, tap + vhost, redis-benchmark `--threads 4`, medians of 3, saved as `bench/baseline.json`):
+    idle host CPU of the QEMU threads 410 % → 0 %. SifrDB/Redis 7.0.15 throughput ≥ 1.0 in all 18 cases: PING
+    1.21–1.57×, unpipelined SET/GET 1.00 (c1) to 1.53× (c12), pipelined SET 1.37× (c1), 2.93× (c8), 3.24× (c12),
+    pipelined GET 1.06–1.69× (c12 P16: 600k vs 355k); p99 lower in 16 of 18 cases (×0.31–0.95), higher for
+    unpipelined c1 SET/GET (×1.26/1.35: a request forwarded to a sleeping owner core pays a doorbell IPI and a
+    wake). Same-day single queue (c38f6dd) with the same client settings: SET c12 P16 218k, GET c12 P16 228k
+    (multiqueue 2.6–2.9×).
+  - Follow-ups: EVENT_IDX (kicks are 50–100 % of TX frames under load: vhost drains fast and re-enables notifications;
+    saves guest CPU, not client-bound numbers); spare listeners / a listen backlog; c1 latency to a sleeping owner (a
+    longer spin for cores that own keys, or polling the mesh briefly before arming); miri now takes ~170 s (the
+    stress tests): trim under `cfg(miri)`; a stale pair that passes the `LIVE_INSTANCE` check just as another core
+    drops the device and re-inits could still write the entry (teardown-with-pairs-out only, not a production path);
+    the arm path for an APIC ID above 254 is tested only at the entry level.
+  - Gate: `ci --full` (end of M4) passed 14/14; one earlier `ci --full` run failed one host test that could not be
+    identified (the host-test stage prints only to the terminal and the output was cut); 6 standalone runs, the
+    stress tests 15× under full CPU load and the next `ci --full` passed. Follow-up: log the host-test stage to
+    `target/xtask-logs/` like the other stages.
+  - Also fixed before the commit: two threaded stress tests in `crates/virtio/tests/stress.rs` hung instead of failing
+    when an assertion failed on the driver side (the other thread waited for ever; found as a 2-hour-old stuck run of
+    a mutation check): a `StopOnDrop` guard sets the stop flag on every exit, panics included, and every wait checks
+    it; checked by injecting a failing assertion (fails in 0.00 s).

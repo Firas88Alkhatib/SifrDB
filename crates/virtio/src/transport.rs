@@ -4,9 +4,10 @@
 //!
 //! The order is the spec's: [`reset`] (write 0, wait until it reads 0), [`negotiate`] (ACKNOWLEDGE, DRIVER, features,
 //! FEATURES_OK and its read-back), [`disable_config_msix`], per queue [`queue_size`] then [`enable_queue`] (addresses,
-//! no MSI-X vector, `queue_enable = 1` last), the driver posts its receive buffers, then [`driver_ok`]. No queue is
-//! notified before DRIVER_OK. Every step that fails after the reset sets FAILED before returning its error (3.1.1:
-//! "the driver SHOULD set the FAILED status bit"); the caller then resets the device before freeing its memory.
+//! no MSI-X vector, or [`enable_queue_with_vector`]'s, `queue_enable = 1` last), the driver posts its receive
+//! buffers, then [`driver_ok`]. No queue is notified before DRIVER_OK. Every step that fails after the reset sets
+//! FAILED before returning its error (3.1.1: "the driver SHOULD set the FAILED status bit"); the caller then resets
+//! the device before freeing its memory.
 
 use core::mem::offset_of;
 
@@ -107,7 +108,8 @@ pub enum InitError {
     FeaturesRejected,
     /// The queue does not exist (its `queue_size` reads 0).
     QueueMissing(u16),
-    /// `queue_msix_vector` (`Some(queue)`) or `config_msix_vector` (`None`) did not read back `NO_VECTOR`.
+    /// `queue_msix_vector` (`Some(queue)`) or `config_msix_vector` (`None`) did not read back what was written
+    /// (or, for a queue given a vector, `NO_VECTOR`).
     MsixVector(Option<u16>),
     /// The status read back after DRIVER_OK has DEVICE_NEEDS_RESET or FAILED set, or lacks DRIVER_OK.
     DeviceError(u8),
@@ -248,19 +250,38 @@ pub struct QueueAddrs {
 /// Configures queue `index` (after [`queue_size`]): size, ring addresses, no MSI-X vector (read back), then
 /// `queue_enable = 1`, last (4.1.4.3.2). Returns the queue's `queue_notify_off`.
 pub fn enable_queue(cfg: &impl CommonCfg, index: u16, size: u16, addrs: QueueAddrs) -> Result<u16, InitError> {
+    enable_queue_with_vector(cfg, index, size, addrs, NO_VECTOR).map(|(notify_off, _)| notify_off)
+}
+
+/// [`enable_queue`] with MSI-X table entry `vector` for the queue's interrupts (MSI-X enabled in the PCI capability
+/// first, as Linux does), or [`NO_VECTOR`]. Returns `queue_notify_off` and the vector the device took: `None` if it
+/// read back `NO_VECTOR` (4.1.4.3: the device could not map it, e.g. past its table; the queue then works without
+/// interrupts). A read-back of any other value is `MsixVector` (FAILED), as is anything but `NO_VECTOR` when
+/// `NO_VECTOR` was written.
+pub fn enable_queue_with_vector(
+    cfg: &impl CommonCfg,
+    index: u16,
+    size: u16,
+    addrs: QueueAddrs,
+    vector: u16,
+) -> Result<(u16, Option<u16>), InitError> {
     cfg.write_u16(common::QUEUE_SELECT, index);
     cfg.write_u16(common::QUEUE_SIZE, size);
     cfg.write_u64(common::QUEUE_DESC, addrs.desc);
     cfg.write_u64(common::QUEUE_DRIVER, addrs.driver);
     cfg.write_u64(common::QUEUE_DEVICE, addrs.device);
-    cfg.write_u16(common::QUEUE_MSIX_VECTOR, NO_VECTOR);
-    if cfg.read_u16(common::QUEUE_MSIX_VECTOR) != NO_VECTOR {
-        fail(cfg);
-        return Err(InitError::MsixVector(Some(index)));
-    }
+    cfg.write_u16(common::QUEUE_MSIX_VECTOR, vector);
+    let taken = match cfg.read_u16(common::QUEUE_MSIX_VECTOR) {
+        NO_VECTOR => None,
+        v if v == vector => Some(v),
+        _ => {
+            fail(cfg);
+            return Err(InitError::MsixVector(Some(index)));
+        }
+    };
     let notify_off = cfg.read_u16(common::QUEUE_NOTIFY_OFF);
     cfg.write_u16(common::QUEUE_ENABLE, 1);
-    Ok(notify_off)
+    Ok((notify_off, taken))
 }
 
 /// Sets DRIVER_OK (step 8 of 3.1.1) and checks the status read back: DRIVER_OK set, neither DEVICE_NEEDS_RESET nor

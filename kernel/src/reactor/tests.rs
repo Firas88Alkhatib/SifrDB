@@ -15,14 +15,15 @@ use core::{
 };
 
 use super::{
-    DevicePoll, DevicePollError, Elapsed, RequestError, SpawnError, SpawnOnError, TASK_SLOT, TASKS, block_on,
-    device_polls, halts, is_sleeping, kinds, live_tasks, polls_device, request, requests_in_flight, requests_served,
-    set_device_poll, sleep, sleep_until, spawn, spawn_on, stale_replies, take_device_poll, timeout, timers_armed,
+    DevicePoll, DevicePollError, DeviceSleep, Elapsed, IDLE_SPIN, RequestError, SpawnError, SpawnOnError, TASK_SLOT,
+    TASKS, block_on, device_polls, device_wakes, halts, is_sleeping, kinds, live_tasks, polls_device, request,
+    requests_in_flight, requests_served, set_device_poll, sleep, sleep_calloffs, sleep_until, spawn, spawn_on,
+    spurious_wakes, stale_replies, take_device_poll, timeout, timers_armed,
 };
 use crate::{
     cpu::{
-        cpu_count, get_cpu_id,
-        idt::TIMER_VECTOR,
+        apic_id_of, cpu_count, get_cpu_id,
+        idt::{DEVICE_VECTOR, TIMER_VECTOR},
         per_cpu::{get_cpu_info, with_local_apic},
         smp::{
             barrier::SpinBarrier,
@@ -1704,8 +1705,9 @@ fn remove_device(_: usize) -> u64 {
     }
 }
 
-/// A core with a device polls it on every pass and never halts, even when the device reports no work, while a core
-/// without one still sleeps; once the device is taken back, the core sleeps again and the device is no longer polled.
+/// A core with a device that cannot interrupt it (`DevicePoll::arm`'s default) polls it on every pass and never halts,
+/// even when the device reports no work, while a core without one still sleeps; once the device is taken back, the core
+/// sleeps again and the device is no longer polled.
 #[test_case]
 fn a_core_with_a_device_busy_polls_it_while_the_others_still_sleep() {
     if cores() < 3 {
@@ -1798,4 +1800,605 @@ fn block_on_polls_the_bsps_device_and_a_poll_cannot_install_or_remove_one() {
     // After removal, `block_on` no longer polls it.
     block_on(sleep(Duration::from_millis(1)));
     assert_eq!(BSP_DEVICE_POLLS.load(Ordering::Relaxed), polls);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Adaptive idle (roadmap 4.3c, ADR 0009)
+
+/// Work a synthetic device "received" (published by the test's core) and took (its owner core's `poll`).
+static SYN_WORK: AtomicU64 = AtomicU64::new(0);
+static SYN_TAKEN: AtomicU64 = AtomicU64::new(0);
+/// The synthetic device's interrupt is armed (its owner is about to sleep or sleeps).
+static SYN_ARMED: AtomicBool = AtomicBool::new(false);
+static SYN_ARMS: AtomicU64 = AtomicU64::new(0);
+/// Interrupts the "device" raised.
+static SYN_RAISED: AtomicU64 = AtomicU64::new(0);
+/// The synthetic device reports work on every pass (its core never arms it).
+static SYN_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// A device like a NIC queue with an interrupt: work arrives from outside (another core stands in for the device),
+/// `arm` enables the interrupt and fences, `has_pending` re-checks, `disarm` suppresses again.
+struct SyntheticDevice;
+
+impl DevicePoll for SyntheticDevice {
+    fn poll(&mut self) -> bool {
+        let work = SYN_WORK.load(Ordering::Acquire);
+        if work == SYN_TAKEN.load(Ordering::Relaxed) {
+            // `SYN_BUSY` (hardening tests): a device with work on every pass.
+            return SYN_BUSY.load(Ordering::Relaxed);
+        }
+        SYN_TAKEN.store(work, Ordering::Release);
+        true
+    }
+
+    fn arm(&mut self) -> DeviceSleep {
+        SYN_ARMED.store(true, Ordering::Relaxed);
+        // The driver's half of the store-buffering pair (as `SplitQueue::enable_interrupts`).
+        core::sync::atomic::fence(Ordering::SeqCst);
+        bump_relaxed(&SYN_ARMS);
+        DeviceSleep::Until(None)
+    }
+
+    fn has_pending(&self) -> bool {
+        SYN_WORK.load(Ordering::Acquire) != SYN_TAKEN.load(Ordering::Relaxed)
+    }
+
+    fn disarm(&mut self) {
+        SYN_ARMED.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The device's side of a completion: publish the work, full fence (the locked add), then interrupt the owner if it
+/// armed the interrupt (as QEMU's `virtio_should_notify` after `smp_mb`).
+fn synthetic_arrival(apic: u32) {
+    SYN_WORK.fetch_add(1, Ordering::SeqCst);
+    if SYN_ARMED.load(Ordering::SeqCst) {
+        SYN_RAISED.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: this core finished `per_cpu_init`; the closure does not re-enter `with_local_apic`; the target
+        // handles `DEVICE_VECTOR` with an EOI.
+        unsafe { with_local_apic(|lapic| lapic.send_ipi(apic, DEVICE_VECTOR)) };
+    }
+}
+
+fn install_synthetic_device(_: usize) -> u64 {
+    match set_device_poll(alloc::boxed::Box::new(SyntheticDevice)) {
+        Ok(()) => 0,
+        Err(refused) => 1 + refused.error as u64,
+    }
+}
+
+/// A small xorshift for delays (no dependency; the seed is the TSC, logged).
+fn xorshift(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+/// An idle core with a device that can interrupt it halts (it does not busy-poll), and work that arrives at any
+/// moment around its arm point (random gaps after the last work was taken, most within ±20 µs of `IDLE_SPIN`: while
+/// it still spins, while it arms and re-checks, while it halts) is always taken: no lost wake-up. The device interrupt
+/// is what wakes it (no timer is armed: `Until(None)`, no task, no message).
+#[test_case]
+fn an_idle_core_with_an_interrupting_device_halts_and_never_misses_work() {
+    let dev_core = 1;
+    if cores() < 2 {
+        return;
+    }
+    let apic = apic_id_of(dev_core).expect("CPU 1 has an APIC ID");
+    SYN_WORK.store(0, Ordering::SeqCst);
+    SYN_TAKEN.store(0, Ordering::SeqCst);
+    SYN_ARMED.store(false, Ordering::SeqCst);
+    let (halts0, wakes0, spurious0, arms0) =
+        (halts(dev_core), device_wakes(dev_core), spurious_wakes(dev_core), SYN_ARMS.load(Ordering::Relaxed));
+    let raised0 = SYN_RAISED.load(Ordering::Relaxed);
+    assert_eq!(run_on(dev_core, install_synthetic_device, 0), Ok(0), "install refused");
+    // Idle with a device: it arms and sleeps instead of polling.
+    assert!(spin_until(Duration::from_secs(2), || is_sleeping(dev_core)), "CPU {dev_core} never slept with its device");
+    assert!(SYN_ARMED.load(Ordering::SeqCst), "asleep without its device armed");
+    let polls = device_polls(dev_core);
+    time::busy_wait(Duration::from_millis(5));
+    assert!(device_polls(dev_core) <= polls + 1, "a sleeping core kept polling its device");
+
+    const ROUNDS: u64 = 1000;
+    /// Half-width of the window around the arm point most rounds land in.
+    const NEAR: u64 = 20_000;
+    let mut seed = time::tsc::read() | 1;
+    info!("reactor: lost-wake rounds, seed {seed:#x}");
+    let spin = ns(IDLE_SPIN);
+    let mut worst = 0;
+    for round in 0..ROUNDS {
+        // A quarter anywhere from at once to well into the halt; the rest within ±20 µs of the arm point.
+        let r = xorshift(&mut seed);
+        let gap = if r % 4 == 0 { r / 4 % (2 * spin) } else { spin - NEAR + r / 4 % (2 * NEAR) };
+        time::busy_wait(Duration::from_nanos(gap));
+        let sent = time::now();
+        synthetic_arrival(apic);
+        let want = round + 1;
+        assert!(
+            spin_until(Duration::from_secs(2), || SYN_TAKEN.load(Ordering::Acquire) >= want),
+            "round {round} (gap {gap} ns): the work was never taken (armed {}, sleeping {})",
+            SYN_ARMED.load(Ordering::SeqCst),
+            is_sleeping(dev_core)
+        );
+        worst = worst.max((time::now() - sent).as_nanos() as u64);
+    }
+    assert_eq!(run_on(dev_core, remove_device, 0), Ok(0), "removal refused");
+    let (halted, woke, spurious) =
+        (halts(dev_core) - halts0, device_wakes(dev_core) - wakes0, spurious_wakes(dev_core) - spurious0);
+    let raised = SYN_RAISED.load(Ordering::Relaxed) - raised0;
+    info!(
+        "reactor: {ROUNDS} arrivals around the arm point: {halted} halts, {woke} device wakes ({spurious} spurious), \
+         {} arms, {raised} interrupts raised, worst {worst} ns to take",
+        SYN_ARMS.load(Ordering::Relaxed) - arms0
+    );
+    assert!(halted > 0 && woke > 0, "the device never woke a halted core: the rounds tested nothing");
+    assert!(raised > 0, "never interrupted");
+    assert!(woke <= raised, "more device wakes than interrupts");
+    assert!(!SYN_ARMED.load(Ordering::SeqCst), "left armed after its removal");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Hardening (test-engineer, roadmap 4.3c): the idle-spin boundary and busy cores, device deadlines already past,
+// spurious device interrupts and their EOI, a doorbell and a device interrupt together. Every test installs its device
+// on CPU 1 and takes it back before it ends; the statics are reset at the start of each test.
+
+/// `PerCPU::device_irqs` of this core.
+fn device_irqs_here(_: usize) -> u64 {
+    // SAFETY: tests run on cores past `per_cpu_init`.
+    unsafe { get_cpu_info() }.device_irqs.load(Ordering::Relaxed)
+}
+
+/// `PacedDevice` modes: work on every pass, once every `IDLE_SPIN / 4`, or never.
+const PACE_BUSY: u64 = 0;
+const PACE_GAPS: u64 = 1;
+const PACE_IDLE: u64 = 2;
+static PACE_MODE: AtomicU64 = AtomicU64::new(PACE_BUSY);
+static PACE_POLLS: AtomicU64 = AtomicU64::new(0);
+static PACE_WORKS: AtomicU64 = AtomicU64::new(0);
+static PACE_ARMS: AtomicU64 = AtomicU64::new(0);
+/// The shortest and the latest time from the device's last work to an `arm`, in ns.
+static PACE_MIN_GAP: AtomicU64 = AtomicU64::new(u64::MAX);
+static PACE_LAST_GAP: AtomicU64 = AtomicU64::new(0);
+
+/// A device whose work comes as `PACE_MODE` says; every `arm` records how long after the last work it came.
+struct PacedDevice {
+    last_work: u64,
+}
+
+impl DevicePoll for PacedDevice {
+    fn poll(&mut self) -> bool {
+        bump_relaxed(&PACE_POLLS);
+        let now = time::now().as_nanos();
+        let work = match PACE_MODE.load(Ordering::Relaxed) {
+            PACE_BUSY => true,
+            PACE_GAPS => now.saturating_sub(self.last_work) >= ns(IDLE_SPIN) / 4,
+            _ => false,
+        };
+        if work {
+            self.last_work = now;
+            bump_relaxed(&PACE_WORKS);
+        }
+        work
+    }
+
+    fn arm(&mut self) -> DeviceSleep {
+        let gap = time::now().as_nanos().saturating_sub(self.last_work);
+        PACE_MIN_GAP.fetch_min(gap, Ordering::Relaxed);
+        PACE_LAST_GAP.store(gap, Ordering::Relaxed);
+        bump_relaxed(&PACE_ARMS);
+        // In `PACE_GAPS` the next work is due at a known moment (like a device's own timer): wake for it.
+        let next = (PACE_MODE.load(Ordering::Relaxed) == PACE_GAPS)
+            .then(|| time::Instant::from_nanos(self.last_work + ns(IDLE_SPIN) / 4));
+        DeviceSleep::Until(next)
+    }
+}
+
+fn install_paced_device(_: usize) -> u64 {
+    match set_device_poll(alloc::boxed::Box::new(PacedDevice { last_work: time::now().as_nanos() })) {
+        Ok(()) => 0,
+        Err(refused) => 1 + refused.error as u64,
+    }
+}
+
+/// A core whose device has work on every pass never arms it and never halts; one whose work comes every
+/// `IDLE_SPIN / 4` arms only after a vCPU stall (if ever); an idle one arms and sleeps. Every `arm` comes at least
+/// `IDLE_SPIN` after the device's last work (the boundary: a core with a device spins `IDLE_SPIN`, not `IDLE_POLL`).
+/// Robust to host preemption: a stalled vCPU only lengthens the gap the assertion bounds from below.
+#[test_case]
+fn a_busy_core_never_arms_its_device_and_an_idle_one_arms_only_idle_spin_after_its_last_work() {
+    cores();
+    let dev = 1;
+    PACE_MODE.store(PACE_BUSY, Ordering::Relaxed);
+    PACE_MIN_GAP.store(u64::MAX, Ordering::Relaxed);
+    let window = Duration::from_nanos(20 * ns(IDLE_SPIN));
+    assert_eq!(run_on(dev, install_paced_device, 0), Ok(0), "install refused");
+    // After the install: the halt the call ended was counted before the call ran.
+    let (arms0, halts0, polls0) = (PACE_ARMS.load(Ordering::Relaxed), halts(dev), PACE_POLLS.load(Ordering::Relaxed));
+    time::busy_wait(window);
+    let busy_polls = PACE_POLLS.load(Ordering::Relaxed) - polls0;
+    assert!(busy_polls > 100, "the busy device was polled only {busy_polls} times");
+    assert_eq!(PACE_ARMS.load(Ordering::Relaxed), arms0, "a core with work on every pass armed its device");
+    assert_eq!(halts(dev), halts0, "a core with work on every pass halted");
+    assert!(!is_sleeping(dev), "a busy core announced a sleep");
+
+    let works0 = PACE_WORKS.load(Ordering::Relaxed);
+    PACE_MODE.store(PACE_GAPS, Ordering::Relaxed);
+    time::busy_wait(window);
+    let gap_works = PACE_WORKS.load(Ordering::Relaxed) - works0;
+    let gap_arms = PACE_ARMS.load(Ordering::Relaxed) - arms0;
+    assert!(gap_works >= 10, "only {gap_works} works every IDLE_SPIN / 4");
+
+    PACE_MODE.store(PACE_IDLE, Ordering::Relaxed);
+    let arms1 = PACE_ARMS.load(Ordering::Relaxed);
+    assert!(
+        spin_until(Duration::from_secs(2), || PACE_ARMS.load(Ordering::Relaxed) > arms1 && is_sleeping(dev)),
+        "an idle core with an interrupting device never armed it and slept"
+    );
+    assert_eq!(run_on(dev, remove_device, 0), Ok(0), "removal refused");
+    let min = PACE_MIN_GAP.load(Ordering::Relaxed);
+    info!(
+        "reactor: idle spin {} ns: {busy_polls} busy polls without an arm; {gap_works} works every IDLE_SPIN/4 with \
+         {gap_arms} arms; idle core armed {} ns after its last work; shortest gap to an arm {min} ns",
+        ns(IDLE_SPIN),
+        PACE_LAST_GAP.load(Ordering::Relaxed)
+    );
+    assert!(
+        min >= ns(IDLE_SPIN),
+        "a device was armed {min} ns after its last work (IDLE_SPIN is {} ns)",
+        ns(IDLE_SPIN)
+    );
+}
+
+/// `DueDevice` rounds in all, done, those whose deadline was past at `arm`, and of those the ones where the core
+/// halted before the poll that served the deadline; the worst lateness (ns).
+static DUE_TOTAL: AtomicU64 = AtomicU64::new(0);
+static DUE_DONE: AtomicU64 = AtomicU64::new(0);
+static DUE_PAST: AtomicU64 = AtomicU64::new(0);
+static DUE_HALTED_PAST: AtomicU64 = AtomicU64::new(0);
+static DUE_WORST_LATE: AtomicU64 = AtomicU64::new(0);
+
+/// A device with its own deadlines (like smoltcp's retransmits): each round's deadline is set at the first `arm` after
+/// the previous one was served, at a random point from 30 µs before to 60 µs after it, and served (work) by the first
+/// poll at or after it. No input ever arrives: only the reactor's timer (or calling the sleep off) brings the poll.
+struct DueDevice {
+    seed: u64,
+    due: Option<u64>,
+    /// `halts` when an `arm` found the deadline already past.
+    past_halts: Option<u64>,
+}
+
+impl DevicePoll for DueDevice {
+    fn poll(&mut self) -> bool {
+        let now = time::now().as_nanos();
+        let Some(due) = self.due.filter(|&due| now >= due) else { return false };
+        if self.past_halts.take().is_some_and(|h| h != halts(get_cpu_id())) {
+            bump_relaxed(&DUE_HALTED_PAST);
+        }
+        DUE_WORST_LATE.fetch_max(now - due, Ordering::Relaxed);
+        self.due = None;
+        DUE_DONE.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    fn arm(&mut self) -> DeviceSleep {
+        let now = time::now().as_nanos();
+        if self.due.is_none() && DUE_DONE.load(Ordering::Relaxed) < DUE_TOTAL.load(Ordering::Relaxed) {
+            self.due = Some((now + xorshift(&mut self.seed) % 90_000).saturating_sub(30_000));
+        }
+        if let Some(due) = self.due
+            && due <= now
+            && self.past_halts.is_none()
+        {
+            self.past_halts = Some(halts(get_cpu_id()));
+            bump_relaxed(&DUE_PAST);
+        }
+        DeviceSleep::Until(self.due.map(time::Instant::from_nanos))
+    }
+}
+
+fn install_due_device(seed: usize) -> u64 {
+    match set_device_poll(alloc::boxed::Box::new(DueDevice { seed: seed as u64 | 1, due: None, past_halts: None })) {
+        Ok(()) => 0,
+        Err(refused) => 1 + refused.error as u64,
+    }
+}
+
+/// A device's deadline that is already past when its core would sleep calls the sleep off: the core does not halt
+/// (not even briefly on a zero-delay timer) before the poll that serves it. A deadline just ahead arms the LAPIC timer
+/// and the core wakes for it (nothing else wakes it: no input, no task, no timer). Once the device has no deadline
+/// left, the core sleeps (it does not keep polling).
+#[test_case]
+fn a_device_deadline_already_past_calls_the_sleep_off_and_one_just_ahead_wakes_the_core() {
+    cores();
+    let dev = 1;
+    const ROUNDS: u64 = 300;
+    DUE_TOTAL.store(ROUNDS, Ordering::Relaxed);
+    for c in [&DUE_DONE, &DUE_PAST, &DUE_HALTED_PAST, &DUE_WORST_LATE] {
+        c.store(0, Ordering::Relaxed);
+    }
+    let seed = time::tsc::read();
+    let halts0 = halts(dev);
+    assert_eq!(run_on(dev, install_due_device, seed as usize), Ok(0), "install refused");
+    for round in 0..ROUNDS {
+        assert!(
+            spin_until(Duration::from_secs(1), || DUE_DONE.load(Ordering::Acquire) > round),
+            "round {round} (seed {seed:#x}): CPU {dev} slept through its device's deadline (sleeping {})",
+            is_sleeping(dev)
+        );
+    }
+    // No deadline left: it sleeps.
+    assert!(spin_until(Duration::from_secs(2), || is_sleeping(dev)), "CPU {dev} kept polling with nothing due");
+    assert_eq!(run_on(dev, remove_device, 0), Ok(0), "removal refused");
+    let (past, halted_past) = (DUE_PAST.load(Ordering::Relaxed), DUE_HALTED_PAST.load(Ordering::Relaxed));
+    let halted = halts(dev) - halts0;
+    info!(
+        "reactor: {ROUNDS} device deadlines (seed {seed:#x}): {past} already past at arm, {halted} halts, worst {} ns \
+         late",
+        DUE_WORST_LATE.load(Ordering::Relaxed)
+    );
+    assert!(past > 0, "no deadline was past at arm: the call-off path was not exercised");
+    assert!(halted > 0, "no deadline ahead was slept for");
+    assert_eq!(halted_past, 0, "the core halted with its device's deadline already past ({past} such rounds)");
+}
+
+/// What `CallOffDevice::arm` answers: 0 a deadline long past, 1 `Busy`, 2 `Poll`, 3 `Until(None)`.
+static CALLOFF_MODE: AtomicU64 = AtomicU64::new(3);
+/// `CallOffDevice`: armed now (between `arm` and `disarm`), polls that found it armed, polls since the last `arm`, the
+/// most of those before an `arm` in mode 0 (after the first), and arms in all.
+static CALLOFF_ARMED: AtomicBool = AtomicBool::new(false);
+static CALLOFF_POLLED_ARMED: AtomicU64 = AtomicU64::new(0);
+static CALLOFF_POLLS: AtomicU64 = AtomicU64::new(0);
+static CALLOFF_MAX_POLLS: AtomicU64 = AtomicU64::new(0);
+static CALLOFF_ARMS: AtomicU64 = AtomicU64::new(0);
+
+/// A device that never has work and answers `arm` as `CALLOFF_MODE` says, recording whether `poll` ever runs armed.
+struct CallOffDevice;
+
+impl DevicePoll for CallOffDevice {
+    fn poll(&mut self) -> bool {
+        if CALLOFF_ARMED.load(Ordering::Relaxed) {
+            bump_relaxed(&CALLOFF_POLLED_ARMED);
+        }
+        bump_relaxed(&CALLOFF_POLLS);
+        false
+    }
+
+    fn arm(&mut self) -> DeviceSleep {
+        let polls = CALLOFF_POLLS.swap(0, Ordering::Relaxed);
+        let arms = CALLOFF_ARMS.load(Ordering::Relaxed);
+        CALLOFF_ARMS.store(arms + 1, Ordering::Release);
+        match CALLOFF_MODE.load(Ordering::Acquire) {
+            0 => {
+                if arms > 0 {
+                    CALLOFF_MAX_POLLS.fetch_max(polls, Ordering::Relaxed);
+                }
+                CALLOFF_ARMED.store(true, Ordering::Relaxed);
+                DeviceSleep::Until(Some(time::Instant::from_nanos(1)))
+            }
+            1 => DeviceSleep::Busy,
+            2 => DeviceSleep::Poll,
+            _ => {
+                CALLOFF_ARMED.store(true, Ordering::Relaxed);
+                DeviceSleep::Until(None)
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        CALLOFF_ARMED.store(false, Ordering::Relaxed);
+    }
+}
+
+fn install_calloff_device(_: usize) -> u64 {
+    match set_device_poll(alloc::boxed::Box::new(CallOffDevice)) {
+        Ok(()) => 0,
+        Err(refused) => 1 + refused.error as u64,
+    }
+}
+
+/// Each reason a sleep is called off is counted (`sleep_calloffs`): a device deadline already past (the device is
+/// disarmed again before its next poll, the core never halts, and the sleep is tried again after one pass, not after a
+/// fresh `IDLE_SPIN`), a device with work (`Busy`) and one that cannot arm (`Poll`, the core keeps polling); with no
+/// deadline the core sleeps.
+#[test_case]
+fn every_called_off_sleep_is_counted_and_a_past_deadline_retries_after_one_pass() {
+    cores();
+    let dev = 1;
+    CALLOFF_MODE.store(3, Ordering::SeqCst);
+    for c in [&CALLOFF_POLLED_ARMED, &CALLOFF_POLLS, &CALLOFF_MAX_POLLS, &CALLOFF_ARMS] {
+        c.store(0, Ordering::SeqCst);
+    }
+    CALLOFF_ARMED.store(false, Ordering::SeqCst);
+    assert_eq!(run_on(dev, install_calloff_device, 0), Ok(0), "install refused");
+    assert!(spin_until(Duration::from_secs(2), || is_sleeping(dev)), "CPU {dev} did not sleep with no deadline");
+    let mut prev = sleep_calloffs(dev);
+
+    // A deadline long past: called off at every attempt, one pass apart.
+    CALLOFF_ARMS.store(0, Ordering::SeqCst);
+    CALLOFF_MODE.store(0, Ordering::SeqCst);
+    // Wake it (a call is work: the next arm comes after a fresh idle spin, then the past ones one pass apart).
+    assert_eq!(run_on(dev, |_| 0, 0), Ok(0));
+    const PAST: u64 = 200;
+    assert!(
+        spin_until(Duration::from_secs(2), || CALLOFF_ARMS.load(Ordering::Acquire) > PAST),
+        "CPU {dev} armed {} times in 2 s with a past deadline",
+        CALLOFF_ARMS.load(Ordering::Relaxed)
+    );
+    let halts0 = halts(dev);
+    let arms0 = CALLOFF_ARMS.load(Ordering::Acquire);
+    time::busy_wait(Duration::from_millis(5));
+    let (arms, halted) = (CALLOFF_ARMS.load(Ordering::Acquire) - arms0, halts(dev) - halts0);
+    let c = sleep_calloffs(dev);
+    let max_polls = CALLOFF_MAX_POLLS.load(Ordering::Relaxed);
+    let past = c.past_deadline - prev.past_deadline;
+    prev = c;
+
+    // `Busy` and `Poll`: called off (after each idle spin), counted.
+    CALLOFF_MODE.store(1, Ordering::SeqCst);
+    let busy = spin_until(Duration::from_secs(1), || sleep_calloffs(dev).busy > prev.busy + 2);
+    CALLOFF_MODE.store(2, Ordering::SeqCst);
+    let poll = spin_until(Duration::from_secs(1), || sleep_calloffs(dev).cannot_arm > prev.cannot_arm + 2);
+    CALLOFF_MODE.store(3, Ordering::SeqCst);
+    let slept = spin_until(Duration::from_secs(2), || is_sleeping(dev));
+    assert_eq!(run_on(dev, remove_device, 0), Ok(0), "removal refused");
+    info!(
+        "reactor: past-deadline call-offs: {arms} arms and {halted} halts in 5 ms, at most {max_polls} polls between \
+         two; {:?}",
+        sleep_calloffs(dev)
+    );
+    assert_eq!(CALLOFF_POLLED_ARMED.load(Ordering::Relaxed), 0, "the device was polled armed (not disarmed)");
+    assert!(past > PAST, "{past} past-deadline call-offs counted for more than {PAST} arms");
+    assert_eq!(halted, 0, "CPU {dev} halted with its device's deadline past");
+    assert!(max_polls <= 2, "{max_polls} passes between two arms after a past-deadline call-off (a fresh idle spin)");
+    assert!(arms > 10, "only {arms} arms in 5 ms: the past-deadline sleep is not retried after one pass");
+    assert!(busy, "`Busy` call-offs not counted: {:?}", sleep_calloffs(dev));
+    assert!(poll, "`Poll` call-offs not counted: {:?}", sleep_calloffs(dev));
+    assert!(slept, "CPU {dev} did not sleep again with no deadline");
+}
+
+/// Spurious device interrupts (no work) on a sleeping core each wake it once, are counted (`device_wakes` and
+/// `spurious_wakes`), and it goes back to sleep; the second arriving at all shows the handler's EOI (a missing EOI
+/// blocks every later interrupt of its priority class). One arriving while the core is awake and its device disarmed
+/// is only counted (`device_irqs`), not a wake. Work afterwards is still taken.
+#[test_case]
+fn spurious_device_interrupts_are_counted_harmless_and_each_one_is_acknowledged() {
+    cores();
+    let dev = 1;
+    let apic = apic_id_of(dev).expect("CPU 1 has an APIC ID");
+    SYN_WORK.store(0, Ordering::SeqCst);
+    SYN_TAKEN.store(0, Ordering::SeqCst);
+    SYN_ARMED.store(false, Ordering::SeqCst);
+    SYN_BUSY.store(false, Ordering::SeqCst);
+    let send = || {
+        // SAFETY: this core finished `per_cpu_init`; the closure does not re-enter `with_local_apic`; CPU 1 handles
+        // `DEVICE_VECTOR` (count and EOI).
+        unsafe { with_local_apic(|lapic| lapic.send_ipi(apic, DEVICE_VECTOR)) };
+    };
+    let asleep = || is_sleeping(dev) && SYN_ARMED.load(Ordering::SeqCst);
+    assert_eq!(run_on(dev, install_synthetic_device, 0), Ok(0), "install refused");
+    let irqs0 = run_on(dev, device_irqs_here, 0).expect("call failed");
+    let (wakes0, spurious0) = (device_wakes(dev), spurious_wakes(dev));
+    for k in 1..=2 {
+        assert!(spin_until(Duration::from_secs(2), asleep), "CPU {dev} did not sleep armed before interrupt {k}");
+        send();
+        assert!(
+            spin_until(Duration::from_secs(1), || device_wakes(dev) >= wakes0 + k),
+            "spurious device interrupt {k} did not wake CPU {dev} (after the first: a missing EOI)"
+        );
+        assert!(
+            spin_until(Duration::from_secs(1), || spurious_wakes(dev) >= spurious0 + k),
+            "spurious device interrupt {k} was not counted as spurious"
+        );
+    }
+    // Real work after them still wakes it. (The sleep flag goes up before the re-check: work published right then is
+    // found by it and the sleep called off, no wake. A short wait puts the arrival in the `hlt` in all but a stalled
+    // vCPU's case, hence the range for `device_wakes` below.)
+    assert!(spin_until(Duration::from_secs(2), asleep), "CPU {dev} did not sleep again after spurious interrupts");
+    time::busy_wait(Duration::from_micros(200));
+    synthetic_arrival(apic);
+    assert!(spin_until(Duration::from_secs(1), || SYN_TAKEN.load(Ordering::Acquire) >= 1), "work lost after them");
+    // Awake and disarmed (the device busy: never armed again): an interrupt is only counted.
+    SYN_BUSY.store(true, Ordering::SeqCst);
+    time::busy_wait(Duration::from_nanos(3 * ns(IDLE_SPIN)));
+    assert!(!SYN_ARMED.load(Ordering::SeqCst) && !is_sleeping(dev), "a busy core armed its device");
+    let wakes_busy = device_wakes(dev);
+    send();
+    time::busy_wait(Duration::from_millis(1));
+    let irqs = run_on(dev, device_irqs_here, 0).expect("call failed (a missing EOI blocks the call IPI)") - irqs0;
+    assert_eq!(device_wakes(dev), wakes_busy, "an interrupt on an awake core counted as a wake");
+    SYN_BUSY.store(false, Ordering::SeqCst);
+    assert!(spin_until(Duration::from_secs(2), asleep), "CPU {dev} did not sleep again after its busy phase");
+    time::busy_wait(Duration::from_micros(200));
+    synthetic_arrival(apic);
+    assert!(spin_until(Duration::from_secs(1), || SYN_TAKEN.load(Ordering::Acquire) >= 2), "work lost at the end");
+    assert_eq!(run_on(dev, remove_device, 0), Ok(0), "removal refused");
+    let (wakes, spurious) = (device_wakes(dev) - wakes0, spurious_wakes(dev) - spurious0);
+    info!("reactor: spurious device interrupts: {irqs} handled, {wakes} device wakes, {spurious} spurious");
+    assert_eq!(irqs, 4, "device interrupts handled on CPU {dev} (2 spurious, 1 work, 1 while awake)");
+    assert_eq!(spurious, 2, "spurious wakes");
+    assert!((2..=4).contains(&wakes), "{wakes} device wakes (2 spurious, up to 2 for work)");
+}
+
+/// Round handshake of the device side (a task on CPU 2) in the next test: fire round `GO` at `AT` (ns).
+static TOGETHER_GO: AtomicU64 = AtomicU64::new(0);
+static TOGETHER_AT: AtomicU64 = AtomicU64::new(0);
+static TOGETHER_FIRED: AtomicU64 = AtomicU64::new(0);
+
+/// On CPU 2 (blocks its reactor for the whole test): the "device" completing work for CPU 1 at the moment the BSP
+/// names, round after round.
+async fn together_device(rounds: usize) {
+    let apic = apic_id_of(1).expect("CPU 1 has an APIC ID");
+    for r in 1..=rounds as u64 {
+        while TOGETHER_GO.load(Ordering::Acquire) < r {
+            core::hint::spin_loop();
+        }
+        let at = TOGETHER_AT.load(Ordering::Relaxed);
+        while time::now().as_nanos() < at {
+            core::hint::spin_loop();
+        }
+        synthetic_arrival(apic);
+        TOGETHER_FIRED.store(r, Ordering::Release);
+    }
+}
+
+/// A mesh message (doorbell IPI) and a device interrupt reaching CPU 1 at the same moment (within ±2 µs; device side
+/// on CPU 2, message from the BSP), with CPU 1 asleep (even rounds) or anywhere around its arm point (odd rounds):
+/// both pieces of work are always taken, whichever interrupt ends the `hlt`.
+#[test_case]
+fn a_doorbell_and_a_device_interrupt_arriving_together_both_get_their_work_taken() {
+    if cores() < 3 {
+        return;
+    }
+    let dev = 1;
+    const ROUNDS: u64 = 300;
+    SYN_WORK.store(0, Ordering::SeqCst);
+    SYN_TAKEN.store(0, Ordering::SeqCst);
+    SYN_ARMED.store(false, Ordering::SeqCst);
+    SYN_BUSY.store(false, Ordering::SeqCst);
+    TOGETHER_GO.store(0, Ordering::SeqCst);
+    TOGETHER_FIRED.store(0, Ordering::SeqCst);
+    let (halts0, wakes0, notes0) = (halts(dev), device_wakes(dev), notes(dev));
+    assert_eq!(run_on(dev, install_synthetic_device, 0), Ok(0), "install refused");
+    assert_eq!(spawn_on(2, together_device, ROUNDS as usize), Ok(()));
+    let mut seed = time::tsc::read() | 1;
+    info!("reactor: doorbell + device rounds, seed {seed:#x}");
+    let spin = ns(IDLE_SPIN);
+    let mut asleep_rounds = 0;
+    for r in 1..=ROUNDS {
+        if r % 2 == 0 {
+            assert!(
+                spin_until(Duration::from_secs(2), || is_sleeping(dev) && SYN_ARMED.load(Ordering::SeqCst)),
+                "round {r}: CPU {dev} never slept armed"
+            );
+        } else {
+            time::busy_wait(Duration::from_nanos(xorshift(&mut seed) % (spin + spin / 4)));
+        }
+        asleep_rounds += u64::from(is_sleeping(dev));
+        let at = time::now().as_nanos() + 20_000;
+        let bsp_at = (at + xorshift(&mut seed) % 4_000).saturating_sub(2_000);
+        TOGETHER_AT.store(at, Ordering::Relaxed);
+        TOGETHER_GO.store(r, Ordering::Release);
+        while time::now().as_nanos() < bsp_at {
+            core::hint::spin_loop();
+        }
+        assert!(mesh::send(dev, note_message()).is_ok(), "send failed");
+        assert!(
+            spin_until(Duration::from_secs(1), || TOGETHER_FIRED.load(Ordering::Acquire) >= r
+                && SYN_TAKEN.load(Ordering::Acquire) >= r
+                && notes(dev) >= notes0 + r),
+            "round {r}: lost work (device fired {}, taken {}, notes {} of {r})",
+            TOGETHER_FIRED.load(Ordering::Acquire),
+            SYN_TAKEN.load(Ordering::Acquire),
+            notes(dev) - notes0
+        );
+    }
+    assert_eq!(run_on(dev, remove_device, 0), Ok(0), "removal refused");
+    let (halted, woke) = (halts(dev) - halts0, device_wakes(dev) - wakes0);
+    info!(
+        "reactor: {ROUNDS} doorbell + device rounds: {asleep_rounds} found CPU {dev} asleep, {halted} halts, {woke} \
+           device wakes"
+    );
+    assert!(asleep_rounds >= ROUNDS / 2, "only {asleep_rounds} rounds found CPU {dev} asleep");
+    assert!(woke > 0, "no round woke CPU {dev} by its device");
 }

@@ -41,9 +41,7 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 - [x] **4.6 Benchmark setup**: [notes](history.md#46-benchmark-setup)
 - [x] **4.3a Tap networking, single queue**: [notes](history.md#43a-tap-networking-single-queue)
 - [x] **4.3b Multiqueue**: [notes](history.md#43b-multiqueue)
-- [ ] **4.3c Adaptive idle**: idle cores stop busy-polling: spin briefly after the last work, then enable the RX
-  queue's interrupt (MSI-X) and `hlt`; polled again on wake. Needs an ADR next to 0003 (interrupts only while idle).
-  Tests: no lost wake-up, wake latency, throughput over tap back above single queue; re-baseline.
+- [x] **4.3c Adaptive idle**: [notes](history.md#43c-adaptive-idle)
 
 ## M5 NVMe
 

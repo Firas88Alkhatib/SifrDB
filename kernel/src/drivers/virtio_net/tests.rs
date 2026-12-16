@@ -629,6 +629,9 @@ fn a_used_ring_protocol_violation_breaks_the_pair_until_reinit() {
     let err = q.reclaim_tx().unwrap_err();
     assert!(matches!(err, NetError::Device(UsedError::IndexOverrun { .. })), "{err:?}");
     assert!(q.is_broken());
+    // A broken pair cannot interrupt: its core keeps polling (and sees `Broken`).
+    assert!(!x86_64::instructions::interrupts::without_interrupts(|| q.arm_rx_interrupt()), "a broken pair armed");
+    assert!(!q.rx_interrupt_armed() && q.rx_interrupt().is_none_or(|e| e.is_masked()), "a broken pair's queue armed");
     assert_eq!(q.reclaim_tx(), Err(NetError::Broken));
     assert_eq!(q.flush(), Err(NetError::Broken));
     assert!(matches!(q.receive(), Err(NetError::Broken)));
@@ -874,4 +877,351 @@ fn take_pair_refuses_every_index_past_the_active_pairs() {
         assert!(net.take_pair(index).is_none(), "pair {index}");
     }
     assert_eq!(net.pairs_out(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Receive interrupts while idle (roadmap 4.3c, ADR 0009)
+
+/// The vector the device holds for queue `index` (selects it; driver-side register, harmless while running).
+fn queue_vector(net: &VirtioNet, index: u16) -> u16 {
+    use transport::CommonCfg;
+    net.common.write_u16(transport::common::QUEUE_SELECT, index);
+    net.common.read_u16(transport::common::QUEUE_MSIX_VECTOR)
+}
+
+/// This core's device interrupts so far.
+fn device_irqs() -> u64 {
+    // SAFETY: tests run after `per_cpu_init`.
+    unsafe { crate::cpu::per_cpu::get_cpu_info() }.device_irqs.load(Ordering::Relaxed)
+}
+
+/// Init enables MSI-X with receive queue 0 on table entry 0 (masked until armed), and no vector for the transmit
+/// queue or configuration changes; arming aims the entry at this core (`DEVICE_VECTOR`, physical, fixed, edge) and
+/// clears `NO_INTERRUPT`; disarming sets it again; dropping the device masks the entry and disables MSI-X.
+#[test_case]
+fn msix_gives_the_receive_queue_a_vector_masked_until_armed_and_drop_disables_it() {
+    use transport::CommonCfg;
+    let mut net = up();
+    let table = net.msix().expect("QEMU's virtio-net has an MSI-X table");
+    assert!(table.is_enabled(), "MSI-X not enabled");
+    assert!(table.len() >= 2, "a table of {} entries", table.len());
+    assert_eq!(queue_vector(&net, 0), 0, "receiveq1's vector");
+    assert_eq!(queue_vector(&net, 1), transport::NO_VECTOR, "transmitq1 has a vector");
+    assert_eq!(net.common.read_u16(transport::common::CONFIG_MSIX_VECTOR), transport::NO_VECTOR);
+    let entry = net.queues().rx_interrupt().expect("pair 0 has no receive interrupt");
+    assert_eq!(entry.index(), 0);
+    assert!(entry.is_masked(), "unmasked before any core armed it");
+    assert!(!net.queues().rx_interrupt_armed());
+
+    let apic = crate::cpu::apic_id_of(get_cpu_id()).expect("an APIC ID");
+    let armed = x86_64::instructions::interrupts::without_interrupts(|| {
+        let armed = net.queues().arm_rx_interrupt();
+        net.queues().disarm_rx_interrupt();
+        armed
+    });
+    assert!(armed, "arm refused");
+    assert!(!entry.is_masked(), "armed but masked");
+    let (address, data) = entry.message();
+    assert_eq!(address, 0xFEE0_0000 | apic << 12, "not aimed at this core (APIC {apic})");
+    assert_eq!(data, u32::from(crate::cpu::idt::DEVICE_VECTOR), "not a fixed edge DEVICE_VECTOR");
+    assert!(!net.queues().rx_interrupt_armed(), "disarm left NO_INTERRUPT clear");
+    drop(net);
+    assert!(!table.is_enabled(), "MSI-X left on after drop");
+    let unmasked =
+        |t: &crate::pci::MsixTable| (0..t.len()).filter(|&i| t.entry(i).is_none_or(|e| !e.is_masked())).count();
+    assert_eq!(unmasked(&table), 0, "entries left unmasked after drop");
+    // A new instance enables it again with every entry masked (none left from the last instance's arm).
+    let net = up();
+    assert!(table.is_enabled(), "MSI-X off after the next init");
+    assert_eq!(net.msix().map(|t| unmasked(&t)), Some(0), "entries unmasked after the next init");
+}
+
+/// With no receive buffer posted (the pool ran dry while every frame was held) nothing could arrive to wake the core:
+/// `arm_rx_interrupt` refuses, the entry stays masked and the queue keeps `NO_INTERRUPT`, so the core keeps polling
+/// (and refills once buffers come back).
+#[test_case]
+fn a_pair_with_no_receive_buffer_posted_does_not_arm() {
+    let before = packets_in_use();
+    let mut net = up();
+    let mac = net.mac();
+    let mut hoard = Vec::new();
+    let hoard_all = |hoard: &mut Vec<_>| {
+        while let Ok(buf) = dma::alloc(SizeClass::Packet) {
+            hoard.push(buf);
+        }
+    };
+    hoard_all(&mut hoard);
+    let mut kept = Vec::new();
+    let deadline = time::now() + REPLY_TIMEOUT * 4;
+    // Each round: 16 requests (their buffers from the hoard), their buffers hoarded again once sent, every reply kept.
+    while net.queues().rx_posted() > 0 {
+        assert!(time::now() < deadline, "{} receive buffers still posted", net.queues().rx_posted());
+        hoard.truncate(hoard.len().saturating_sub(16));
+        while let Ok(mut tx) = TxFrame::new(ARP_LEN) {
+            arp_request(tx.frame_mut(), mac, GATEWAY_IP);
+            net.queues().send(tx).map_err(|e| e.error).expect("send failed");
+        }
+        net.queues().flush().expect("flush failed");
+        drain_tx(&mut net);
+        hoard_all(&mut hoard);
+        let quiet = time::now() + Duration::from_millis(5);
+        while time::now() < quiet {
+            if let Some(f) = net.queues().receive().expect("receive failed") {
+                kept.push(f);
+            }
+        }
+    }
+    let q = net.queues();
+    let armed = x86_64::instructions::interrupts::without_interrupts(|| q.arm_rx_interrupt());
+    let state = (q.rx_interrupt_armed(), q.rx_interrupt().map(|e| e.is_masked()));
+    drop(kept);
+    drop(hoard);
+    drop(net);
+    assert_eq!(packets_in_use(), before, "buffers lost");
+    assert!(!armed, "armed with no receive buffer posted");
+    assert_eq!(state, (false, Some(true)), "(NO_INTERRUPT cleared, entry masked) after a refused arm");
+}
+
+/// Armed, a received frame raises `DEVICE_VECTOR` on this core; disarmed (the polled default), traffic raises none.
+#[test_case]
+fn an_armed_receive_queue_interrupts_this_core_and_a_disarmed_one_does_not() {
+    let mut net = up();
+    // Disarmed: a request and its reply, polled, and no interrupt.
+    let before = device_irqs();
+    send_arp_request(&mut net);
+    net.queues().flush().unwrap();
+    assert_eq!(wait_for_replies(&mut net, 1).0, 1, "no reply");
+    // Every frame taken (a late one would only add a reply, not an interrupt).
+    while net.queues().receive().unwrap().is_some() {}
+    assert_eq!(device_irqs(), before, "an interrupt while the queue suppressed them");
+
+    // Armed with interrupts off (as the reactor does), the reply arrives; `rx_pending` sees it or the interrupt comes.
+    let mut seen_pending = false;
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        assert!(net.queues().arm_rx_interrupt(), "arm refused");
+        send_arp_request(&mut net);
+        net.queues().flush().unwrap();
+        let deadline = time::now() + REPLY_TIMEOUT;
+        while !net.queues().rx_pending() && time::now() < deadline {
+            core::hint::spin_loop();
+        }
+        seen_pending = net.queues().rx_pending();
+    });
+    // Interrupts on again: the pending MSI is delivered now.
+    assert!(seen_pending, "no reply in the used ring");
+    let deadline = time::now() + REPLY_TIMEOUT;
+    while device_irqs() == before && time::now() < deadline {
+        core::hint::spin_loop();
+    }
+    net.queues().disarm_rx_interrupt();
+    assert!(device_irqs() > before, "an armed queue received a frame and raised no interrupt");
+    assert!(wait_for_replies(&mut net, 1).0 == 1, "the reply was not delivered");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Hardening (test-engineer, roadmap 4.3c): re-aiming when a pair moves, IDs MSI cannot name, a pair left out when its
+// device is dropped.
+
+/// `device_irqs` of the core `run_on` runs this on.
+fn device_irqs_here(_: usize) -> u64 {
+    device_irqs()
+}
+
+/// A pair taken to a core (`run_on`'s argument) and what one interrupt round there saw.
+struct IrqRound {
+    pair: QueuePair,
+    mac: [u8; 6],
+    /// Send an ARP request after arming (a live device answers it).
+    send: bool,
+    /// How long to wait for this core's device interrupt.
+    wait: Duration,
+    armed: bool,
+    /// The entry's (address low, data) and mask bit right after the arm.
+    message: (u32, u32),
+    masked: bool,
+    /// Device interrupts this core took during the wait.
+    irqs: u64,
+}
+
+impl IrqRound {
+    fn new(pair: QueuePair, mac: [u8; 6]) -> Box<IrqRound> {
+        Box::new(IrqRound {
+            pair,
+            mac,
+            send: true,
+            wait: Duration::from_secs(2),
+            armed: false,
+            message: (0, 0),
+            masked: true,
+            irqs: 0,
+        })
+    }
+
+    fn arg(&mut self) -> usize {
+        self as *mut IrqRound as usize
+    }
+}
+
+/// On the calling core: drains the pair, arms its receive interrupt with interrupts off (as the reactor does), sends
+/// an ARP request to the gateway (if asked), then with interrupts on waits for this core's device interrupt; disarms,
+/// takes every frame and every transmit completion.
+fn irq_round_here(arg: usize) -> u64 {
+    // SAFETY: `arg` is `IrqRound::arg` of a box the caller owns and does not touch until this returns (it waits in
+    // `run_on`, or this is its own core).
+    let round = unsafe { &mut *(arg as *mut IrqRound) };
+    while round.pair.receive().expect("receive").is_some() {}
+    let before = device_irqs();
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        round.armed = round.pair.arm_rx_interrupt();
+        if let Some(entry) = round.pair.rx_interrupt() {
+            round.message = entry.message();
+            round.masked = entry.is_masked();
+        }
+    });
+    if round.send {
+        let mut tx = TxFrame::new(ARP_LEN).expect("no transmit buffer");
+        arp_request(tx.frame_mut(), round.mac, GATEWAY_IP);
+        round.pair.send(tx).map_err(|e| e.error).expect("send");
+        round.pair.flush().expect("flush");
+    }
+    let deadline = time::now() + round.wait;
+    while device_irqs() == before && time::now() < deadline {
+        core::hint::spin_loop();
+    }
+    round.irqs = device_irqs() - before;
+    round.pair.disarm_rx_interrupt();
+    if round.send {
+        let settle = time::now() + REPLY_TIMEOUT;
+        while round.pair.tx_in_flight() != 0 && time::now() < settle {
+            round.pair.reclaim_tx().expect("reclaim");
+        }
+        while round.pair.receive().expect("receive").is_some() {}
+    }
+    0
+}
+
+fn msi_address(cpu: usize) -> u32 {
+    0xFEE0_0000 | crate::cpu::apic_id_of(cpu).expect("an APIC ID") << 12
+}
+
+/// Checks a round that ran on `cpu` and should have been interrupted there.
+fn assert_interrupted_on(round: &IrqRound, cpu: usize) {
+    assert!(round.armed, "arm refused on CPU {cpu}");
+    assert!(!round.masked, "armed on CPU {cpu} but the entry is masked");
+    assert_eq!(round.message.0, msi_address(cpu), "the entry is not aimed at CPU {cpu}");
+    assert_eq!(round.message.1, u32::from(crate::cpu::idt::DEVICE_VECTOR));
+    assert!(round.irqs > 0, "no device interrupt reached CPU {cpu}");
+}
+
+/// A pair armed on the BSP, then moved to CPU 1 and armed there, then back: each arm aims the MSI-X entry at the core
+/// that arms it, and the reply's interrupt reaches that core and not the previous one.
+#[test_case]
+fn a_pair_that_moves_to_another_core_re_aims_its_interrupt_there_and_back() {
+    assert!(cpu_count() >= 2, "no APs");
+    let mut net = up();
+    let mac = net.mac();
+    let mut round = IrqRound::new(net.take_pair(0).expect("pair 0"), mac);
+    irq_round_here(round.arg());
+    assert_interrupted_on(&round, 0);
+
+    let bsp = device_irqs();
+    run_on(1, irq_round_here, round.arg()).expect("call failed");
+    time::busy_wait(Duration::from_millis(1));
+    assert_interrupted_on(&round, 1);
+    assert_eq!(device_irqs(), bsp, "the pair moved to CPU 1 still interrupted the BSP");
+
+    let ap = run_on(1, device_irqs_here, 0).expect("call failed");
+    irq_round_here(round.arg());
+    assert_interrupted_on(&round, 0);
+    assert_eq!(run_on(1, device_irqs_here, 0).expect("call failed"), ap, "the pair moved back still interrupted CPU 1");
+    net.return_pair(round.pair).map_err(|_| ()).expect("pair 0 refused");
+}
+
+/// An entry refuses an APIC ID MSI cannot name without interrupt remapping (0xFF is broadcast, x2APIC IDs past 8 bits)
+/// and a reserved vector, and writes nothing then (the pair stays polled); `entry` refuses indices past the table.
+#[test_case]
+fn an_msix_entry_refuses_ids_msi_cannot_name_and_reserved_vectors_without_writing() {
+    let mut net = up();
+    let table = net.msix().expect("an MSI-X table");
+    let entry = net.queues().rx_interrupt().expect("pair 0 has no receive interrupt");
+    let me = get_cpu_id();
+    // A valid target first, so a refused one that wrote anything shows.
+    assert!(entry.target(crate::cpu::apic_id_of(me).expect("an APIC ID"), crate::cpu::idt::DEVICE_VECTOR));
+    let before = (entry.message(), entry.is_masked());
+    assert_eq!(before, ((msi_address(me), u32::from(crate::cpu::idt::DEVICE_VECTOR)), false));
+    for apic in [0xFF, 0x100, 0x1FF, u32::MAX] {
+        assert!(!entry.target(apic, crate::cpu::idt::DEVICE_VECTOR), "APIC ID {apic:#x} accepted");
+        assert_eq!((entry.message(), entry.is_masked()), before, "a refused APIC ID {apic:#x} changed the entry");
+    }
+    assert!(!entry.target(0, 0x0F), "a reserved vector accepted");
+    assert_eq!((entry.message(), entry.is_masked()), before, "a refused vector changed the entry");
+    entry.mask();
+    assert!(entry.is_masked());
+    assert!(table.entry(table.len()).is_none() && table.entry(u16::MAX).is_none(), "an entry past the table");
+    assert!(!net.queues().rx_interrupt_armed(), "touching the entry armed the queue");
+}
+
+/// A pair still out when its device is dropped: the drop disables MSI-X and masks the entry; the stale pair armed on
+/// another core then raises no interrupt anywhere (the device is reset, MSI-X off). The next instance masks and
+/// enables the table again, and a stale pair armed on yet another core must not re-aim the new device's entry (its
+/// owner's interrupt would go to the stale pair's core: a lost wake-up for the owner).
+///
+/// Permanent state: the stale pair's rings leak (as in the 4.3b test above); its buffers go back to the pools.
+#[test_case]
+fn a_pair_left_out_when_its_device_is_dropped_raises_no_interrupt_and_leaves_the_next_device_alone() {
+    if cpu_count() < 3 {
+        return;
+    }
+    let base = packets_in_use();
+    let mut net = up();
+    let mac = net.mac();
+    let table = net.msix().expect("an MSI-X table");
+    let mut stale = IrqRound::new(net.take_pair(0).expect("pair 0"), mac);
+    irq_round_here(stale.arg());
+    assert_interrupted_on(&stale, 0);
+    drop(net);
+    assert!(!table.is_enabled(), "MSI-X left on after the drop");
+    assert!(table.entry(0).is_some_and(|e| e.is_masked()), "the entry left unmasked after the drop");
+
+    // Armed on CPU 1 (re-aimed there) on the reset device: no interrupt anywhere.
+    stale.send = false;
+    stale.wait = Duration::from_millis(50);
+    let bsp = device_irqs();
+    run_on(1, irq_round_here, stale.arg()).expect("call failed");
+    assert_eq!(stale.irqs, 0, "a stale pair's arm raised an interrupt on CPU 1");
+    assert_eq!(device_irqs(), bsp, "a stale pair's arm raised an interrupt on the BSP");
+    assert!(!table.is_enabled(), "a stale pair's arm enabled MSI-X");
+
+    // The next instance: the table on again, the entry masked (whatever the stale pair wrote).
+    let mut net = up();
+    assert!(table.is_enabled() && table.entry(0).is_some_and(|e| e.is_masked()), "the next init left the entry");
+    let mut own = IrqRound::new(net.take_pair(0).expect("pair 0 of the new device"), mac);
+    irq_round_here(own.arg());
+    let first = (own.armed, own.masked, own.message, own.irqs);
+    // The stale pair armed on CPU 2, then the new owner sleeps again on the BSP.
+    run_on(2, irq_round_here, stale.arg()).expect("call failed");
+    let after_stale = table.entry(0).map(|e| e.message());
+    irq_round_here(own.arg());
+    let second = (own.message, own.irqs);
+    // Clean up before the checks (the pools stay whole for later tests even if one fails).
+    net.return_pair(own.pair).map_err(|_| ()).expect("the new device's pair 0 refused");
+    drop(net);
+    // SAFETY: the stale pair's device was reset (dropped above), and its rings were never given to the new instance.
+    unsafe { release_stale_pair_buffers(&mut stale.pair) };
+    drop(stale);
+    assert_eq!(packets_in_use(), base, "buffers lost");
+    assert!(
+        first.0 && !first.1 && first.2.0 == msi_address(0) && first.3 > 0,
+        "the new device's first round: {first:?}"
+    );
+    assert!(
+        second.1 > 0,
+        "the new device's owner (BSP) lost its interrupt after a stale pair armed on CPU 2 (entry then \
+         {after_stale:x?}, round {second:x?})"
+    );
+    assert_eq!(
+        after_stale.map(|m| m.0),
+        Some(msi_address(0)),
+        "a stale pair armed on CPU 2 re-aimed the new device's entry (now {after_stale:x?})"
+    );
 }

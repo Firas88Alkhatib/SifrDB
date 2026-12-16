@@ -36,6 +36,9 @@ pub struct PerCPU {
     pub call_ipis: AtomicU64,
     /// Reactor doorbell IPIs (`WAKE_VECTOR`) handled on this core; bumped like `timer_interrupts`.
     pub wake_ipis: AtomicU64,
+    /// Device interrupts (`DEVICE_VECTOR`: a NIC queue's MSI-X while this core sleeps, ADR 0009) handled on this
+    /// core; bumped like `timer_interrupts`.
+    pub device_irqs: AtomicU64,
     pub gdt: &'static Gdt,
     /// Mutable LAPIC state; only through `with_local_apic`.
     lapic: UnsafeCell<LapicState>,
@@ -60,6 +63,7 @@ const _: () = assert!(offset_of!(PerCPU, timer_interrupts) % 8 == 0);
 const _: () = assert!(offset_of!(PerCPU, call_ipis) % 8 == 0);
 const _: () = assert!(offset_of!(PerCPU, mesh) % 8 == 0 && size_of::<Cell<*const crate::mesh::LocalMesh>>() == 8);
 const _: () = assert!(offset_of!(PerCPU, wake_ipis) % 8 == 0);
+const _: () = assert!(offset_of!(PerCPU, device_irqs) % 8 == 0);
 const _: () = assert!(offset_of!(PerCPU, reactor) % 8 == 0 && size_of::<Cell<*const crate::reactor::Reactor>>() == 8);
 const _: () = assert!(offset_of!(PerCPU, dma) % 8 == 0 && size_of::<Cell<*const crate::memory::dma::CorePools>>() == 8);
 
@@ -92,6 +96,7 @@ pub fn per_cpu_init() -> Result<(), &'static str> {
         timer_interrupts: AtomicU64::new(0),
         call_ipis: AtomicU64::new(0),
         wake_ipis: AtomicU64::new(0),
+        device_irqs: AtomicU64::new(0),
         gdt,
         lapic: UnsafeCell::new(lapic),
         #[cfg(debug_assertions)]

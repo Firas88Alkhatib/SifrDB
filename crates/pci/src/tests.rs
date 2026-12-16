@@ -1055,3 +1055,117 @@ fn capability_next_pointer_low_bits_are_masked_at_every_hop() {
     g.set_status(crate::STATUS_CAP_LIST);
     assert_eq!(ids(&g), [(cap_id::MSIX, 0x40)]);
 }
+
+// ---- MSI-X entries and x86 MSI messages ----
+
+#[test]
+fn msi_message_is_the_sdm_physical_fixed_edge_format() {
+    use crate::{MSI_ADDRESS_BASE, MsiMessage, msi_message};
+    // SDM Vol. 3A 11.11.1: 0xFEE in bits 31:20, destination ID in 19:12, RH = DM = 0 (physical).
+    assert_eq!(msi_message(0, 0x32), Some(MsiMessage { address: 0xFEE0_0000, data: 0x32 }));
+    assert_eq!(msi_message(3, 0x32), Some(MsiMessage { address: 0xFEE0_3000, data: 0x32 }));
+    assert_eq!(msi_message(0xFE, 0xFE), Some(MsiMessage { address: 0xFEEF_E000, data: 0xFE }));
+    // 11.11.2: delivery mode 000 (fixed), trigger mode 0 (edge), level bit 0: only the vector in the data.
+    let m = msi_message(1, 0x40).unwrap();
+    assert_eq!(m.data & !0xFF, 0, "delivery mode, level and trigger bits all zero");
+    assert_eq!(m.address & 0xC, 0, "redirection hint and destination mode clear");
+    assert_eq!(m.address & 0xFFF0_0000, MSI_ADDRESS_BASE);
+    // 0xFF is the broadcast ID, and IDs past 8 bits need interrupt remapping (x2APIC): refused.
+    assert_eq!(msi_message(0xFF, 0x32), None);
+    assert_eq!(msi_message(0x100, 0x32), None);
+    assert_eq!(msi_message(u32::MAX, 0x32), None);
+    // Vectors 0..=15 are illegal for fixed delivery.
+    assert_eq!(msi_message(0, 0x0F), None);
+    assert!(msi_message(0, 0x10).is_some());
+}
+
+proptest! {
+    /// Against an independent formula (Linux `__irq_msi_compose_msg`, x86: `0xfee00000 | dest_id << 12`, data =
+    /// vector for a fixed edge interrupt): every encodable pair round-trips.
+    #[test]
+    fn msi_message_round_trips(apic in 0u32..=0xFE, vector in 0x10u8..=0xFF) {
+        let m = crate::msi_message(apic, vector).unwrap();
+        prop_assert_eq!((m.address >> 12) & 0xFF, apic);
+        prop_assert_eq!(m.address >> 20, 0xFEE);
+        prop_assert_eq!(m.address & 0xFFF, 0);
+        prop_assert_eq!(m.data, u32::from(vector));
+    }
+}
+
+#[test]
+fn msix_entry_offsets_stay_inside_the_table() {
+    let m = MsixCap { offset: 0x98, table_size: 3, table_bir: 1, table_offset: 0x800, pba_bir: 1, pba_offset: 0xC00 };
+    assert_eq!(m.control_offset(), 0x9A);
+    assert_eq!(m.entry_offset(0), Some(0x800));
+    assert_eq!(m.entry_offset(2), Some(0x820));
+    assert_eq!(m.entry_offset(3), None, "past the last entry");
+    assert_eq!(m.entry_offset(u16::MAX), None);
+}
+
+#[test]
+fn msix_control_enable_clears_the_function_mask_and_disable_keeps_the_rest() {
+    use crate::{control_with, msix_control::*};
+    assert_eq!(control_with(0x0002, true), 0x8002);
+    assert_eq!(control_with(FUNCTION_MASK | 0x0009, true), ENABLE | 0x0009, "function mask cleared");
+    assert_eq!(control_with(ENABLE | 0x0009, false), 0x0009);
+    assert_eq!(control_with(ENABLE | FUNCTION_MASK | 0x7FF, false), FUNCTION_MASK | 0x7FF);
+}
+
+#[test]
+fn msix_entry_writes_mask_first_and_unmask_last() {
+    use crate::{MsiMessage, entry_writes, mask_write, msix_entry::*};
+    let msg = MsiMessage { address: 0xFEE0_2000, data: 0x32 };
+    let w = entry_writes(0x810, msg, 0);
+    // PCI 3.0 6.8.2.9: address and data change only while the entry is masked.
+    assert_eq!(w[0], (0x810 + VECTOR_CONTROL, MASKED));
+    assert_eq!(w[4], (0x810 + VECTOR_CONTROL, 0));
+    let mut middle = w[1..4].to_vec();
+    middle.sort();
+    assert_eq!(middle, [(0x810 + ADDR_LO, 0xFEE0_2000), (0x810 + ADDR_HI, 0), (0x810 + DATA, 0x32)]);
+    assert!(w.iter().all(|&(off, _)| (0x810..0x820).contains(&off) && off % 4 == 0), "inside the entry, aligned");
+    assert_eq!(mask_write(0x810, 0), (0x81C, 1));
+}
+
+/// PCI 3.0 6.8.2.9: the vector control's bits 31:1 are reserved ("software must preserve"); masking and unmasking
+/// change bit 0 only, whatever the entry held before (masked or not).
+#[test]
+fn msix_vector_control_writes_keep_the_reserved_bits() {
+    use crate::{MsiMessage, entry_writes, mask_write, msix_entry::*};
+    let msg = MsiMessage { address: 0xFEE0_2000, data: 0x32 };
+    for current in [0, 1, 0xFFFF_FFFE, 0xFFFF_FFFF, 0x8000_0000, 0x1234_5679] {
+        let reserved = current & !MASKED;
+        let w = entry_writes(0x810, msg, current);
+        assert_eq!(w[0], (0x810 + VECTOR_CONTROL, reserved | MASKED), "mask of {current:#x}");
+        assert_eq!(w[4], (0x810 + VECTOR_CONTROL, reserved), "unmask of {current:#x}");
+        assert_eq!(mask_write(0x810, current), (0x81C, reserved | MASKED));
+    }
+}
+
+proptest! {
+    /// Hardening (test-engineer, 4.3c): every APIC ID MSI cannot name without interrupt remapping (the broadcast 0xFF
+    /// and every x2APIC ID past 8 bits) and every reserved vector is refused for any partner value: a pair on such a
+    /// core stays polled instead of sending an interrupt to the wrong LAPIC (or to all of them).
+    #[test]
+    fn msi_message_refuses_every_unnameable_apic_id_and_reserved_vector(
+        apic in 0xFFu32..=u32::MAX,
+        ok_apic in 0u32..=0xFE,
+        vector in any::<u8>(),
+        low in 0u8..0x10,
+    ) {
+        prop_assert_eq!(crate::msi_message(apic, vector), None);
+        prop_assert_eq!(crate::msi_message(ok_apic, low), None);
+    }
+}
+
+/// Hardening (test-engineer, 4.3c): the last entry of the largest table (2048 entries) is in range, the one after it
+/// is not, and the offset arithmetic does not wrap for a table at the top of a 32-bit BAR offset.
+#[test]
+fn msix_entry_offsets_at_the_largest_table_and_highest_offset() {
+    let m =
+        MsixCap { offset: 0x40, table_size: 2048, table_bir: 0, table_offset: 0xFFFF_8000, pba_bir: 0, pba_offset: 0 };
+    assert_eq!(m.entry_offset(0), Some(0xFFFF_8000));
+    assert_eq!(m.entry_offset(2047), Some(0xFFFF_8000 + 2047 * 16));
+    assert_eq!(m.entry_offset(2048), None);
+    let w = crate::entry_writes(m.entry_offset(2047).unwrap(), crate::msi_message(0xFE, 0xFF).unwrap(), 0);
+    assert!(w.iter().all(|&(off, _)| (0xFFFF_8000 + 2047 * 16..0xFFFF_8000 + 2048 * 16).contains(&off)));
+}

@@ -504,3 +504,39 @@ fn a_long_held_descriptor_is_believed_after_many_newer_ones() {
     s.device.complete(&[(u32::from(held), 5)]);
     assert_eq!(s.queue.pop_used().unwrap().map(|c| (c.token, c.len)), Some((7, 5)));
 }
+
+#[test]
+fn interrupts_toggle_the_avail_flag_only() {
+    let mut s = setup(4);
+    assert!(!s.queue.interrupts_enabled());
+    s.queue.enable_interrupts();
+    assert_eq!(s.device.avail_flags(), 0);
+    assert!(s.queue.interrupts_enabled());
+    assert_eq!((s.device.avail_idx(), s.queue.num_free()), (0, 4), "nothing else changed");
+    s.queue.disable_interrupts();
+    assert_eq!(s.device.avail_flags(), AVAIL_F_NO_INTERRUPT);
+    assert!(!s.queue.interrupts_enabled());
+}
+
+#[test]
+fn has_used_sees_completions_until_every_one_is_popped() {
+    let mut s = setup(8);
+    assert!(!s.queue.has_used());
+    for t in 0..3 {
+        s.queue.push(addr(t), 2048, Direction::DeviceWrites, t).unwrap();
+    }
+    s.queue.publish();
+    assert!(!s.queue.has_used(), "published buffers are not completions");
+    let ids: Vec<u16> = s.device.take_avail().iter().map(|d| d.0).collect();
+    s.device.complete(&[(u32::from(ids[0]), 60), (u32::from(ids[1]), 60)]);
+    assert!(s.queue.has_used());
+    // One popped: the other is cached (`used_seen`), still waiting.
+    assert!(s.queue.pop_used().unwrap().is_some());
+    assert!(s.queue.has_used(), "a completion seen by the last load but not yet popped");
+    assert!(s.queue.pop_used().unwrap().is_some());
+    assert!(!s.queue.has_used());
+    s.device.complete(&[(u32::from(ids[2]), 1)]);
+    assert!(s.queue.has_used());
+    assert!(s.queue.pop_used().unwrap().is_some());
+    assert!(!s.queue.has_used());
+}

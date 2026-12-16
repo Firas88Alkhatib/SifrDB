@@ -330,9 +330,9 @@ pub fn boot_tap(
 /// OVMF's line when it starts loading the boot disk (`boot_tap`).
 pub const FIRMWARE_MARKER: &str = "BdsDxe: loading";
 /// How long OVMF may take to get there (about 1 s under KVM; TCG is slower).
-const FIRMWARE_WAIT: Duration = Duration::from_secs(20);
-/// Boots `boot_tap` tries.
-const TAP_BOOT_ATTEMPTS: usize = 3;
+pub const FIRMWARE_WAIT: Duration = Duration::from_secs(20);
+/// Boots `boot_tap` (and `cargo xtask run --net tap`) tries.
+pub const TAP_BOOT_ATTEMPTS: usize = 3;
 
 /// A TCP port on 127.0.0.1 that was free a moment ago (bound, read, released).
 pub fn free_port() -> Result<u16> {

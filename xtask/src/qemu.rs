@@ -310,7 +310,11 @@ pub fn run(image: &Path, opts: QemuOptions) -> Result<ExitCode> {
              listening`, try `redis-cli -h {TAP_GUEST_IP}` or `nc {TAP_GUEST_IP} {GUEST_ECHO_PORT}`"
         );
     }
-    let status = vm.command.status().map_err(|e| format!("running qemu-system-x86_64: {e}"))?;
+    let status = if opts.net == Net::Tap {
+        run_watching_firmware(&mut vm)?
+    } else {
+        vm.command.status().map_err(|e| format!("running qemu-system-x86_64: {e}"))?
+    };
     Ok(match Outcome::from_status(status) {
         Outcome::Success | Outcome::NoReport(Some(0)) => ExitCode::SUCCESS,
         Outcome::Failed => {
@@ -322,6 +326,80 @@ pub fn run(image: &Path, opts: QemuOptions) -> Result<ExitCode> {
             ExitCode::from(code.and_then(|c| u8::try_from(c).ok()).filter(|&c| c != 0).unwrap_or(1))
         }
     })
+}
+
+/// `run` on the tap: the serial output is passed through, and a boot whose firmware stalls before it loads the boot
+/// disk (`e2e::boot_tap`: seen on this host right after another VM used the tap) is stopped and booted again, up to
+/// `e2e::TAP_BOOT_ATTEMPTS` times, keeping the tap lease.
+fn run_watching_firmware(vm: &mut Vm) -> Result<ExitStatus> {
+    use std::{
+        io::Write,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+    let marker = crate::e2e::FIRMWARE_MARKER.as_bytes();
+    for attempt in 1..=crate::e2e::TAP_BOOT_ATTEMPTS {
+        let mut child =
+            vm.command.stdout(Stdio::piped()).spawn().map_err(|e| format!("running qemu-system-x86_64: {e}"))?;
+        let seen = Arc::new(AtomicBool::new(false));
+        let pump = child.stdout.take().map(|mut out| {
+            let seen = Arc::clone(&seen);
+            thread::spawn(move || {
+                let (mut buf, mut tail) = ([0u8; 4096], Vec::new());
+                let mut stdout = std::io::stdout();
+                while let Ok(n) = out.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = stdout.write_all(&buf[..n]).and_then(|()| stdout.flush());
+                    if !seen.load(Ordering::Relaxed) {
+                        // The marker may straddle two reads: keep the last bytes of the previous one.
+                        tail.extend_from_slice(&buf[..n]);
+                        if contains(&tail, marker) {
+                            seen.store(true, Ordering::Relaxed);
+                        }
+                        let keep = tail.len().saturating_sub(marker.len());
+                        tail.drain(..keep);
+                    }
+                }
+            })
+        });
+        let deadline = Instant::now() + crate::e2e::FIRMWARE_WAIT;
+        loop {
+            if let Some(status) = child.try_wait().map_err(|e| format!("waiting for QEMU: {e}"))? {
+                if let Some(p) = pump {
+                    let _ = p.join();
+                }
+                return Ok(status);
+            }
+            if seen.load(Ordering::Relaxed) {
+                let status = child.wait().map_err(|e| format!("waiting for QEMU: {e}"))?;
+                if let Some(p) = pump {
+                    let _ = p.join();
+                }
+                return Ok(status);
+            }
+            if Instant::now() >= deadline && attempt < crate::e2e::TAP_BOOT_ATTEMPTS {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        // Our own child only.
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(p) = pump {
+            let _ = p.join();
+        }
+        eprintln!(
+            "xtask: the firmware did not load the boot disk within {} s (attempt {attempt}); booting again",
+            crate::e2e::FIRMWARE_WAIT.as_secs()
+        );
+        // Let the host finish tearing down the stopped VM's tap queues (as `e2e::boot_tap`).
+        thread::sleep(Duration::from_secs(1));
+    }
+    unreachable!("the last attempt waits for QEMU to exit")
 }
 
 /// fw_cfg file that carries `qemu-test --filter` to the kernel (`kernel/src/testing.rs`, `TEST_FILTER_FILE`).

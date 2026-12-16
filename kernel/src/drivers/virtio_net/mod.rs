@@ -1,16 +1,17 @@
-//! virtio-net (roadmap 4.1, 4.3b; ADR 0003): a polled driver for the modern virtio-pci network device (QEMU
-//! `virtio-net-pci,disable-legacy=on`, 1af4:1041) with one receive and one transmit queue per queue pair, one pair per
-//! serving core, raw Ethernet frames, no interrupts. The device logic (init steps, split rings, the control queue,
-//! header and length rules) is `crates/virtio` (`virtio_core`); this module maps the device's structures, provides
-//! the DMA memory and moves frames in `DmaBuf`s without copying.
+//! virtio-net (roadmap 4.1, 4.3b, 4.3c; ADRs 0003, 0009): a polled driver for the modern virtio-pci network device
+//! (QEMU `virtio-net-pci,disable-legacy=on`, 1af4:1041) with one receive and one transmit queue per queue pair, one
+//! pair per serving core, raw Ethernet frames, and a receive interrupt only while the owner core sleeps. The device
+//! logic (init steps, split rings, the control queue, header and length rules) is `crates/virtio` (`virtio_core`);
+//! this module maps the device's structures, provides the DMA memory and moves frames in `DmaBuf`s without copying.
 //!
 //! # Use
 //!
 //! [`init`] (one pair) or [`init_multi`] (up to the given number of pairs; lazily, on the core that will poll pair 0:
 //! boot does not wait for it) claims the first virtio-net function, runs the virtio 1.2 3.1.1 sequence (reset,
 //! ACKNOWLEDGE, DRIVER, features `VERSION_1 | MAC (| STATUS)`, plus `CTRL_VQ | MQ` if more than one pair is wanted
-//! and both are offered, FEATURES_OK, the queues of every pair (receiveqN = 2(N−1), transmitqN = 2(N−1)+1) and the
-//! control queue (2 · `max_virtqueue_pairs`) with no MSI-X vector, bus mastering, pair 0's receive buffers posted,
+//! and both are offered, FEATURES_OK, MSI-X on with every entry masked, the queues of every pair (receiveqN = 2(N−1)
+//! with MSI-X entry N−1, transmitqN = 2(N−1)+1 without) and the control queue (2 · `max_virtqueue_pairs`, without),
+//! bus mastering, pair 0's receive buffers posted,
 //! DRIVER_OK), then with several pairs the control command `MQ_VQ_PAIRS_SET` (5.1.6.5.5; polled for its ack, bounded;
 //! a refusal leaves one pair active; no answer or a broken control queue resets the device and brings it up again with
 //! one pair and no control queue), and returns the only [`VirtioNet`]; a second `init` while it lives is
@@ -38,7 +39,19 @@
 //!   completed buffers to the pool.
 //!
 //! No allocation beyond the per-core DMA pools, no locks, no copies. Queues are polled: `avail.flags` asks the device
-//! for no interrupts and no MSI-X vector is assigned.
+//! for no interrupts.
+//!
+//! # Interrupts while idle (ADR 0009)
+//!
+//! Init enables MSI-X (every entry masked) before the queues are set up and gives receive queue N table entry N
+//! (`queue_msix_vector`); transmit queues, the control queue and configuration changes get `NO_VECTOR`. A pair whose
+//! vector the device did not take (past its table, or no MSI-X) stays polled only. The owner core's reactor, about to
+//! sleep, calls [`QueuePair::arm_rx_interrupt`]: the entry is aimed at that core's LAPIC (`DEVICE_VECTOR`, physical,
+//! fixed, edge; masked while it changes) the first time and whenever the pair moved, `NO_INTERRUPT` is cleared and a
+//! full fence follows; then [`QueuePair::rx_pending`] re-checks the used ring. After the sleep
+//! [`QueuePair::disarm_rx_interrupt`] sets `NO_INTERRUPT` again. Dropping the device disables MSI-X (entries masked)
+//! after the reset. A pair still out when its device is dropped keeps its entry handle; it aims only at its own
+//! table, which the next `init` masks and re-enables.
 //!
 //! # DMA contract (`dma` module docs)
 //!
@@ -68,12 +81,13 @@ use virtio_core::{
     net::{self, MAX_FRAME, MIN_FRAME, NET_HDR_LEN, REQUIRED_FEATURES, ctrl, net_feature},
     queue::{Direction, RING_ALIGN, RingLayout, SplitQueue, UsedError},
     status,
-    transport::{self, CommonCfg, InitError, QueueAddrs},
+    transport::{self, CommonCfg, InitError, NO_VECTOR, QueueAddrs},
 };
 
 use crate::{
+    cpu::{apic_id_of, get_cpu_id, idt::DEVICE_VECTOR},
     dma::{self, BufId, DmaBuf, DmaError, DmaRegion, RegionAlign, SizeClass},
-    pci::{self, BarError, Mmio, Reg},
+    pci::{self, BarError, Mmio, MsixEntry, MsixTable, Reg},
     time::{self, Duration},
 };
 
@@ -178,6 +192,12 @@ static CLAIMED: AtomicBool = AtomicBool::new(false);
 /// Driver instances so far: a queue pair carries its instance's number, so it goes back only to its own device.
 static INSTANCES: AtomicU32 = AtomicU32::new(0);
 
+/// The live instance's number ([`NO_INSTANCE`] while none is): a pair arms its interrupt only while its instance is
+/// live, so a pair left out when its device was dropped cannot re-aim the next instance's MSI-X entry (that entry's
+/// owner caches its target and would not rewrite it: its wake-ups would go to the stale pair's core).
+static LIVE_INSTANCE: AtomicU32 = AtomicU32::new(NO_INSTANCE);
+const NO_INSTANCE: u32 = u32::MAX;
+
 /// Holds `CLAIMED`; releases it on drop.
 struct Claim(());
 
@@ -193,6 +213,7 @@ impl Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         // Release: the device reset and the frees before it happen before a new `init` takes the claim.
+        LIVE_INSTANCE.store(NO_INSTANCE, Ordering::Release);
         CLAIMED.store(false, Ordering::Release);
     }
 }
@@ -257,16 +278,19 @@ fn reset(common: &Common) -> Result<(), InitError> {
 }
 
 /// A queue's memory as `setup_ring` made it: its region (zeroed), the ring layout at its start, the queue's
-/// notification register, and the offset of the driver's extra bytes after the rings.
+/// notification register, the offset of the driver's extra bytes after the rings, and the MSI-X vector (table entry)
+/// the device took for the queue, if one was asked for and mapped.
 struct RingMem {
     region: DmaRegion,
     layout: RingLayout,
     notify: Reg<u16>,
     extra_at: usize,
+    vector: Option<u16>,
 }
 
-/// Allocates and enables queue `index` (after FEATURES_OK, before DRIVER_OK): at most `max` entries, and `extra` bytes
-/// of driver memory after the rings (at a `RING_ALIGN`ed offset) in the same region.
+/// Allocates and enables queue `index` (after FEATURES_OK, before DRIVER_OK): at most `max` entries, `extra` bytes of
+/// driver memory after the rings (at a `RING_ALIGN`ed offset) in the same region, and MSI-X table entry `vector` for
+/// its interrupts (or `NO_VECTOR`).
 fn setup_ring(
     common: &Common,
     notify_bar: &'static Mmio,
@@ -274,6 +298,7 @@ fn setup_ring(
     index: u16,
     max: u16,
     extra: usize,
+    vector: u16,
 ) -> Result<RingMem, NetError> {
     let size = transport::queue_size(common, index, max).map_err(NetError::Init)?;
     let layout = RingLayout::new(size).expect("virtio: queue_size returned a size that is no power of two");
@@ -290,7 +315,8 @@ fn setup_ring(
         driver: phys + layout.avail_offset() as u64,
         device: phys + layout.used_offset() as u64,
     };
-    let notify_off = transport::enable_queue(common, index, size, addrs).map_err(NetError::Init)?;
+    let (notify_off, vector) =
+        transport::enable_queue_with_vector(common, index, size, addrs, vector).map_err(NetError::Init)?;
     let Some(notify) =
         transport::notify_offset(notify_cap.offset, notify_cap.length, notify_cap.notify_off_multiplier, notify_off)
             .and_then(|offset| notify_bar.reg::<u16>(offset))
@@ -298,7 +324,7 @@ fn setup_ring(
         transport::fail(common);
         return Err(NetError::BadDevice("queue_notify_off outside the notify capability"));
     };
-    Ok(RingMem { region, layout, notify, extra_at })
+    Ok(RingMem { region, layout, notify, extra_at, vector })
 }
 
 /// One virtqueue: the ring (in a region given to the device), its notification register and index.
@@ -309,18 +335,28 @@ struct Vq {
     /// Freed only by `free` (after a confirmed reset, or while bus mastering was never on): dropping a `Vq` otherwise
     /// leaks it (the device may still write the rings).
     mem: ManuallyDrop<DmaRegion>,
+    /// The MSI-X table entry the device took for this queue (`setup`'s `vector`), if any.
+    vector: Option<u16>,
 }
 
 impl Vq {
-    /// Allocates and enables data queue `index` (after FEATURES_OK, before DRIVER_OK).
-    fn setup(common: &Common, notify_bar: &'static Mmio, notify_cap: &VirtioCap, index: u16) -> Result<Vq, NetError> {
-        let RingMem { region, layout, notify, .. } = setup_ring(common, notify_bar, notify_cap, index, QUEUE_SIZE, 0)?;
+    /// Allocates and enables data queue `index` (after FEATURES_OK, before DRIVER_OK), with MSI-X table entry `vector`
+    /// (or `NO_VECTOR`).
+    fn setup(
+        common: &Common,
+        notify_bar: &'static Mmio,
+        notify_cap: &VirtioCap,
+        index: u16,
+        vector: u16,
+    ) -> Result<Vq, NetError> {
+        let RingMem { region, layout, notify, vector, .. } =
+            setup_ring(common, notify_bar, notify_cap, index, QUEUE_SIZE, 0, vector)?;
         let base = region.ptr_at::<u8>(0).expect("virtio: a ring region of 0 bytes");
         // SAFETY: `base` is the start of a page-aligned region (≥ `RING_ALIGN`) of at least `layout.total()` bytes,
         // zeroed by `DmaRegion::new`, owned by the `Vq` below (in `ManuallyDrop`: freed only by `free`) and never
         // borrowed as a Rust reference: only the queue's raw pointers and the device touch it.
         let ring = unsafe { SplitQueue::new(base, layout) };
-        Ok(Vq { ring, notify, index, mem: ManuallyDrop::new(region) })
+        Ok(Vq { ring, notify, index, mem: ManuallyDrop::new(region), vector })
     }
 
     /// Tells the device the queue has new buffers: a 16-bit write of the queue index (4.1.4.4.1).
@@ -361,8 +397,8 @@ struct CtrlVq {
 
 impl CtrlVq {
     fn setup(common: &Common, notify_bar: &'static Mmio, notify_cap: &VirtioCap, index: u16) -> Result<Self, NetError> {
-        let RingMem { region, layout, notify, extra_at } =
-            setup_ring(common, notify_bar, notify_cap, index, CTRL_QUEUE_SIZE, CTRL_EXTRA)?;
+        let RingMem { region, layout, notify, extra_at, .. } =
+            setup_ring(common, notify_bar, notify_cap, index, CTRL_QUEUE_SIZE, CTRL_EXTRA, NO_VECTOR)?;
         let base = region.ptr_at::<u8>(0).expect("virtio: a ring region of 0 bytes");
         // SAFETY: as in `Vq::setup`; the rings take the first `layout.total()` bytes, the command bytes come after
         // them (`extra_at`), so the queue's pointers and ours never overlap.
@@ -457,6 +493,10 @@ pub struct QueuePair {
     broken: bool,
     /// The last refill ran out of pool buffers (`rx_alloc_failures` counts each shortage once, not every poll).
     rx_starved: bool,
+    /// The receive queue's MSI-X entry (ADR 0009), if the device took a vector for it; `None`: the pair is polled only.
+    irq: Option<MsixEntry>,
+    /// The APIC ID `irq` is aimed at (`None`: not yet; the entry is masked until the first `arm_rx_interrupt`).
+    irq_target: Option<u32>,
     stats: NetStats,
 }
 
@@ -681,6 +721,61 @@ impl QueuePair {
     pub fn index(&self) -> u16 {
         self.pair
     }
+
+    /// Before the owner core sleeps (ADR 0009): asks the device for an interrupt at the next received frame, aimed at
+    /// this core (`DEVICE_VECTOR`; the MSI-X entry is re-aimed when the pair's core changed), then a full fence, so a
+    /// following [`rx_pending`](Self::rx_pending) and the device's flag check cannot both miss a frame. `false`
+    /// (nothing changed) if this pair cannot interrupt: no MSI-X vector, a core MSI cannot name, a broken pair, or no
+    /// receive buffer posted (nothing could arrive to wake it), or its device was dropped: keep polling. Interrupts
+    /// off, owner core only.
+    pub fn arm_rx_interrupt(&mut self) -> bool {
+        let Some(entry) = self.irq else { return false };
+        if self.broken || self.rx.ring.outstanding() == 0 {
+            return false;
+        }
+        if LIVE_INSTANCE.load(Ordering::Acquire) != self.instance {
+            // Its device was dropped (the entry may belong to the next instance now): polled for good.
+            self.irq = None;
+            return false;
+        }
+        let Some(apic) = apic_id_of(get_cpu_id()) else { return false };
+        if self.irq_target != Some(apic) {
+            if !entry.target(apic, DEVICE_VECTOR) {
+                // An APIC ID above 254 (`new` logged it, interrupts are off here): this pair stays polled for good.
+                entry.mask();
+                self.irq = None;
+                return false;
+            }
+            self.irq_target = Some(apic);
+        }
+        self.rx.ring.enable_interrupts();
+        true
+    }
+
+    /// Suppresses the receive queue's interrupt again (after the sleep, whatever ended it). One the device already
+    /// decided on may still arrive: the handler only counts it.
+    #[inline]
+    pub fn disarm_rx_interrupt(&mut self) {
+        if self.irq.is_some() {
+            self.rx.ring.disable_interrupts();
+        }
+    }
+
+    /// Whether a received frame waits in the used ring (the sleep re-check after `arm_rx_interrupt`).
+    #[inline]
+    pub fn rx_pending(&self) -> bool {
+        self.rx.ring.has_used()
+    }
+
+    /// The receive queue's MSI-X entry, if it has one (tests, diagnostics).
+    pub fn rx_interrupt(&self) -> Option<MsixEntry> {
+        self.irq
+    }
+
+    /// Whether the receive queue asks the device for interrupts now (tests, diagnostics).
+    pub fn rx_interrupt_armed(&self) -> bool {
+        self.rx.ring.interrupts_enabled()
+    }
 }
 
 /// A received frame: owns the `DmaBuf` the device wrote. Dropping it (on any core) returns the buffer to its pool.
@@ -809,6 +904,8 @@ pub struct VirtioNet {
     mq: MqStatus,
     /// The control queue (with `MQ`); freed like the pairs.
     ctrl: Option<CtrlVq>,
+    /// The MSI-X table, enabled at init (every entry masked until a pair's owner aims it); disabled on drop.
+    msix: Option<MsixTable>,
     instance: u32,
     /// Bus mastering was enabled: memory given to the device is freed only after a confirmed reset.
     bus_master: bool,
@@ -846,7 +943,12 @@ impl VirtioNet {
     fn new(device: &'static pci::Device, wanted: u16) -> Result<VirtioNet, NetError> {
         let start = time::now();
         let claim = Claim::take()?;
-        let instance = INSTANCES.fetch_add(1, Ordering::Relaxed);
+        // Skips `NO_INSTANCE` (after 2^32 inits).
+        let mut instance = INSTANCES.fetch_add(1, Ordering::Relaxed);
+        if instance == NO_INSTANCE {
+            instance = INSTANCES.fetch_add(1, Ordering::Relaxed);
+        }
+        LIVE_INSTANCE.store(instance, Ordering::Release);
         let (common_bar, common_cap) = map_structure(device, virtio_cfg::COMMON, transport::common::LEN)?;
         let (notify_bar, notify_cap) = map_structure(device, virtio_cfg::NOTIFY, 2)?;
         let (config_bar, config_cap) = map_structure(device, virtio_cfg::DEVICE, net::config::LEN)?;
@@ -882,9 +984,30 @@ impl VirtioNet {
         };
         let count = net::pairs_to_use(wanted, max_pairs);
         let mut pairs = Vec::with_capacity(usize::from(count));
+        // MSI-X (ADR 0009), enabled with every entry masked before the queues get their vectors (Linux's order; with
+        // vhost, QEMU sets up the interrupt routes at DRIVER_OK for the vectors in use then). Receive queue N gets
+        // table entry N; past the table, without one, or if the device does not take it, the pair is polled only.
+        let msix = match MsixTable::new(device) {
+            Ok(table) if !table.is_empty() => {
+                table.enable();
+                // Logged here, not where a pair arms (interrupts off there): such a core's pair stays polled.
+                let unnamed = (0..crate::cpu::cpu_count())
+                    .filter(|&cpu| apic_id_of(cpu).is_none_or(|id| id > pci_crate::MSI_MAX_APIC_ID))
+                    .count();
+                if unnamed != 0 {
+                    warn!("virtio-net: {unnamed} cores have an APIC ID MSI cannot name; their pairs keep polling");
+                }
+                Some(table)
+            }
+            Ok(_) => None,
+            Err(e) => {
+                warn!("virtio-net: no MSI-X ({e:?}); idle cores keep polling");
+                None
+            }
+        };
         // Before bus mastering: what was built is freed at once (the device cannot have written it).
         let fail = |common: &Common, vqs: Vec<Vq>, e: NetError| {
-            release(common, device, vqs, None, false);
+            release(common, device, vqs, None, msix, false);
             e
         };
         for pair in 0..count {
@@ -892,11 +1015,12 @@ impl VirtioNet {
             let (Some(rx_index), Some(tx_index)) = (net::rx_queue(pair), net::tx_queue(pair)) else {
                 unreachable!("virtio-net: pair {pair} has no queue index");
             };
-            let rx = match Vq::setup(&common, notify_bar, &notify_cap, rx_index) {
+            let rx_vector = msix.filter(|table| pair < table.len()).map_or(NO_VECTOR, |_| pair);
+            let rx = match Vq::setup(&common, notify_bar, &notify_cap, rx_index, rx_vector) {
                 Ok(rx) => rx,
                 Err(e) => return Err(fail(&common, take_vqs(&mut pairs), e)),
             };
-            let tx = match Vq::setup(&common, notify_bar, &notify_cap, tx_index) {
+            let tx = match Vq::setup(&common, notify_bar, &notify_cap, tx_index, NO_VECTOR) {
                 Ok(tx) => tx,
                 Err(e) => {
                     let mut all = take_vqs(&mut pairs);
@@ -905,6 +1029,11 @@ impl VirtioNet {
                 }
             };
             let refill_batch = (usize::from(rx.ring.size()) / 4).max(1);
+            let irq = rx.vector.and_then(|v| msix?.entry(v));
+            if let Some(entry) = irq {
+                // Masked by `enable` already; again in case a vector was taken that `enable` did not reach.
+                entry.mask();
+            }
             pairs.push(Some(QueuePair {
                 rx,
                 tx,
@@ -913,6 +1042,8 @@ impl VirtioNet {
                 refill_batch,
                 broken: false,
                 rx_starved: false,
+                irq,
+                irq_target: None,
                 stats: NetStats::default(),
             }));
         }
@@ -935,6 +1066,7 @@ impl VirtioNet {
             max_pairs,
             mq: MqStatus::NotUsed,
             ctrl,
+            msix,
             instance,
             bus_master: false,
             _claim: claim,
@@ -967,12 +1099,13 @@ impl VirtioNet {
         first.stats.rx_notifies += 1;
         let posted = first.rx.ring.outstanding();
         let sizes = (first.rx.ring.size(), first.tx.ring.size());
+        let with_irq = net.pairs.iter().flatten().filter(|p| p.irq.is_some()).count();
         if count > 1 {
             let _ = net.set_pairs(count);
         }
         info!(
-            "virtio-net {}: MAC {}, features {:#x}, {} queue pairs of {}+{} ({} active, device max {}, {:?}), {} receive \
-             buffers posted, up in {} us",
+            "virtio-net {}: MAC {}, features {:#x}, {} queue pairs of {}+{} ({} active, device max {}, {:?}, {} with \
+             an MSI-X receive vector), {} receive buffers posted, up in {} us",
             device.bdf(),
             MacDisplay(net.mac),
             net.features,
@@ -982,6 +1115,7 @@ impl VirtioNet {
             net.active,
             net.max_pairs,
             net.mq,
+            with_irq,
             posted,
             (time::now() - start).as_micros()
         );
@@ -1041,6 +1175,11 @@ impl VirtioNet {
     /// The device's `max_virtqueue_pairs` (1 without `MQ`).
     pub fn max_pairs(&self) -> u16 {
         self.max_pairs
+    }
+
+    /// The MSI-X table, if the device has one (enabled at init).
+    pub fn msix(&self) -> Option<MsixTable> {
+        self.msix
     }
 
     /// What became of `MQ_VQ_PAIRS_SET` at init.
@@ -1107,6 +1246,12 @@ impl VirtioNet {
     pub fn queues(&mut self) -> &mut QueuePair {
         self.pairs.first_mut().and_then(Option::as_mut).expect("virtio-net: queue pair 0 was taken out")
     }
+
+    /// Pair 0, shared (tests).
+    #[cfg(test)]
+    pub(crate) fn queues_ref(&self) -> &QueuePair {
+        self.pairs.first().and_then(Option::as_ref).expect("virtio-net: queue pair 0 was taken out")
+    }
 }
 
 /// The queues of every pair still in `pairs`.
@@ -1126,17 +1271,27 @@ impl Drop for VirtioNet {
             warn!("virtio-net: dropped with {out} queue pairs still out; their rings and buffers leak");
         }
         let vqs = take_vqs(&mut self.pairs);
-        release(&self.common, self.pci, vqs, self.ctrl.take(), self.bus_master);
+        release(&self.common, self.pci, vqs, self.ctrl.take(), self.msix, self.bus_master);
     }
 }
 
-/// Resets the device and clears bus mastering. Frees every lent buffer and ring if the reset completed or bus mastering
-/// was never enabled (`bus_master` false: the device cannot have written them); otherwise leaks them (the device may
-/// still write them).
-fn release(common: &Common, pci: &pci::Device, vqs: Vec<Vq>, ctrl: Option<CtrlVq>, bus_master: bool) {
+/// Resets the device, clears bus mastering and disables MSI-X (every entry masked). Frees every lent buffer and ring if
+/// the reset completed or bus mastering was never enabled (`bus_master` false: the device cannot have written them);
+/// otherwise leaks them (the device may still write them).
+fn release(
+    common: &Common,
+    pci: &pci::Device,
+    vqs: Vec<Vq>,
+    ctrl: Option<CtrlVq>,
+    msix: Option<MsixTable>,
+    bus_master: bool,
+) {
     let reset_ok = reset(common).is_ok();
     // After a timeout too: stop new DMA even if the memory must stay leaked.
     pci.disable_bus_master();
+    if let Some(table) = msix {
+        table.disable();
+    }
     if reset_ok || !bus_master {
         vqs.into_iter().for_each(Vq::free);
         ctrl.into_iter().for_each(CtrlVq::free);

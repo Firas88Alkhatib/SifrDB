@@ -24,6 +24,9 @@
 //!   `NO_NOTIFY` cleared (store→load ordering, which `Release`/`Acquire` do not give).
 //! - Device → driver: the device writes used elements, then stores `used.idx`; the driver loads `used.idx` with
 //!   `Acquire` before reading the elements (Linux `virtio_rmb`).
+//! - Interrupt check (before a driver sleeps): [`enable_interrupts`](SplitQueue::enable_interrupts) clears
+//!   `NO_INTERRUPT` and runs a full fence before [`has_used`](SplitQueue::has_used) loads `used.idx`; the device
+//!   stores `used.idx`, fences, then loads `avail.flags`. One of the two sees the other's store.
 //!
 //! The fields both sides access concurrently (`avail.idx`, `avail.flags`, `used.idx`, `used.flags`) are accessed as
 //! atomics; the rest only after the index that hands them over (volatile, since a device reads them). The 16-bit
@@ -375,6 +378,42 @@ impl SplitQueue {
         // device, having cleared NO_NOTIFY, re-checks `avail.idx` before the store reached it, and goes idle.
         fence(Ordering::SeqCst);
         used_flags.load(Ordering::Relaxed) & USED_F_NO_NOTIFY == 0
+    }
+
+    /// Asks the device for an interrupt at its next completion (clears `avail.flags`' `NO_INTERRUPT`), then a full
+    /// fence: a later [`has_used`](Self::has_used) and the device's check of the flag after it publishes a completion
+    /// form a store-buffering pair (Linux `virtqueue_enable_cb_prepare` + `virtqueue_poll`): with the fence on both
+    /// sides (the device's: QEMU `virtio_should_notify`'s `smp_mb`), either the driver sees the completion or the
+    /// device sees the flag cleared and interrupts. Without `EVENT_IDX` only (the flag is all the device reads).
+    #[inline]
+    pub fn enable_interrupts(&mut self) {
+        // SAFETY: an aligned `u16` inside the block, read by the device, accessed only atomically.
+        unsafe { AtomicU16::from_ptr(self.avail_flags) }.store(0, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+    }
+
+    /// Asks the device for no interrupts again (sets `NO_INTERRUPT`; advisory: one already decided may still come).
+    #[inline]
+    pub fn disable_interrupts(&mut self) {
+        // SAFETY: as in `enable_interrupts`.
+        unsafe { AtomicU16::from_ptr(self.avail_flags) }.store(AVAIL_F_NO_INTERRUPT, Ordering::Relaxed);
+    }
+
+    /// Whether `avail.flags` asks for interrupts now (diagnostics, tests).
+    pub fn interrupts_enabled(&self) -> bool {
+        // SAFETY: as in `enable_interrupts`.
+        unsafe { AtomicU16::from_ptr(self.avail_flags) }.load(Ordering::Relaxed) & AVAIL_F_NO_INTERRUPT == 0
+    }
+
+    /// Whether a completion is waiting for [`pop_used`](Self::pop_used) (one load of `used.idx` unless completions
+    /// seen earlier are still unconsumed). Checks nothing else: `pop_used` validates what it finds.
+    #[inline]
+    pub fn has_used(&self) -> bool {
+        if self.last_used != self.used_seen {
+            return true;
+        }
+        // SAFETY: an aligned `u16` inside the block, written by the device, accessed only atomically.
+        unsafe { AtomicU16::from_ptr(self.used_idx) }.load(Ordering::Acquire) != self.last_used
     }
 
     /// Takes the next completion, `Ok(None)` if there is none. Loads `used.idx` only when the completions seen at the

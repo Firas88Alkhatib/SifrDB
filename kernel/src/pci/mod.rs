@@ -14,6 +14,9 @@
 //!   through `Device::config`; raw writes need the `unsafe` `Device::config_raw` (a moved BAR would leave a stale
 //!   mapping). Hot-path register access goes through `Mmio::reg` handles (checked once, then branch-free).
 //!
+//! - MSI-X: [`MsixTable`] (module `msix`) maps a function's table, enables it with every entry masked and aims single
+//!   entries at one core's LAPIC.
+//!
 //! Limits: functions behind a bridge the firmware left unprogrammed are not found (OVMF programs every bridge); a
 //! hot-plugged device is not seen; at most `MAX_DEVICES` functions (more fails `init`).
 
@@ -27,8 +30,11 @@ use x86_64::PhysAddr;
 
 use crate::{acpi::get_acpi, memory::vmm, time};
 
+pub mod msix;
 #[cfg(test)]
 pub(crate) mod tests;
+
+pub use msix::{MsixEntry, MsixError, MsixTable};
 
 /// Capacity of the device table (QEMU q35 with our devices has about 10 functions).
 pub const MAX_DEVICES: usize = 256;

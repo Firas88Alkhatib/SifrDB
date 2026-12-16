@@ -1,5 +1,5 @@
 //! The network stack (roadmap 4.2, ADR 0004): smoltcp over the virtio-net queue pair, one interface and socket set
-//! per core, driven by that core's reactor (ADR 0003: polled, no interrupts).
+//! per core, driven by that core's reactor (ADR 0003: polled; ADR 0009: an interrupt only while the core sleeps).
 //!
 //! # Pieces
 //!
@@ -12,7 +12,8 @@
 //!   egress (at most [`EGRESS_ROUNDS`] rounds, only when something happened or smoltcp's `poll_at` is due), then one
 //!   flush.
 //! - [`Served`]: a stack plus its app as a reactor [`DevicePoll`](crate::reactor::DevicePoll), so the owning core's
-//!   loop runs one pass per loop pass and busy-polls (`reactor::set_device_poll`).
+//!   loop runs one pass per loop pass (`reactor::set_device_poll`), and sleeps when idle with the receive queue's
+//!   interrupt armed and a timer at smoltcp's or the app's next deadline (ADR 0009, [`Stack::arm`]).
 //! - [`echo`]: the TCP echo server on port 7 (the kernel's normal boot starts it, `echo::serve_forever`).
 //!
 //! # Memory
@@ -62,7 +63,7 @@ use smoltcp::{
 use crate::{
     cpu::{get_cpu_id, smp::call::MAX_CPUS},
     drivers::virtio_net::{NetError, QueuePair, VirtioNet},
-    reactor::{DevicePoll, DevicePollError},
+    reactor::{DevicePoll, DevicePollError, DeviceSleep},
     time,
 };
 pub use config::NetConfig;
@@ -506,6 +507,27 @@ impl Stack {
         Some(result)
     }
 
+    /// Before this core sleeps (ADR 0009, the reactor's `DevicePoll::arm`): `Busy` if the stack has work for its next
+    /// pass (`dirty`), `Poll` if its device cannot interrupt; otherwise the device's receive interrupt is armed and
+    /// the stack must run again at smoltcp's next deadline or `app`'s, whichever is first (retransmits, keep-alives,
+    /// the app's timers).
+    pub fn arm(&mut self, app: &impl App) -> DeviceSleep {
+        if self.dirty {
+            return DeviceSleep::Busy;
+        }
+        if !self.dev.arm_interrupt() {
+            return DeviceSleep::Poll;
+        }
+        let at = match (self.next_poll, app.poll_at()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // smoltcp's clock is `time::now` in µs (`now()`).
+        DeviceSleep::Until(
+            at.map(|at| time::Instant::from_nanos((at.total_micros().max(0) as u64).saturating_mul(1000))),
+        )
+    }
+
     /// One bounded pass (module docs): received frames → smoltcp → `app` → smoltcp egress → one flush. Whether it did
     /// anything.
     pub fn poll(&mut self, app: &mut impl App) -> bool {
@@ -543,6 +565,8 @@ impl Stack {
                 }
             }
         }
+        // Frames this pass steered to their owner cores are work too (the pass may have handed smoltcp nothing).
+        worked |= self.dev.forwarded_in_pass() != 0;
         self.dev.flush();
         if worked || due || dirty {
             self.next_poll = self.iface.poll_at(now, &self.sockets);
@@ -584,5 +608,17 @@ impl<A: App> DevicePoll for Served<A> {
     #[inline]
     fn poll(&mut self) -> bool {
         self.stack.poll(&mut self.app)
+    }
+
+    fn arm(&mut self) -> DeviceSleep {
+        self.stack.arm(&self.app)
+    }
+
+    fn has_pending(&self) -> bool {
+        self.stack.dev.interrupt_pending()
+    }
+
+    fn disarm(&mut self) {
+        self.stack.dev.disarm_interrupt();
     }
 }

@@ -33,6 +33,9 @@ pub struct RedisNumbers {
     pub get_p99: Duration,
     /// Pipelined commands per second on one connection.
     pub pipelined_per_sec: f64,
+    /// Connects the guest reset before a socket took one (no listen backlog: right after 16 closes, a connect may
+    /// land before every socket listens again); logged, so a rise shows.
+    pub connect_retries: u32,
 }
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -271,7 +274,7 @@ pub fn checks(port: u16, seed: u64, log: &Tagged) -> Result<RedisNumbers> {
     n.checks += 1;
     let mut times = Vec::new();
     step("GET round trips", &mut || {
-        times = round_trips(addr)?;
+        (times, n.connect_retries) = round_trips(addr)?;
         Ok(())
     })?;
     times.sort_unstable();
@@ -283,10 +286,11 @@ pub fn checks(port: u16, seed: u64, log: &Tagged) -> Result<RedisNumbers> {
     })?;
     log.line(&format!(
         "e2e: redis: {ROUND_TRIPS} GET round trips: median {} us, p99 {} us; pipelined SET/GET on one connection: \
-         {:.0} k commands/s",
+         {:.0} k commands/s; {} connects reset before a socket took one",
         n.get_median.as_micros(),
         n.get_p99.as_micros(),
-        n.pipelined_per_sec / 1000.0
+        n.pipelined_per_sec / 1000.0,
+        n.connect_retries
     ));
     Ok(n)
 }
@@ -343,6 +347,29 @@ pub fn connect(addr: SocketAddr) -> Check<TcpStream> {
             }
             Err(e) if Instant::now() >= deadline => return Err(format!("connect: {e}")),
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// A connection a server socket took, proven by a PING answered, and how many connects were reset before it: the
+/// guest has a fixed set of sockets and no listen backlog, so a connect that lands while the sockets of just-closed
+/// connections are still closing (their FIN handshake) is accepted by slirp on the host and then reset by the guest
+/// (as for the echo server, `e2e::open`). Rare (about 1 in 100 right after 16 closes); retried until a deadline.
+fn connect_served(addr: SocketAddr) -> Check<(TcpStream, u32)> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut retries = 0;
+    loop {
+        let mut s = connect(addr)?;
+        match exchange(&mut s, &resp(&[b"PING"]), 7) {
+            Ok(reply) if reply == b"+PONG\r\n" => return Ok((s, retries)),
+            Ok(reply) => return Err(format!("PING answered {:?}", String::from_utf8_lossy(&reply))),
+            Err(e) if Instant::now() >= deadline => {
+                return Err(format!("no socket served a connection after {retries} retries: {e}"));
+            }
+            Err(_) => {
+                retries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 }
@@ -568,9 +595,10 @@ fn disconnects_mid_pipeline(addr: SocketAddr, seed: u64) -> Check<()> {
     Ok(())
 }
 
-/// GET round trips on one connection, each timed.
-fn round_trips(addr: SocketAddr) -> Check<Vec<Duration>> {
-    let mut s = connect(addr)?;
+/// GET round trips on one connection, each timed, and the connects reset before it was served.
+fn round_trips(addr: SocketAddr) -> Check<(Vec<Duration>, u32)> {
+    // Right after `disconnects_mid_pipeline` closed 16 connections (`connect_served`).
+    let (mut s, retries) = connect_served(addr)?;
     let set = resp(&[b"SET", b"rtt", b"0123456789"]);
     let _ = exchange(&mut s, &set, 5)?;
     let get = resp(&[b"GET", b"rtt"]);
@@ -586,7 +614,7 @@ fn round_trips(addr: SocketAddr) -> Check<Vec<Duration>> {
             return Err(format!("round trip {i}: {:?}", String::from_utf8_lossy(&back)));
         }
     }
-    Ok(times)
+    Ok((times, retries))
 }
 
 /// 100 000 SET/GET pairs pipelined on one connection; commands per second.

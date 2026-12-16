@@ -90,6 +90,11 @@ harness = false
 name = "block_on_in_device_poll"
 harness = false
 
+# The same from a device's sleep hook (`DevicePoll::arm`, roadmap 4.3c).
+[[test]]
+name = "block_on_in_device_arm"
+harness = false
+
 # Expected-panic tests: a broken fw_cfg `opt/sifrdb/net` (invalid, oversized; xtask passes it to these binaries only)
 # stops the boot path with a clear message (roadmap 4.3a).
 [[test]]

@@ -196,6 +196,28 @@ impl NetDevice {
         }
     }
 
+    /// Frames this pass forwarded to the cores owning their flows (reset by `flush`).
+    #[inline]
+    pub fn forwarded_in_pass(&self) -> usize {
+        self.forwarded
+    }
+
+    /// Before this core sleeps (ADR 0009): arms the receive queue's interrupt (`QueuePair::arm_rx_interrupt`).
+    /// `false` if it cannot (no vector, a faulted pair): keep polling.
+    pub fn arm_interrupt(&mut self) -> bool {
+        self.error.is_none() && self.pair.arm_rx_interrupt()
+    }
+
+    /// The sleep re-check after `arm_interrupt`: a frame in the receive queue, or one forwarded here not yet taken.
+    pub fn interrupt_pending(&self) -> bool {
+        self.pair.rx_pending() || self.forwarded_waiting().is_some_and(|n| n != 0)
+    }
+
+    /// After the sleep: the receive queue's interrupt suppressed again.
+    pub fn disarm_interrupt(&mut self) {
+        self.pair.disarm_rx_interrupt();
+    }
+
     /// Whether a transmit descriptor is free (taking back completed ones if none is).
     #[inline]
     fn tx_room(&mut self) -> bool {

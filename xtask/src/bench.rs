@@ -11,9 +11,10 @@
 //! `--redis-baseline` and `null` otherwise), prints a table, and compares with `bench/baseline.json` if it exists: a
 //! throughput drop over `MAX_RPS_DROP` or a p99 rise over `MAX_P99_RISE` is flagged. Only `--strict` turns a flag into
 //! a failure: slirp (user networking) makes the figures noisy, and SYN retries on its backlog of 1 put 200/400/800 ms
-//! outliers into `max`. The VM's network (`vm.net`, `vm.vhost`) is part of the setup: a run on another network than
-//! the baseline's is compared for information only (a note, nothing flagged), and SifrDB/Redis ratios use the
-//! baseline's Redis figures only if they were measured on the same network. When this run or the baseline has a
+//! outliers into `max`. The VM's network (`vm.net`, `vm.vhost`) and redis-benchmark's client threads
+//! (`params.client_threads`, `CLIENT_THREADS`) are the setup (`Setup`): a run on another setup than the baseline's is
+//! compared for information only (a note, nothing flagged), and SifrDB/Redis ratios use the baseline's Redis figures
+//! only if they were measured on the same setup. When this run or the baseline has a
 //! `redis` section (this run's first), SifrDB/Redis ratios per case are printed too. `--save-baseline` writes the run
 //! to `bench/baseline.json` (an existing `redis` section is kept unless this run has its own). Not part of `ci`: too
 //! slow and too noisy for a gate.
@@ -65,6 +66,10 @@ const TESTS: [&str; 3] = ["PING_MBULK", "SET", "GET"];
 /// than that are refused (reset), and redis-benchmark's first connection (its CONFIG probe) and the previous case's
 /// closing connections take sockets too, so the largest case leaves 4 free. 50 clients wait for more sockets.
 const CLIENTS: [usize; 3] = [1, 8, 12];
+/// redis-benchmark's client threads (`--threads`): with one, the client itself is the limit at 12 clients (one host
+/// core at 100 %), for SifrDB and Redis alike. The same for both guests; recorded as `params.client_threads` (and the
+/// `redis` section's `client_threads`), a document without it ran with one.
+const CLIENT_THREADS: u64 = 4;
 /// Requests per round trip (`-P`).
 const PIPELINES: [usize; 2] = [1, 16];
 /// Value size in bytes (`-d`): a small cache-style value, as in most Redis benchmarks; the per-request cost is then the
@@ -82,7 +87,8 @@ const CASE_PAUSE: Duration = Duration::from_millis(500);
 const RETRY_PAUSE: Duration = Duration::from_secs(2);
 /// One redis-benchmark run is ended after this long (a stalled server).
 const CASE_TIMEOUT: Duration = Duration::from_secs(120);
-/// QEMU's lifetime per run of the matrix (it takes ~40 s on KVM; this covers retries and slow hosts).
+/// QEMU's lifetime per run of the matrix (about 80 s for SifrDB on KVM, 150 s for Redis; this covers retries and
+/// slow hosts).
 const MATRIX_BUDGET: Duration = Duration::from_secs(900);
 /// A case's throughput below the baseline's by more than this fraction is flagged.
 pub const MAX_RPS_DROP: f64 = 0.10;
@@ -103,14 +109,16 @@ impl Case {
         format!("{} c{} P{}", self.test, self.clients, self.pipeline)
     }
 
-    /// Requests (`-n`), sized from KVM's throughput so each case runs about 1.5 s: enough samples for a p99, and the
-    /// whole matrix about 40 s.
+    /// Requests (`-n`), sized from the tap figures with `CLIENT_THREADS` so each SifrDB case runs about 4 s (Redis's
+    /// slower ones longer). With `--threads`, redis-benchmark ends a run at its next 250 ms throughput tick, so the
+    /// elapsed time it divides by is rounded up to 250 ms: about 1.5 s cases understated throughput by up to 15 %
+    /// (0.5 s ones by up to 50 %); 4 s keeps that bias under about 6 %. The whole matrix takes about 80 s.
     pub fn requests(&self) -> usize {
         match (self.clients, self.pipeline) {
-            (1, 1) => 4_000,
-            (_, 1) => 2_500 * self.clients,
-            (1, _) => 60_000,
-            (_, _) => 25_000 * self.clients,
+            (1, 1) => 20_000,
+            (_, 1) => 15_000 * self.clients,
+            (1, _) => 300_000,
+            (_, _) => 200_000 * self.clients,
         }
     }
 }
@@ -499,6 +507,7 @@ fn run_case(addr: SocketAddr, case: &Case) -> Result<Outcome> {
         cmd.args(["-h", &addr.ip().to_string(), "-p", &addr.port().to_string(), "--csv", "--precision", "3"])
             .args(["-t", &case.test.to_ascii_lowercase()])
             .args(["-c", &case.clients.to_string(), "-P", &case.pipeline.to_string()])
+            .args(["--threads", &CLIENT_THREADS.to_string()])
             .args(["-n", &case.requests().to_string(), "-r", &KEYSPACE.to_string(), "-d", &VALUE_SIZE.to_string()]);
         let out = qemu::bounded(&cmd, CASE_TIMEOUT)
             .stdin(Stdio::null())
@@ -561,6 +570,7 @@ fn document(results: &[(Case, Outcome)], redis: Option<(&[(Case, Outcome)], &Red
                 "os": guest.os,
                 "vm": vm,
             },
+            "client_threads": CLIENT_THREADS,
             "cases": cases_json(results),
         })
     });
@@ -569,7 +579,12 @@ fn document(results: &[(Case, Outcome)], redis: Option<(&[(Case, Outcome)], &Red
         "vm": vm,
         "git": env.git,
         "tool": env.tool,
-        "params": { "value_size": VALUE_SIZE, "keyspace": KEYSPACE, "repeat": env.repeat },
+        "params": {
+            "value_size": VALUE_SIZE,
+            "keyspace": KEYSPACE,
+            "repeat": env.repeat,
+            "client_threads": CLIENT_THREADS,
+        },
         "sifrdb": cases_json(results),
         "redis": redis,
     })
@@ -595,8 +610,8 @@ fn git_state() -> Value {
 
 /// `latest` to be saved as the baseline: its `redis` section if it has one, else the old baseline's.
 fn with_kept_redis(mut latest: Value, old: Option<&Value>) -> Value {
-    // Only Redis figures from the network this run is on: a baseline's ratios must compare like with like.
-    let kept = old.and_then(|b| b.get("redis")).filter(|r| !r.is_null() && redis_net(r) == net_setup(&latest));
+    // Only Redis figures from this run's setup: a baseline's ratios must compare like with like.
+    let kept = old.and_then(|b| b.get("redis")).filter(|r| !r.is_null() && redis_setup(r) == setup(&latest));
     if let (Some(redis), Some(obj)) = (kept, latest.as_object_mut())
         && obj.get("redis").is_none_or(Value::is_null)
     {
@@ -647,33 +662,52 @@ pub struct Comparison {
     pub failed: Vec<String>,
     /// Differences in the VM (accelerator, CPU, network) that make the comparison weak.
     pub notes: Vec<String>,
-    /// The baseline ran on another network (`net_setup`): the deltas are shown for information, nothing is flagged.
-    pub other_network: bool,
+    /// The baseline ran on another setup (`setup`: network, client threads): the deltas are shown for information,
+    /// nothing is flagged.
+    pub other_setup: bool,
 }
 
 impl Comparison {
     pub fn regressions(&self) -> usize {
-        if self.other_network {
+        if self.other_setup {
             return 0;
         }
         self.deltas.values().filter(|d| d.regressed()).count() + self.failed.len()
     }
 }
 
-/// A document's network setup: `vm.net` and `vm.vhost` (a baseline from before they existed ran on slirp).
-pub fn net_setup(doc: &Value) -> (&str, bool) {
-    vm_net(doc.get("vm"))
+/// What makes two runs comparable besides the VM shape: the guests' network and the benchmark client's threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Setup<'a> {
+    pub net: &'a str,
+    pub vhost: bool,
+    pub client_threads: u64,
 }
 
-/// The network a `redis` section was measured on: its `guest.vm.net` and `guest.vm.vhost` (a section from before they
-/// existed ran on slirp).
-pub fn redis_net(redis: &Value) -> (&str, bool) {
-    vm_net(redis.pointer("/guest/vm"))
+impl std::fmt::Display for Setup<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "net {}, vhost {}, {} client threads", self.net, self.vhost, self.client_threads)
+    }
 }
 
-fn vm_net(vm: Option<&Value>) -> (&str, bool) {
-    let net = vm.and_then(|v| v.get("net")).and_then(Value::as_str).unwrap_or("user");
-    (net, vm.and_then(|v| v.get("vhost")).and_then(Value::as_bool).unwrap_or(false))
+/// A document's setup: `vm.net`, `vm.vhost` and `params.client_threads` (a baseline from before they existed ran on
+/// slirp, with one client thread).
+pub fn setup(doc: &Value) -> Setup<'_> {
+    vm_setup(doc.get("vm"), doc.pointer("/params/client_threads"))
+}
+
+/// The setup a `redis` section was measured on: its `guest.vm.net`, `guest.vm.vhost` and `client_threads` (a section
+/// from before they existed ran on slirp, with one client thread).
+pub fn redis_setup(redis: &Value) -> Setup<'_> {
+    vm_setup(redis.pointer("/guest/vm"), redis.get("client_threads"))
+}
+
+fn vm_setup<'a>(vm: Option<&'a Value>, threads: Option<&Value>) -> Setup<'a> {
+    Setup {
+        net: vm.and_then(|v| v.get("net")).and_then(Value::as_str).unwrap_or("user"),
+        vhost: vm.and_then(|v| v.get("vhost")).and_then(Value::as_bool).unwrap_or(false),
+        client_threads: threads.and_then(Value::as_u64).unwrap_or(1),
+    }
 }
 
 /// A JSON section's cases (`name`: a path such as `sifrdb` or `redis/cases`): figures, or `None` for a case that
@@ -723,13 +757,12 @@ pub fn compare(baseline: &Value, latest: &Value) -> std::result::Result<Comparis
             c.notes.push(format!("the baseline's VM {field} is {b:?}, this run's {n:?}"));
         }
     }
-    let (old_net, new_net) = (net_setup(baseline), net_setup(latest));
-    if old_net != new_net {
-        c.other_network = true;
+    let (old_setup, new_setup) = (setup(baseline), setup(latest));
+    if old_setup != new_setup {
+        c.other_setup = true;
         c.notes.push(format!(
-            "the baseline ran on another network (net {}, vhost {}; this run: net {}, vhost {}): a different setup, so \
-             no case is flagged; save a baseline on this network to compare",
-            old_net.0, old_net.1, new_net.0, new_net.1
+            "the baseline ran on another setup ({old_setup}; this run: {new_setup}), so no case is flagged; save a \
+             baseline on this setup to compare"
         ));
     }
     Ok(c)
@@ -772,7 +805,7 @@ pub fn ratios(latest: &Value, redis_doc: &Value) -> std::result::Result<BTreeMap
 }
 
 /// The document whose `redis` section the ratios use: `latest`'s if it has one, else the baseline's (if it has one
-/// with the same schema, measured on this run's network, `redis_net`); with a name for the header.
+/// with the same schema, measured on this run's setup, `redis_setup`); with a name for the header.
 fn redis_source<'a>(latest: &'a Value, baseline: Option<&'a Value>) -> Option<(&'a Value, &'static str)> {
     let has = |d: &Value| d.get("redis").is_some_and(|r| !r.is_null());
     if has(latest) {
@@ -780,7 +813,7 @@ fn redis_source<'a>(latest: &'a Value, baseline: Option<&'a Value>) -> Option<(&
     }
     baseline
         .filter(|b| has(b) && b.get("schema").and_then(Value::as_u64) == Some(SCHEMA))
-        .filter(|b| b.get("redis").is_some_and(|r| redis_net(r) == net_setup(latest)))
+        .filter(|b| b.get("redis").is_some_and(|r| redis_setup(r) == setup(latest)))
         .map(|b| (b, "bench/baseline.json"))
 }
 
@@ -788,12 +821,12 @@ fn redis_source<'a>(latest: &'a Value, baseline: Option<&'a Value>) -> Option<(&
 fn print_ratios(latest: &Value, baseline: Option<&Value>) {
     let Some((doc, from)) = redis_source(latest, baseline) else {
         if let Some(redis) = baseline.and_then(|b| b.get("redis")).filter(|r| !r.is_null())
-            && redis_net(redis) != net_setup(latest)
+            && redis_setup(redis) != setup(latest)
         {
-            let (net, vhost) = redis_net(redis);
             println!(
-                "bench: no SifrDB/Redis ratios: the baseline's Redis figures are from another network (net {net}, \
-                 vhost {vhost}); `--redis-baseline` measures Redis on this one"
+                "bench: no SifrDB/Redis ratios: the baseline's Redis figures are from another setup ({}); \
+                 `--redis-baseline` measures Redis on this one",
+                redis_setup(redis)
             );
         }
         return;
@@ -858,7 +891,7 @@ fn table(results: &[(Case, Outcome)], cmp: Option<&Comparison>) -> String {
         ));
         if let Some(d) = cmp.and_then(|c| c.deltas.get(&case.key())) {
             s.push_str(&format!(" {:>+7.1}% {:>+7.1}%", d.rps * 100.0, d.p99 * 100.0));
-            if d.regressed() && !cmp.is_some_and(|c| c.other_network) {
+            if d.regressed() && !cmp.is_some_and(|c| c.other_setup) {
                 s.push_str("  REGRESSION");
             }
         } else if cmp.is_some() {
@@ -1032,29 +1065,48 @@ mod tests {
     fn a_run_on_another_network_is_compared_but_never_flagged() {
         // A baseline from before `vm.net` existed ran on slirp.
         let base = doc(&[("a", 1000.0, 1.0), ("b", 1000.0, 1.0)], "kvm");
-        assert_eq!(net_setup(&base), ("user", false));
+        assert_eq!(setup(&base), Setup { net: "user", vhost: false, client_threads: 1 });
         let mut new = doc(&[("a", 500.0, 3.0)], "kvm");
         new["sifrdb"]["b"] = json!({ "requests": 1, "error": "reset" });
         new["vm"]["net"] = json!("tap");
         new["vm"]["vhost"] = json!(true);
         let c = compare(&base, &new).unwrap();
-        assert!(c.other_network);
+        assert!(c.other_setup);
         assert!(c.deltas["a"].regressed(), "the delta itself is still computed");
         assert_eq!(c.failed, ["b"]);
         assert_eq!(c.regressions(), 0, "nothing is flagged across networks");
-        assert!(c.notes.iter().any(|n| n.contains("another network") && n.contains("net tap")), "{:?}", c.notes);
+        assert!(c.notes.iter().any(|n| n.contains("another setup") && n.contains("net tap")), "{:?}", c.notes);
         let a = Case { test: "a", clients: 1, pipeline: 1 };
         let printed = table(&[(a, Ok(Metrics::default()))], Some(&c));
-        assert!(!printed.contains("REGRESSION") && printed.contains("another network"), "{printed}");
+        assert!(!printed.contains("REGRESSION") && printed.contains("another setup"), "{printed}");
         // vhost alone is another setup too; the same network is compared as before.
         let mut no_vhost = new.clone();
         no_vhost["vm"]["vhost"] = json!(false);
-        assert!(compare(&no_vhost, &new).unwrap().other_network);
+        assert!(compare(&no_vhost, &new).unwrap().other_setup);
         let same = compare(&new, &new).unwrap();
-        assert!(!same.other_network && same.notes.is_empty());
+        assert!(!same.other_setup && same.notes.is_empty());
         let mut flagged = new.clone();
         flagged["sifrdb"]["a"]["rps"] = json!(100.0);
         assert_eq!(compare(&new, &flagged).unwrap().regressions(), 1);
+        // The client's threads are part of the setup: a baseline without them ran with one.
+        let mut threaded = flagged.clone();
+        threaded["params"] = json!({ "client_threads": CLIENT_THREADS });
+        let c = compare(&new, &threaded).unwrap();
+        assert!(c.other_setup && c.regressions() == 0, "{c:?}");
+        assert!(c.notes.iter().any(|n| n.contains("1 client threads") && n.contains("4 client threads")), "{c:?}");
+        assert!(!compare(&threaded, &threaded).unwrap().other_setup);
+    }
+
+    /// A run records its client threads in `params` and in its `redis` section, so both compare as one setup.
+    #[test]
+    fn a_run_records_its_client_threads_for_sifrdb_and_redis() {
+        let env =
+            Env { accel: "kvm", cpu: "host", net: Net::User, vhost: false, git: Value::Null, tool: "x", repeat: 1 };
+        let guest = RedisGuest { redis_version: "7.0".into(), os: "Linux".into(), image_sha512: "x".into() };
+        let d = document(&[], Some((&[], &guest)), &env);
+        assert_eq!(setup(&d).client_threads, CLIENT_THREADS);
+        assert_eq!(redis_setup(&d["redis"]), setup(&d));
+        assert_eq!(redis_source(&d, None).map(|(_, from)| from), Some("this run"));
     }
 
     #[test]
@@ -1062,7 +1114,7 @@ mod tests {
         let latest = doc(&[("GET c1 P1", 2000.0, 0.5)], "kvm");
         // A Redis section without `guest.vm` (schema 1 before 4.3a) was measured on slirp.
         let slirp_baseline = with_redis(&[], &[("GET c1 P1", 1000.0, 1.0)]);
-        assert_eq!(redis_net(&slirp_baseline["redis"]), ("user", false));
+        assert_eq!(redis_setup(&slirp_baseline["redis"]), Setup { net: "user", vhost: false, client_threads: 1 });
         let mut tap_latest = latest.clone();
         tap_latest["vm"]["net"] = json!("tap");
         assert!(redis_source(&latest, Some(&slirp_baseline)).is_some());
@@ -1079,6 +1131,12 @@ mod tests {
         // vhost is part of the network.
         tap_baseline["redis"]["guest"]["vm"]["vhost"] = json!(true);
         assert!(redis_source(&tap_latest, Some(&tap_baseline)).is_none());
+        // Redis measured with other client threads is another setup.
+        let mut threads = tap_baseline.clone();
+        threads["redis"]["guest"]["vm"]["vhost"] = json!(false);
+        assert!(redis_source(&tap_latest, Some(&threads)).is_some());
+        threads["redis"]["client_threads"] = json!(CLIENT_THREADS);
+        assert!(redis_source(&tap_latest, Some(&threads)).is_none());
         // This run's own Redis figures are always from its own network.
         let mut own = tap_latest.clone();
         own["redis"] = slirp_baseline["redis"].clone();
@@ -1152,13 +1210,16 @@ mod tests {
         );
         assert_eq!(latest["git"]["commit"], json!("abc"));
         assert_eq!(latest["sifrdb"]["SET c8 P16"]["rps"], json!(5.0));
-        assert_eq!(latest["sifrdb"]["SET c8 P16"]["requests"], json!(200_000));
-        assert_eq!(latest["sifrdb"]["GET c1 P1"], json!({ "requests": 4000, "error": "reset" }));
+        assert_eq!(latest["sifrdb"]["SET c8 P16"]["requests"], json!(1_600_000));
+        assert_eq!(latest["sifrdb"]["GET c1 P1"], json!({ "requests": 20_000, "error": "reset" }));
         assert!(latest["redis"].is_null());
         // The latest compares with itself without a change.
         assert_eq!(compare(&latest, &latest).unwrap().regressions(), 0);
-        // Saving: an old baseline's redis section is kept; none, or a null one, leaves null.
-        let old = json!({ "redis": { "SET c8 P16": { "rps": 9.0 } } });
+        // Saving: an old baseline's redis section of the same setup is kept (one from before `client_threads`
+        // ran with one thread: not); none, or a null one, leaves null.
+        let untagged = json!({ "redis": { "cases": { "SET c8 P16": { "rps": 9.0 } } } });
+        assert!(with_kept_redis(latest.clone(), Some(&untagged))["redis"].is_null(), "a one-thread Redis section kept");
+        let old = json!({ "redis": { "client_threads": CLIENT_THREADS, "cases": { "SET c8 P16": { "rps": 9.0 } } } });
         assert_eq!(with_kept_redis(latest.clone(), Some(&old))["redis"], old["redis"]);
         assert!(with_kept_redis(latest.clone(), None)["redis"].is_null());
         assert!(with_kept_redis(latest.clone(), Some(&json!({ "redis": null })))["redis"].is_null());

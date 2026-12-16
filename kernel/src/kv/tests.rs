@@ -414,6 +414,59 @@ fn a_dead_connection_drains_its_requests() {
     serve(&mut conn, &mut sh, &mut pipe, &cmd(&[b"DEL", key]), ends_with_n_replies(1));
 }
 
+/// A connection cut by its peer with a pipeline in flight to another core (its socket closed while requests wait for
+/// their owner): the server pass that retires the last of them also listens again, so a core that sleeps right after
+/// (a closed socket has no smoltcp deadline, and no frame comes) does not leave the socket out of service, where the
+/// next SYN would be reset. Every socket is listening at the end, without new ingress.
+#[test_case]
+fn a_pipeline_cut_mid_flight_listens_again_in_the_pass_that_drains_it() {
+    use smoltcp::socket::tcp;
+
+    use super::server::{KV_SOCKETS, KvServer};
+    use crate::net::{App, NetConfig, Stack};
+
+    init().expect("kv::init");
+    let net = crate::drivers::virtio_net::init().unwrap_or_else(|e| panic!("virtio-net init failed: {e:?}"));
+    let mut stack = Stack::new(net, NetConfig::SLIRP).expect("stack");
+    let mut server = KvServer::new(&mut stack).expect("kv server");
+    let core = (get_cpu_id() + 1) % cpu_count();
+    let key = &keys_of(core, 1, "cut")[0];
+    let mut input = Vec::new();
+    for _ in 0..DEPTH {
+        input.extend(cmd(&[b"GET", key]));
+    }
+    // No room to write: every reply stays queued until the connection is cut.
+    let mut pipe = MemPipe::new(8192, 0);
+    pipe.feed(&input);
+    let (conn, sh, handle) = server.parts(0);
+    conn.poll(&mut pipe, sh);
+    assert!(conn.queued() > 0, "nothing in flight");
+    stack.with_sockets(|sockets| sockets.get_mut::<tcp::Socket>(handle).abort());
+    let state = |stack: &mut Stack, h| stack.with_sockets(|sockets| sockets.get::<tcp::Socket>(h).state());
+    assert_eq!(state(&mut stack, handle), tcp::State::Closed);
+    let deadline = time::now() + Duration::from_secs(10);
+    let passes = block_on(async {
+        let mut passes = 0;
+        loop {
+            let at = smoltcp::time::Instant::from_micros((time::now().as_nanos() / 1000) as i64);
+            stack.with_sockets(|sockets| server.poll(sockets, at));
+            passes += 1;
+            if server.parts(0).0.queued() == 0 {
+                return passes;
+            }
+            assert!(time::now() < deadline, "kv: the cut connection did not drain");
+            YieldNow(false).await;
+        }
+    });
+    // Right after the pass that drained it: no further pass, no ingress.
+    assert_eq!(state(&mut stack, handle), tcp::State::Listen, "not listening after the draining pass ({passes})");
+    assert_eq!(server.stats().relistens, 1);
+    for k in 0..KV_SOCKETS {
+        let h = server.parts(k).2;
+        assert_eq!(state(&mut stack, h), tcp::State::Listen, "socket {k}");
+    }
+}
+
 /// Redis's replies to every supported command and its errors, through the whole dispatch path (the exact texts are
 /// compared against redis-cli in `cargo xtask e2e` too).
 #[test_case]

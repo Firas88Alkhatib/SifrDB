@@ -38,7 +38,7 @@ use crate::{
         self,
         server::{KV_PORT, KvServer},
     },
-    reactor::{self, DevicePoll},
+    reactor::{self, DevicePoll, DeviceSleep},
     time,
 };
 
@@ -484,6 +484,25 @@ impl Reported {
 }
 
 impl DevicePoll for Reported {
+    fn arm(&mut self) -> DeviceSleep {
+        match self.served.arm() {
+            DeviceSleep::Until(at) if self.report.pending => {
+                // The report is due `REPORT_AFTER` after the last work: wake for it.
+                let report = self.report.last_work + REPORT_AFTER;
+                DeviceSleep::Until(Some(at.map_or(report, |at| at.min(report))))
+            }
+            other => other,
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.served.has_pending()
+    }
+
+    fn disarm(&mut self) {
+        self.served.disarm();
+    }
+
     #[inline]
     fn poll(&mut self) -> bool {
         let worked = self.served.poll();
@@ -511,11 +530,14 @@ fn print_report(served: &mut Served<Box<(Echo, KvServer)>>) {
     let me = get_cpu_id();
     let f = forward::stats(me);
     let mean = s.rx_pass_ns.checked_div(s.rx_passes).unwrap_or(0);
-    // Per core: what it received and forwarded, and the connections it accepted (`cargo xtask e2e`'s tap stage checks
-    // that several cores accepted some).
+    let c = reactor::sleep_calloffs(me);
+    // Per core: what it received and forwarded, the connections it accepted (`cargo xtask e2e`'s tap stage checks
+    // that several cores accepted some), and how it slept (ADR 0009: halts, those its device's interrupt ended, of
+    // those the ones that found nothing, and the sleeps called off by reason).
     s_println!(
         "{NET_REPORT}{me}: {} frames in, {} steered out, {} ARP copies out, {} forwarded in, {} send drops, {} receive \
-         drops; {} kv connections, {} echo connections",
+         drops; {} kv connections, {} echo connections; {} halts, {} device wakes, {} spurious wakes; sleeps called \
+         off: {} busy, {} cannot arm, {} work, {} past deadline",
         p.rx_frames,
         p.rx_steered_out,
         p.rx_copies_out,
@@ -523,7 +545,14 @@ fn print_report(served: &mut Served<Box<(Echo, KvServer)>>) {
         f.out_dropped,
         f.in_dropped,
         k.accepted,
-        e.accepted
+        e.accepted,
+        reactor::halts(me),
+        reactor::device_wakes(me),
+        reactor::spurious_wakes(me),
+        c.busy,
+        c.cannot_arm,
+        c.work,
+        c.past_deadline
     );
     // The Redis server's own passes (its share of a KV round trip, without the stack's ingress), printed first so the
     // echo line below, which `cargo xtask e2e` waits for, finds it complete.

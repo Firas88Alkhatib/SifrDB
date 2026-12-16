@@ -1148,6 +1148,7 @@ mod tests {
                 get_median: Duration::from_micros(120),
                 get_p99: Duration::from_micros(300),
                 pipelined_per_sec: 450_000.0,
+                connect_retries: 0,
             },
             seed: 1,
         };

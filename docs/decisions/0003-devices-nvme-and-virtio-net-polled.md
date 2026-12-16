@@ -1,6 +1,6 @@
 # 0003: Devices: NVMe + virtio-net (modern, multiqueue), polled
 
-- Status: accepted
+- Status: accepted; idle behaviour amended by [0009](0009-adaptive-idle-interrupts-while-idle.md)
 - Date: 2026-12-10
 
 ## Context

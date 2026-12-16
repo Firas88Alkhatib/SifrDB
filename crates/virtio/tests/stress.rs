@@ -26,6 +26,17 @@ const ITEMS: u32 = if cfg!(miri) {
 
 const BUF: u64 = 0x10_0000;
 
+/// Sets its flag when dropped: when a side ends, normally or by a panic (a failed assertion), so the other side's
+/// waits end too. Without it a panic on one side leaves the other spinning for ever and the test hangs instead of
+/// failing.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 fn backoff() {
     if cfg!(miri) {
         thread::yield_now();
@@ -68,6 +79,7 @@ fn every_buffer_completes_once_with_the_length_its_descriptor_implies() {
             }
         });
 
+        let _done = StopOnDrop(&done);
         let mut sent = 0u32;
         let mut received = 0u32;
         let mut sum = 0u64;
@@ -148,4 +160,147 @@ fn the_notification_decision_never_misses_a_device_going_idle() {
     }
     // Both sides' views occur (measured under miri: ~90% notified, ~13% seen by the device, some both); logged only.
     println!("notify race: {notified} notified, {device_saw} seen by the device in {ROUNDS} rounds");
+}
+
+/// The interrupt decision before a driver sleeps is the same store-buffering race the other way round (Linux
+/// `virtqueue_enable_cb_prepare` + `virtqueue_poll`; QEMU `virtio_should_notify`): the driver clears `NO_INTERRUPT`,
+/// fences, then checks `used.idx` (`has_used`); the device publishes a completion, fences, then loads `avail.flags`
+/// and interrupts if the flag is clear. At least one side must see the other's store, or the driver sleeps with a
+/// completion waiting and no interrupt coming (a lost wake-up). Each round starts with interrupts suppressed and one
+/// buffer outstanding, both threads released by a barrier.
+#[test]
+fn the_interrupt_decision_never_misses_a_completion() {
+    use std::sync::{
+        Barrier,
+        atomic::{Ordering::SeqCst, fence},
+    };
+    use virtio_core::queue::AVAIL_F_NO_INTERRUPT;
+    const ROUNDS: usize = if cfg!(miri) { 40 } else { 1000 };
+    let (mut interrupted, mut driver_saw) = (0, 0);
+    for round in 0..ROUNDS {
+        let s = setup(4);
+        let (mut queue, mut device, _block) = (s.queue, s.device, s.block);
+        queue.push(BUF, 64, Direction::DeviceWrites, 0).unwrap();
+        queue.publish();
+        let id = device.take_avail()[0].0;
+        let start = Barrier::new(2);
+        let (saw, interrupt) = thread::scope(|sc| {
+            let dev = sc.spawn(|| {
+                let mut device = device;
+                start.wait();
+                device.complete(&[(u32::from(id), 1)]);
+                fence(SeqCst);
+                device.avail_flags() & AVAIL_F_NO_INTERRUPT == 0
+            });
+            start.wait();
+            queue.enable_interrupts();
+            let saw = queue.has_used();
+            (saw, dev.join().unwrap())
+        });
+        assert!(saw || interrupt, "round {round}: the driver would sleep on a completion and no interrupt comes");
+        interrupted += usize::from(interrupt);
+        driver_saw += usize::from(saw);
+    }
+    println!("interrupt race: {interrupted} interrupted, {driver_saw} seen by the driver in {ROUNDS} rounds");
+}
+
+/// The same race with both sides on long-lived threads that meet at a spin barrier every round and then wait a
+/// random few spins each, so their store and load land within nanoseconds of each other (thread start-up in the test
+/// above spreads them by microseconds; this one catches a missing fence on x86 in a fraction of a second, where that
+/// one needs miri). Hardening (test-engineer, roadmap 4.3c).
+#[test]
+fn the_interrupt_decision_never_misses_a_completion_on_aligned_threads() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst, fence};
+    use virtio_core::queue::AVAIL_F_NO_INTERRUPT;
+    const ROUNDS: u64 = if cfg!(miri) { 30 } else { 300_000 };
+    let s = setup(4);
+    let (mut queue, mut device, _block) = (s.queue, s.device, s.block);
+    // Round handshake: the driver posts a buffer (`POSTED`), the device takes it (`TAKEN`), both arrive (`ARRIVED`,
+    // two per round), race, and the device reports what it saw (`RESULT`: round << 1 | interrupt).
+    let (posted, taken, arrived, result) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    // Set by the driver when a round fails, so the device thread stops instead of waiting forever.
+    let stop = AtomicBool::new(false);
+    let spin_until = |a: &AtomicU64, v: u64| {
+        while a.load(SeqCst) < v {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            backoff();
+        }
+        true
+    };
+    let (mut interrupted, mut driver_saw) = (0u64, 0u64);
+    let mut failed = None;
+    thread::scope(|sc| {
+        sc.spawn(|| {
+            let _stop = StopOnDrop(&stop);
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+            for round in 1..=ROUNDS {
+                if !spin_until(&posted, round) {
+                    return;
+                }
+                let id = device.take_avail()[0].0;
+                taken.store(round, SeqCst);
+                arrived.fetch_add(1, SeqCst);
+                if !spin_until(&arrived, 2 * round) {
+                    return;
+                }
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                for _ in 0..seed % 8 {
+                    spin_loop();
+                }
+                device.complete(&[(u32::from(id), 1)]);
+                fence(SeqCst);
+                let interrupt = device.avail_flags() & AVAIL_F_NO_INTERRUPT == 0;
+                result.store(round << 1 | u64::from(interrupt), SeqCst);
+            }
+        });
+        let _stop = StopOnDrop(&stop);
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        for round in 1..=ROUNDS {
+            queue.disable_interrupts();
+            queue.push(BUF, 64, Direction::DeviceWrites, round as u32).unwrap();
+            queue.publish();
+            posted.store(round, SeqCst);
+            // `false`: the device side ended early (it panicked); its panic fails the test when the scope joins.
+            if !spin_until(&taken, round) {
+                break;
+            }
+            arrived.fetch_add(1, SeqCst);
+            if !spin_until(&arrived, 2 * round) {
+                break;
+            }
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            for _ in 0..seed % 8 {
+                spin_loop();
+            }
+            queue.enable_interrupts();
+            let saw = queue.has_used();
+            if !spin_until(&result, round << 1) {
+                break;
+            }
+            let interrupt = result.load(SeqCst) & 1 != 0;
+            if !(saw || interrupt) {
+                failed = Some(round);
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
+            interrupted += u64::from(interrupt);
+            driver_saw += u64::from(saw);
+            assert_eq!(
+                queue.pop_used().unwrap().map(|c| c.token),
+                Some(round as u32),
+                "round {round}: completion lost"
+            );
+        }
+    });
+    assert_eq!(failed, None, "the driver would sleep on a completion and no interrupt comes (round)");
+    if !cfg!(miri) {
+        assert!(interrupted > 0 && driver_saw > 0, "one side never won: the threads did not race");
+    }
+    println!("aligned interrupt race: {interrupted} interrupted, {driver_saw} seen by the driver in {ROUNDS} rounds");
 }

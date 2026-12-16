@@ -17,7 +17,8 @@ use crate::{
     status,
     transport::{
         self, CommonCfg, InitError, NO_VECTOR, QueueAddrs, common, device_features, disable_config_msix, driver_ok,
-        enable_queue, negotiate, notify_offset, queue_size, read_config, reset, select_features,
+        enable_queue, enable_queue_with_vector, negotiate, notify_offset, queue_size, read_config, reset,
+        select_features,
     },
 };
 
@@ -74,6 +75,10 @@ struct FakeCommon {
     reject_features: bool,
     /// MSI-X vector registers ignore writes.
     sticky_msix: bool,
+    /// MSI-X table entries: a queue vector at or past this reads back `NO_VECTOR` (QEMU `msix_vector_use` fails).
+    msix_entries: Option<u16>,
+    /// A queue vector reads back one more than what was written (a broken device).
+    msix_off_by_one: bool,
     /// DRIVER_OK makes the device report DEVICE_NEEDS_RESET.
     needs_reset_on_ok: bool,
     /// The device ignores DRIVER_OK (it never reads back).
@@ -108,6 +113,8 @@ impl FakeCommon {
             reset_delay: Cell::new(0),
             reject_features: false,
             sticky_msix: false,
+            msix_entries: None,
+            msix_off_by_one: false,
             needs_reset_on_ok: false,
             ignore_driver_ok: false,
             pending_low: Cell::new(None),
@@ -267,9 +274,14 @@ impl CommonCfg for FakeCommon {
             }
             common::QUEUE_MSIX_VECTOR => {
                 let sticky = self.sticky_msix;
+                let mapped = match self.msix_entries {
+                    Some(n) if value != NO_VECTOR && value >= n => NO_VECTOR,
+                    _ if self.msix_off_by_one && value != NO_VECTOR => value + 1,
+                    _ => value,
+                };
                 self.with_queue(|q| {
                     if !sticky {
-                        q.msix = value;
+                        q.msix = mapped;
                     }
                 });
             }
@@ -540,6 +552,41 @@ fn an_msix_vector_that_does_not_read_back_no_vector_fails_before_enable() {
     assert!(transport::device_status(&cfg) & status::FAILED != 0);
     let cfg2 = FakeCommon { sticky_msix: true, ..FakeCommon::qemu() };
     assert_eq!(disable_config_msix(&cfg2), Err(InitError::MsixVector(None)));
+}
+
+#[test]
+fn a_queue_vector_the_device_takes_is_returned_and_set_before_enable() {
+    let cfg = FakeCommon { msix_entries: Some(3), ..FakeCommon::qemu() }.negotiated();
+    let addrs = QueueAddrs { desc: 0x1000, driver: 0x2000, device: 0x3000 };
+    let start = cfg.writes.borrow().len();
+    assert_eq!(enable_queue_with_vector(&cfg, 2, 64, addrs, 2), Ok((6, Some(2))));
+    assert_eq!((cfg.queue(2).msix, cfg.queue(2).enable), (2, 1));
+    let writes = cfg.writes.borrow()[start..].to_vec();
+    let vector = writes.iter().position(|w| *w == (common::QUEUE_MSIX_VECTOR, 2)).unwrap();
+    assert!(vector < writes.len() - 1 && writes.last() == Some(&(common::QUEUE_ENABLE, 1)), "vector before enable");
+    assert_eq!(transport::device_status(&cfg) & status::FAILED, 0);
+}
+
+#[test]
+fn a_queue_vector_the_device_cannot_map_leaves_the_queue_without_interrupts() {
+    // 4.1.4.3 / 4.1.5.1.2: past the table the device answers NO_VECTOR; the queue still works, polled.
+    let cfg = FakeCommon { msix_entries: Some(2), ..FakeCommon::qemu() }.negotiated();
+    let addrs = QueueAddrs { desc: 0x1000, driver: 0x2000, device: 0x3000 };
+    assert_eq!(enable_queue_with_vector(&cfg, 1, 64, addrs, 2), Ok((3, None)));
+    assert_eq!((cfg.queue(1).msix, cfg.queue(1).enable), (NO_VECTOR, 1));
+    assert_eq!(transport::device_status(&cfg) & status::FAILED, 0);
+}
+
+#[test]
+fn a_queue_vector_read_back_as_another_value_fails_before_enable() {
+    let addrs = QueueAddrs { desc: 0x1000, driver: 0x2000, device: 0x3000 };
+    let cfg = FakeCommon { msix_off_by_one: true, ..FakeCommon::qemu() }.negotiated();
+    assert_eq!(enable_queue_with_vector(&cfg, 0, 64, addrs, 0), Err(InitError::MsixVector(Some(0))));
+    assert_eq!(cfg.queue(0).enable, 0);
+    assert!(transport::device_status(&cfg) & status::FAILED != 0);
+    // A device that keeps an old vector when told NO_VECTOR fails too (`enable_queue`'s rule).
+    let cfg = FakeCommon { sticky_msix: true, ..FakeCommon::qemu() }.negotiated();
+    assert_eq!(enable_queue_with_vector(&cfg, 0, 64, addrs, NO_VECTOR), Err(InitError::MsixVector(Some(0))));
 }
 
 #[test]

@@ -6,19 +6,21 @@
 //! - [`ConfigAccess`]: a range of buses (an ECAM region), handing out the [`ConfigSpace`] of any function in it.
 //!
 //! On top of them: [`Header`] parsing, BAR decoding and sizing ([`size_bars`], the Linux `probe.c` algorithm),
-//! the capability walk ([`Capabilities`], [`MsixCap`], [`VirtioCap`]), ECAM addressing ([`EcamRegion`]), one call that
-//! reads everything about a function ([`probe`]), and two enumeration strategies ([`walk`] follows bridges,
-//! [`scan_buses`] probes every bus of a range).
+//! the capability walk ([`Capabilities`], [`MsixCap`], [`VirtioCap`]), MSI-X entries and x86 MSI messages
+//! ([`msi_message`], [`entry_writes`]), ECAM addressing ([`EcamRegion`]), one call that reads everything about a
+//! function ([`probe`]), and two enumeration strategies ([`walk`] follows bridges, [`scan_buses`] probes every bus of
+//! a range).
 //!
-//! Sources: PCI Local Bus 3.0 (type 0/1 headers, BARs, capability list), PCI Express Base 4.0 (ECAM, 7.2.2), PCI
-//! Firmware 3.2 (MCFG), the virtio 1.2 spec (4.1.4, "Virtio Structure PCI Capabilities"), Linux
-//! `drivers/pci/probe.c` (`__pci_read_base`, `pci_size`).
+//! Sources: PCI Local Bus 3.0 (type 0/1 headers, BARs, capability list, MSI-X), Intel SDM Vol. 3A 11.11 (MSI
+//! format), PCI Express Base 4.0 (ECAM, 7.2.2), PCI Firmware 3.2 (MCFG), the virtio 1.2 spec (4.1.4, "Virtio
+//! Structure PCI Capabilities"), Linux `drivers/pci/probe.c` (`__pci_read_base`, `pci_size`).
 
 #![cfg_attr(not(test), no_std)]
 
 mod bar;
 mod caps;
 mod enumerate;
+mod msix;
 
 #[cfg(test)]
 mod fake;
@@ -32,6 +34,10 @@ pub use caps::{
     Capabilities, Capability, MAX_VIRTIO_CAPS, MSIX_ENTRY_SIZE, MsixCap, VirtioCap, VirtioCaps, cap_id, virtio_cfg,
 };
 pub use enumerate::{ConfigAccess, Enumerated, TableFull, probe_all, scan_buses, walk};
+pub use msix::{
+    MSI_ADDRESS_BASE, MSI_MAX_APIC_ID, MSI_MIN_VECTOR, MsiMessage, control_with, entry_writes, mask_write, msi_message,
+    msix_control, msix_entry,
+};
 
 /// Configuration-space register offsets (PCI Local Bus 3.0, 6.1; type 1 fields from the PCI-to-PCI Bridge spec 1.2).
 pub mod reg {
