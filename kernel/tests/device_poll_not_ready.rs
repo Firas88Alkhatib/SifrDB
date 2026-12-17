@@ -12,7 +12,7 @@ use core::panic::PanicInfo;
 use bootloader_api::{BootInfo, entry_point};
 use sifrdb_kernel::{
     BOOTLOADER_CONFIG,
-    reactor::{DevicePoll, DevicePollError, polls_device, set_device_poll, take_device_poll},
+    reactor::{DevicePoll, DevicePollError, DeviceSlot, polls_device, set_device_poll, take_device_poll},
     s_panic_println, s_print, s_println,
     testing::{QemuExitCode, exit_qemu},
 };
@@ -33,9 +33,9 @@ impl DevicePoll for Idle {
 
 fn main(boot_info: &'static mut BootInfo) -> ! {
     // Before init: nothing may print yet; keep the results.
-    let set = set_device_poll(alloc::boxed::Box::new(Idle)).map_err(|refused| refused.error);
-    let take = take_device_poll().map(|_| ()).err();
-    let polls = polls_device();
+    let set = set_device_poll(DeviceSlot::Net, alloc::boxed::Box::new(Idle)).map_err(|refused| refused.error);
+    let take = take_device_poll(DeviceSlot::Net).map(|_| ()).err();
+    let polls = polls_device(DeviceSlot::Net);
     sifrdb_kernel::init(boot_info).unwrap_or_else(|e| panic!("init failed: {e}"));
     s_print!("{NAME}... ");
     let mut failures = 0;
@@ -52,10 +52,10 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     check(take == Some(DevicePollError::NotReady), "take_device_poll before init was not NotReady");
     check(!polls, "polls_device before init");
     // After init the same calls work (the BSP's reactor is up).
-    check(set_device_poll(alloc::boxed::Box::new(Idle)).is_ok(), "set_device_poll after init refused");
-    check(polls_device(), "no device after set_device_poll");
-    check(take_device_poll().is_ok(), "take_device_poll after init refused");
-    check(take_device_poll().err() == Some(DevicePollError::NoDevice), "a second take was not NoDevice");
+    check(set_device_poll(DeviceSlot::Net, alloc::boxed::Box::new(Idle)).is_ok(), "set_device_poll after init refused");
+    check(polls_device(DeviceSlot::Net), "no device after set_device_poll");
+    check(take_device_poll(DeviceSlot::Net).is_ok(), "take_device_poll after init refused");
+    check(take_device_poll(DeviceSlot::Net).err() == Some(DevicePollError::NoDevice), "a second take was not NoDevice");
     if failures > 0 {
         exit_qemu(QemuExitCode::Failed)
     }

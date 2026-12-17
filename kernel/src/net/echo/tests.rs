@@ -505,9 +505,9 @@ mod start_on_ap {
 
     /// On the AP: 1 if it has a device poll (it is put back), else 0.
     fn has_device_poll(_: usize) -> u64 {
-        match reactor::take_device_poll() {
+        match reactor::take_device_poll(reactor::DeviceSlot::Net) {
             Ok(poll) => {
-                let _ = reactor::set_device_poll(poll);
+                let _ = reactor::set_device_poll(reactor::DeviceSlot::Net, poll);
                 1
             }
             Err(_) => 0,

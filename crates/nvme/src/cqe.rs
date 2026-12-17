@@ -40,6 +40,10 @@ impl Status {
     pub const INVALID_FIELD_DNR: Status = Status(0x4002);
     /// Generic: Invalid Namespace or Format (SC 0Bh), with DNR.
     pub const INVALID_NAMESPACE_DNR: Status = Status(0x400B);
+    /// Generic: Command Aborted due to SQ Deletion (SC 08h; QEMU `NVME_CMD_ABORT_SQ_DEL`).
+    pub const ABORTED_SQ_DELETION: Status = Status(0x0008);
+    /// Generic (NVM command set): LBA Out of Range (SC 80h), with DNR (QEMU `nvme_check_bounds`).
+    pub const LBA_OUT_OF_RANGE_DNR: Status = Status(0x4080);
 
     /// The status field of DW3.
     pub const fn from_dw3(dw3: u32) -> Status {

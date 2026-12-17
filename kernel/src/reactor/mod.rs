@@ -6,16 +6,17 @@
 //! Each pass ([`Reactor::turn`]): serve `run_on` control calls (APs), poll the ring mesh (one batch of at most
 //! [`POLL_BATCH`] messages, dispatched to the request/reply logic in `request`), expire due timers (waking their
 //! tasks), then poll at most [`TASK_BUDGET`] ready tasks, so a busy task set can't starve I/O polling; then ring the
-//! doorbells the pass owes (below). A core that owns a device (a NIC queue pair, ADR 0003) also polls it once per
-//! pass, last ([`set_device_poll`]). When passes have found nothing for [`IDLE_POLL`] ([`IDLE_SPIN`] on a core with a
-//! device), the core sleeps ([`Reactor::sleep`]): with interrupts off it first asks its device, if it has one, to
-//! interrupt it when work arrives ([`DevicePoll::arm`]; a device that cannot keeps the core busy-polling, ADR 0003),
-//! announces the sleep on its [`exec::SleepFlag`] (swap, full fence), re-checks every input (ready tasks and remote
-//! wakes, pending calls, the inbound rings it would read, due timers, the device's queue: [`DevicePoll::has_pending`],
-//! and its own deadline), and if all are empty arms the LAPIC one-shot for the next deadline (if any) and runs `sti;
-//! hlt`. STI's interrupt shadow means an IPI or device interrupt that arrives after the re-check still ends the `hlt`.
-//! After the sleep, whatever ended it, the device suppresses its interrupt again ([`DevicePoll::disarm`]): under load
-//! there is no device interrupt at all (ADR 0009).
+//! doorbells the pass owes (below). A core that owns devices (a NIC queue pair, an NVMe queue pair; ADR 0003) also
+//! polls each once per pass, last, in [`DeviceSlot`] order ([`set_device_poll`]; a fixed set of slots, no allocation
+//! on the hot path). When passes have found nothing for [`IDLE_POLL`] ([`IDLE_SPIN`] on a core with a network device), the
+//! core sleeps ([`Reactor::sleep`]): with interrupts off it first asks each of its devices, in reverse slot order, to
+//! interrupt it when work arrives ([`DevicePoll::arm`]; one that cannot, or that is busy, keeps the core polling: the devices armed before it
+//! are disarmed again, ADR 0003), announces the sleep on its [`exec::SleepFlag`] (swap, full fence), re-checks every
+//! input (ready tasks and remote wakes, pending calls, the inbound rings it would read, due timers, every device's
+//! queue: [`DevicePoll::has_pending`], and the earliest device deadline), and if all are empty arms the LAPIC one-shot
+//! for the next deadline (if any) and runs `sti; hlt`. STI's interrupt shadow means an IPI or device interrupt that
+//! arrives after the re-check still ends the `hlt`. After the sleep, whatever ended it, every device suppresses its
+//! interrupt again ([`DevicePoll::disarm`]): under load there is no device interrupt at all (ADR 0009).
 //!
 //! **Doorbells per pass.** A mesh `send` or remote wake made inside a pass (by a handler or a task) only sets the
 //! destination's bit in this core's doorbell mask; the pass ends with one fence (`exec::publish_fence`) and one load
@@ -172,13 +173,14 @@ pub(crate) struct Reactor {
     doorbells: [Cell<u64>; DOORBELL_WORDS],
     /// Inside `block_on`.
     blocking: Cell<bool>,
-    /// The device this core polls every pass ([`set_device_poll`]); taken out while its `poll` runs.
-    device: Cell<Option<Box<dyn DevicePoll>>>,
-    /// A device is installed (also while it is taken out to run or to sleep).
-    has_device: Cell<bool>,
-    /// The last sleep ended with the device's interrupt: the next pass counts a spurious wake if it finds nothing.
+    /// The devices this core polls every pass, by [`DeviceSlot`] ([`set_device_poll`]); each taken out while its
+    /// `poll` runs.
+    devices: [Cell<Option<Box<dyn DevicePoll>>>; DEVICE_SLOTS],
+    /// Bit `slot` set: a device is installed there (also while it is taken out to run or to sleep).
+    has_device: Cell<u8>,
+    /// The last sleep ended with a device's interrupt: the next pass counts a spurious wake if it finds nothing.
     device_woke: Cell<bool>,
-    /// Inside the device's `poll` or its sleep hooks: installing or removing one is refused
+    /// Inside a device's `poll` or the sleep hooks: installing or removing one is refused
     /// (`DevicePollError::InPoll`).
     polling_device: Cell<bool>,
 }
@@ -250,7 +252,7 @@ struct Stats {
     timer_overflows: AtomicU64,
     /// One-way messages of a kind with no handler (dropped).
     unknown_kinds: AtomicU64,
-    /// Device polls (one per pass while a device is installed).
+    /// Passes that polled devices (one per pass while any device is installed).
     device_polls: AtomicU64,
     /// Halts its device's interrupt ended (`DEVICE_VECTOR` handled during the halt).
     device_wakes: AtomicU64,
@@ -436,8 +438,8 @@ impl Reactor {
             ptr::addr_of_mut!((*p).batching).write(Cell::new(false));
             ptr::addr_of_mut!((*p).doorbells).write([const { Cell::new(0) }; DOORBELL_WORDS]);
             ptr::addr_of_mut!((*p).blocking).write(Cell::new(false));
-            ptr::addr_of_mut!((*p).device).write(Cell::new(None));
-            ptr::addr_of_mut!((*p).has_device).write(Cell::new(false));
+            ptr::addr_of_mut!((*p).devices).write([const { Cell::new(None) }; DEVICE_SLOTS]);
+            ptr::addr_of_mut!((*p).has_device).write(Cell::new(0));
             ptr::addr_of_mut!((*p).device_woke).write(Cell::new(false));
             ptr::addr_of_mut!((*p).polling_device).write(Cell::new(false));
         }
@@ -461,7 +463,7 @@ impl Reactor {
         worked |= self.poll_mesh() != 0;
         worked |= self.expire_timers() != 0;
         worked |= self.exec().run_ready(TASK_BUDGET) != 0;
-        // Last: what the tasks queued for the device goes out in this pass (one flush per pass).
+        // Last: what the tasks queued for the devices goes out in this pass (one flush per pass).
         worked |= self.poll_device();
         self.batching.set(false);
         self.flush_doorbells();
@@ -474,10 +476,10 @@ impl Reactor {
         worked
     }
 
-    /// Polls this core's device, if it has one; whether it did anything.
+    /// Polls this core's devices, if it has any; whether any did anything.
     #[inline(always)]
     fn poll_device(&self) -> bool {
-        if !self.has_device.get() {
+        if self.has_device.get() == 0 {
             return false;
         }
         self.poll_device_now()
@@ -485,12 +487,18 @@ impl Reactor {
 
     #[inline(never)]
     fn poll_device_now(&self) -> bool {
-        // Absent while its own `poll` runs (a nested loop, e.g. a `run_on` wait inside it, serves no device).
-        let Some(mut device) = self.device.take() else { return false };
-        self.polling_device.set(true);
-        let worked = device.poll();
-        self.polling_device.set(false);
-        self.device.set(Some(device));
+        // A nested loop (e.g. a `run_on` wait inside a device's `poll`) serves no device: the outer pass is inside it.
+        if self.polling_device.get() {
+            return false;
+        }
+        let mut worked = false;
+        for slot in &self.devices {
+            let Some(mut device) = slot.take() else { continue };
+            self.polling_device.set(true);
+            worked |= device.poll();
+            self.polling_device.set(false);
+            slot.set(Some(device));
+        }
         bump(&self.stats().device_polls, 1);
         worked
     }
@@ -626,13 +634,18 @@ impl Reactor {
     #[must_use]
     fn sleep(&self, serve_calls: bool) -> bool {
         debug_assert!(interrupts::are_enabled(), "the reactor sleeps with interrupts off on CPU {}", self.me);
-        // The device is taken out for the sleep (`arm`, re-check, `disarm`), its hooks run as inside its `poll`
-        // (`polling_device`: no `block_on`, no install or removal); absent while its own `poll` runs (a loop nested
-        // there): that loop keeps polling.
-        let mut device = None;
-        if self.has_device.get() {
-            let Some(d) = self.device.take() else { return false };
-            device = Some(d);
+        // The devices are taken out for the sleep (`arm`, re-check, `disarm`), their hooks run as inside a `poll`
+        // (`polling_device`: no `block_on`, no install or removal). Inside a device's own `poll` (a loop nested there)
+        // the core keeps polling.
+        if self.polling_device.get() {
+            return false;
+        }
+        let mut devices: [Option<Box<dyn DevicePoll>>; DEVICE_SLOTS] = [const { None }; DEVICE_SLOTS];
+        let any = self.has_device.get() != 0;
+        if any {
+            for (out, slot) in devices.iter_mut().zip(&self.devices) {
+                *out = slot.take();
+            }
             self.polling_device.set(true);
         }
         let flag = &SLEEP[self.me];
@@ -640,13 +653,18 @@ impl Reactor {
         // asleep while this one sleeps too.
         self.flush_doorbells();
         interrupts::disable();
-        // First the device's interrupt, then the announce: both end in a full fence before the re-check, so a frame
+        // First the devices' interrupts, then the announce: both end in a full fence before the re-check, so a frame
         // that lands after it raises the interrupt (pending while interrupts are off; it ends the `hlt`).
-        let mut wake_at = None;
-        if let Some(d) = device.as_mut() {
+        let mut wake_at: Option<u64> = None;
+        // In reverse slot order: storage (no interrupt; `Busy` while I/O is in flight) before the network, so a busy
+        // storage queue costs no NIC interrupt arm and disarm.
+        for i in (0..DEVICE_SLOTS).rev() {
+            let Some(d) = devices[i].as_mut() else { continue };
             let not_armed = match d.arm() {
                 DeviceSleep::Until(at) => {
-                    wake_at = at.map(time::Instant::as_nanos);
+                    if let Some(at) = at.map(time::Instant::as_nanos) {
+                        wake_at = Some(wake_at.map_or(at, |w| w.min(at)));
+                    }
                     None
                 }
                 DeviceSleep::Busy => Some(&self.stats().calloff_busy),
@@ -655,7 +673,9 @@ impl Reactor {
             };
             if let Some(counter) = not_armed {
                 bump(counter, 1);
-                self.put_back(device);
+                // The devices armed before this one suppress their interrupts again.
+                devices[i + 1..].iter_mut().flatten().for_each(|d| d.disarm());
+                self.put_back(devices);
                 interrupts::enable();
                 return false;
             }
@@ -663,12 +683,10 @@ impl Reactor {
         flag.announce();
         bump(&self.stats().announced, 1);
         let past = wake_at.is_some_and(|at| at <= now_ns());
-        if past || self.has_work(serve_calls) || device.as_ref().is_some_and(|d| d.has_pending()) {
+        if past || self.has_work(serve_calls) || devices.iter().flatten().any(|d| d.has_pending()) {
             flag.awake();
-            if let Some(d) = device.as_mut() {
-                d.disarm();
-            }
-            self.put_back(device);
+            devices.iter_mut().flatten().for_each(|d| d.disarm());
+            self.put_back(devices);
             interrupts::enable();
             let stats = self.stats();
             bump(if past { &stats.calloff_past_deadline } else { &stats.calloff_work }, 1);
@@ -676,14 +694,14 @@ impl Reactor {
         }
         self.arm_timer(wake_at);
         let irqs = device_irqs();
-        // `sti; hlt`: an interrupt that arrived since `cli` (a doorbell after the re-check, the device's MSI-X) ends
-        // the `hlt` at once.
+        // `sti; hlt`: an interrupt that arrived since `cli` (a doorbell after the re-check, a device's MSI-X) ends the
+        // `hlt` at once.
         interrupts::enable_and_hlt();
         flag.awake();
         bump(&self.stats().halts, 1);
-        if let Some(mut d) = device {
-            d.disarm();
-            self.put_back(Some(d));
+        if any {
+            devices.iter_mut().flatten().for_each(|d| d.disarm());
+            self.put_back(devices);
             if device_irqs() != irqs {
                 bump(&self.stats().device_wakes, 1);
                 self.device_woke.set(true);
@@ -692,13 +710,18 @@ impl Reactor {
         false
     }
 
-    /// Puts the device `sleep` took out back (if it took one).
+    /// Puts the devices `sleep` took out back (if it took any).
     #[inline]
-    fn put_back(&self, device: Option<Box<dyn DevicePoll>>) {
-        if device.is_some() {
-            self.device.set(device);
-            self.polling_device.set(false);
+    fn put_back(&self, devices: [Option<Box<dyn DevicePoll>>; DEVICE_SLOTS]) {
+        if self.has_device.get() == 0 {
+            return;
         }
+        for (slot, device) in self.devices.iter().zip(devices) {
+            if device.is_some() {
+                slot.set(device);
+            }
+        }
+        self.polling_device.set(false);
     }
 
     /// Arms the LAPIC one-shot for the next timer deadline (or a deferred-reply retry, or the device's `wake_at`, ns of
@@ -739,13 +762,22 @@ pub(crate) fn run_ap() -> ! {
     let Some(reactor) = local() else { crate::cpu::halt_loop() };
     let mut idle = Idle::new();
     loop {
-        if idle.should_sleep(reactor.turn(true), reactor.has_device.get()) && reactor.sleep(true) {
+        if idle.should_sleep(reactor.turn(true), spins_long(reactor.has_device.get())) && reactor.sleep(true) {
             idle.retry_after_one_pass();
         }
     }
 }
 
-/// When an idle loop sleeps: after [`IDLE_POLL`] of passes that found nothing ([`IDLE_SPIN`] with a device). Polling
+/// Whether a core with the devices in `mask` (bit per [`DeviceSlot`]) spins [`IDLE_SPIN`] before it sleeps: only with
+/// a network device, whose next request it then answers without an interrupt delivery. Storage alone keeps
+/// [`IDLE_POLL`]: its queue cannot wake the core anyway, and with I/O in flight it does not let the core sleep at all.
+#[inline]
+fn spins_long(mask: u8) -> bool {
+    mask & DeviceSlot::Net.bit() != 0
+}
+
+/// When an idle loop sleeps: after [`IDLE_POLL`] of passes that found nothing ([`IDLE_SPIN`] with a network device,
+/// [`spins_long`]). Polling
 /// that long keeps the latency of a request that arrives soon after the last one at a few hundred ns instead of a
 /// halted vCPU's wakeup (an IPI or MSI, a VM entry: tens of µs under KVM), at the cost of the core for that long after
 /// the last work.
@@ -969,7 +1001,7 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
             if reactor.exec.take_root_wake() {
                 break;
             }
-            if idle.should_sleep(worked, reactor.has_device.get()) {
+            if idle.should_sleep(worked, spins_long(reactor.has_device.get())) {
                 if reactor.sleep(serve_calls) {
                     idle.retry_after_one_pass();
                 }
@@ -984,10 +1016,10 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 /// A device a core polls on every pass of its reactor loop (ADR 0003: NICs and disks are polled, not interrupt
-/// driven): installed with [`set_device_poll`] on the core that owns the device. While the core has work, or found
-/// none for less than [`IDLE_SPIN`], it polls; then it sleeps only if the device can wake it (ADR 0009: `arm`, the
-/// re-check `has_pending`, `disarm` after the sleep). A device that keeps the defaults keeps its core busy-polling.
-/// Other cores are unaffected.
+/// driven): installed with [`set_device_poll`] in its [`DeviceSlot`] on the core that owns the device. While the core
+/// has work, or found none for less than [`IDLE_SPIN`], it polls; then it sleeps only if every device can wake it
+/// (ADR 0009: `arm`, the re-check `has_pending`, `disarm` after the sleep). A device that keeps the defaults keeps its
+/// core busy-polling. Other cores are unaffected.
 pub trait DevicePoll {
     /// One bounded pass over the device (a fixed budget of work, so the loop's other inputs are not starved);
     /// whether it did anything. Runs inside the pass's batched part (after the tasks), never from an interrupt.
@@ -1010,6 +1042,26 @@ pub trait DevicePoll {
     fn disarm(&mut self) {}
 }
 
+/// The device polls a core can have, one of each kind (a fixed set: the loop's pass and the sleep walk an array, no
+/// allocation). Polled in this order, armed for a sleep in the reverse one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceSlot {
+    /// The network: a NIC queue pair with its stack and servers (`net::Served`).
+    Net = 0,
+    /// Block storage: this core's NVMe I/O queue pair (`drivers::nvme::io`).
+    Storage = 1,
+}
+
+impl DeviceSlot {
+    /// The slot's bit in a reactor's device mask.
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// Number of [`DeviceSlot`]s.
+pub const DEVICE_SLOTS: usize = 2;
+
 /// What [`DevicePoll::arm`] answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceSleep {
@@ -1027,11 +1079,11 @@ pub enum DeviceSleep {
 pub enum DevicePollError {
     /// The reactor is not up yet (before `reactor::init`).
     NotReady,
-    /// This core already polls a device (one per core: take it first).
+    /// This core already polls a device in that slot (one per slot: take it first).
     Occupied,
     /// Called from inside the device's own `poll` (a pass cannot change its device while it runs).
     InPoll,
-    /// `take_device_poll`: this core polls no device.
+    /// `take_device_poll`: this core polls no device in that slot.
     NoDevice,
 }
 
@@ -1047,36 +1099,38 @@ impl core::fmt::Debug for DevicePollRefused {
     }
 }
 
-/// Makes this core's reactor poll `device` once per pass, after its tasks, and sleep only through the device's
+/// Makes this core's reactor poll `device` (in `slot`) once per pass, after its tasks, and sleep only through its
 /// [`DevicePoll::arm`], until it is taken back ([`take_device_poll`]). Call on the core that owns the device (control
 /// path: the box is the only allocation, made by the caller). On the BSP it runs while the BSP is inside `block_on`.
-pub fn set_device_poll(device: Box<dyn DevicePoll>) -> Result<(), DevicePollRefused> {
+pub fn set_device_poll(slot: DeviceSlot, device: Box<dyn DevicePoll>) -> Result<(), DevicePollRefused> {
     let Some(reactor) = local() else { return Err(DevicePollRefused { error: DevicePollError::NotReady, device }) };
     if reactor.polling_device.get() {
         return Err(DevicePollRefused { error: DevicePollError::InPoll, device });
     }
-    if reactor.has_device.get() {
+    let bit = slot.bit();
+    if reactor.has_device.get() & bit != 0 {
         return Err(DevicePollRefused { error: DevicePollError::Occupied, device });
     }
-    reactor.device.set(Some(device));
-    reactor.has_device.set(true);
+    reactor.devices[slot as usize].set(Some(device));
+    reactor.has_device.set(reactor.has_device.get() | bit);
     Ok(())
 }
 
-/// Removes this core's device from its loop and returns it; the core sleeps again when idle.
-pub fn take_device_poll() -> Result<Box<dyn DevicePoll>, DevicePollError> {
+/// Removes this core's device in `slot` from its loop and returns it; without devices the core sleeps again when
+/// idle.
+pub fn take_device_poll(slot: DeviceSlot) -> Result<Box<dyn DevicePoll>, DevicePollError> {
     let reactor = local().ok_or(DevicePollError::NotReady)?;
     if reactor.polling_device.get() {
         return Err(DevicePollError::InPoll);
     }
-    let device = reactor.device.take().ok_or(DevicePollError::NoDevice)?;
-    reactor.has_device.set(false);
+    let device = reactor.devices[slot as usize].take().ok_or(DevicePollError::NoDevice)?;
+    reactor.has_device.set(reactor.has_device.get() & !slot.bit());
     Ok(device)
 }
 
-/// Whether this core's loop polls a device (false before `init`).
-pub fn polls_device() -> bool {
-    local().is_some_and(|r| r.has_device.get())
+/// Whether this core's loop polls a device in `slot` (false before `init`).
+pub fn polls_device(slot: DeviceSlot) -> bool {
+    local().is_some_and(|r| r.has_device.get() & slot.bit() != 0)
 }
 
 /// Passes in which core `cpu` polled its device.

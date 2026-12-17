@@ -273,7 +273,7 @@ pub fn serve_forever() -> StackError {
         Err(e) => return e,
     };
     let [a, b, c, d] = served.served.stack.config().ip;
-    if let Err(refused) = reactor::set_device_poll(served) {
+    if let Err(refused) = reactor::set_device_poll(reactor::DeviceSlot::Net, served) {
         return StackError::Reactor(refused.error);
     }
     s_println!("kv: listening on {a}.{b}.{c}.{d}:{KV_PORT}");
@@ -378,7 +378,7 @@ fn serve_on(core: usize, job: ApStart) -> Result<(), (StackError, Option<QueuePa
 /// Takes back (and drops, on that core) the device poll `serve_on` installed on `core`; logs a failure.
 #[cold]
 fn stop_on(core: usize) {
-    let stopped = run_on(core, |_| u64::from(reactor::take_device_poll().is_ok()), 0);
+    let stopped = run_on(core, |_| u64::from(reactor::take_device_poll(reactor::DeviceSlot::Net).is_ok()), 0);
     if stopped != Ok(1) {
         error!("net: stopping CPU {core}'s stack: {stopped:?}");
     }
@@ -426,7 +426,7 @@ fn start_here(pair: QueuePair, job: &mut ApStart) -> Result<(), StackError> {
     };
     let apps = apps(&mut stack)?;
     let served = Box::new(Reported::new(Served { stack, app: apps }));
-    reactor::set_device_poll(served).map_err(|refused| StackError::Reactor(refused.error))
+    reactor::set_device_poll(reactor::DeviceSlot::Net, served).map_err(|refused| StackError::Reactor(refused.error))
 }
 
 /// Starts the stacks of cores `1..pairs` on their pairs (the setup half of `start`, own frame: each `ApStart` and

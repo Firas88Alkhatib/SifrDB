@@ -111,3 +111,7 @@ these issues are fixed before review instead of after it. Add an item when a rev
   doorbell sets it, including paths that look unreachable.
 - An optional device probed during boot has a bounded total wait, so it cannot delay the core service (the network).
 - A test server records what it served before it answers (a client that read the answer may check the record at once).
+- A per-core hook installed on every core (a device slot) does not change shared policy for cores that don't need it:
+  key the policy (idle thresholds, spin lengths) on the capability, not on the slot being present.
+- Backpressure ("queue full, retry later") parks the waiter on a list woken by whatever frees room; `wake_by_ref` in
+  the same executor pass re-polls the task up to the pass budget.

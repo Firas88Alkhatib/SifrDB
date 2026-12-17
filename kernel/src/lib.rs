@@ -47,11 +47,13 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
 /// Brings up the boot CPU: serial, memory mapping, ACPI, the TSC clock, CPU map, frame allocator, heap and kernel
 /// stacks, per-CPU state (GDT/TSS, IDT, LAPIC, GS), the LAPIC timer calibration, PCIe enumeration (`pci`), then
 /// brings up every AP (the same per-core init, a "core ready" barrier and a TSC warp check), builds every core's DMA
-/// buffer pools (`dma`), the ring mesh (`mesh`), every core's reactor (`reactor`), and probes the NVMe controller
-/// (`drivers::nvme`: logged, then shut down again; at most `BOOT_PROBE_BUDGET` plus a teardown grace). When it
+/// buffer pools (`dma`), the ring mesh (`mesh`), every core's reactor (`reactor`), and brings up the NVMe controller
+/// with an I/O queue pair per core (`drivers::nvme`, `storage::start`: logged; a missing or failing controller is
+/// only logged; at most `BOOT_PROBE_BUDGET` plus a teardown grace, and the cross-core calls' timeouts). When it
 /// returns, every AP runs its reactor loop (sleeping in `hlt` when idle; it serves cross-core calls, `run_on`, mesh
-/// messages and its tasks), every core can `mesh::send` and `dma::alloc`, and interrupts are enabled on the boot CPU,
-/// which runs its own executor only inside `reactor::block_on`.
+/// messages and its tasks, and polls its NVMe queue), every core can `mesh::send`, `dma::alloc` and use its
+/// `nvme::io::disk`, and interrupts are enabled on the boot CPU, which runs its own executor only inside
+/// `reactor::block_on`.
 pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     drivers::serial::init();
     info!("SifrDB Kernel starting...");
@@ -80,8 +82,9 @@ pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     // Needs the mesh (its run loop polls it) and every AP serving calls: each core builds its own reactor, then the
     // APs enter its run loop.
     reactor::init()?;
-    // Needs the DMA pools. Brings the NVMe controller up, logs its identity and shuts it down again; a missing or
-    // failing controller is only logged (the network server does not need it).
+    // Needs the DMA pools and every core's reactor (the queues are its device polls). Brings the NVMe controller up,
+    // logs its identity and gives every core an I/O queue pair; a missing or failing controller is only logged (the
+    // network server does not need it).
     drivers::nvme::probe_at_boot();
 
     Ok(())

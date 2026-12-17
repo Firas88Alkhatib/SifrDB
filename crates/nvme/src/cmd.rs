@@ -24,6 +24,25 @@ pub mod admin {
     pub const GET_FEATURES: u8 = 0x0A;
 }
 
+/// NVM command set I/O opcodes (NVM Command Set 1.0, 3 "I/O Commands for the NVM Command Set", figure "Opcodes
+/// for NVM Commands"; QEMU `NvmeIoCommands`).
+pub mod nvm {
+    pub const FLUSH: u8 = 0x00;
+    pub const WRITE: u8 = 0x01;
+    pub const READ: u8 = 0x02;
+}
+
+/// Feature identifiers (NVMe Base 2.0, 5.27.1, figure "Feature Identifiers"; QEMU `NvmeFeatureIds`).
+pub mod feature {
+    /// Number of Queues (5.27.1.5): CDW11 NSQR (15:0) and NCQR (31:16), 0-based; the completion's DW0 NSQA/NCQA.
+    pub const NUMBER_OF_QUEUES: u8 = 0x07;
+}
+
+/// Most entries an I/O queue may have (QSIZE is a 0-based 16-bit field).
+pub const MAX_QUEUE_ENTRIES: u32 = 1 << 16;
+/// Most logical blocks one read or write moves (NLB is a 0-based 16-bit field).
+pub const MAX_BLOCKS: u32 = 1 << 16;
+
 /// Identify's Controller or Namespace Structure values (CDW10.CNS; NVMe Base 2.0, 5.17.1, figure "CNS Values").
 pub mod cns {
     /// Identify Namespace data structure for the NSID (NVM command set).
@@ -58,6 +77,83 @@ impl Command {
         let mut c = Command::new(admin::IDENTIFY, nsid).with_prps(prp1, 0);
         c.dw[10] = cns as u32;
         c
+    }
+
+    /// Set Features (09h) Number of Queues (NVMe Base 2.0, 5.27.1.5): asks for `sq` I/O submission and `cq` I/O
+    /// completion queues (1-based counts, encoded 0-based in CDW11: NSQR 15:0, NCQR 31:16). `None` for 0 or 65536
+    /// and more (FFFFh is not an allowed 0-based value). CDW10: FID (7:0), SV (31) = 0.
+    pub const fn set_queue_count(sq: u32, cq: u32) -> Option<Command> {
+        if sq == 0 || cq == 0 || sq > 0xFFFF || cq > 0xFFFF {
+            return None;
+        }
+        let mut c = Command::new(admin::SET_FEATURES, 0);
+        c.dw[10] = feature::NUMBER_OF_QUEUES as u32;
+        c.dw[11] = (sq - 1) | (cq - 1) << 16;
+        Some(c)
+    }
+
+    /// Create I/O Completion Queue (05h; NVMe Base 2.0, 5.4): queue `qid` (1..) of `entries` (2..=65536; the caller
+    /// also keeps it ≤ CAP.MQES + 1) at the page-aligned `phys`, physically contiguous (PC = 1), interrupts off
+    /// (IEN = 0, IV = 0: polled). CDW10: QID (15:0), QSIZE 0-based (31:16); CDW11: PC (0), IEN (1), IV (31:16).
+    /// `None` for qid 0, a size out of range or a misaligned address.
+    pub const fn create_io_cq(qid: u16, entries: u32, phys: u64) -> Option<Command> {
+        if qid == 0 || entries < 2 || entries > MAX_QUEUE_ENTRIES || phys % 4096 != 0 {
+            return None;
+        }
+        let mut c = Command::new(admin::CREATE_IO_CQ, 0).with_prps(phys, 0);
+        c.dw[10] = qid as u32 | (entries - 1) << 16;
+        c.dw[11] = 1;
+        Some(c)
+    }
+
+    /// Create I/O Submission Queue (01h; NVMe Base 2.0, 5.5): queue `qid` of `entries` at `phys` (contiguous, PC = 1),
+    /// its completions to queue `cqid` (created first), QPRIO 0 (ignored under round robin). CDW10: QID, QSIZE
+    /// 0-based; CDW11: PC (0), QPRIO (2:1), CQID (31:16); CDW12: NVM set 0. `None` as for [`create_io_cq`], or cqid 0.
+    ///
+    /// [`create_io_cq`]: Self::create_io_cq
+    pub const fn create_io_sq(qid: u16, entries: u32, phys: u64, cqid: u16) -> Option<Command> {
+        if qid == 0 || cqid == 0 || entries < 2 || entries > MAX_QUEUE_ENTRIES || phys % 4096 != 0 {
+            return None;
+        }
+        let mut c = Command::new(admin::CREATE_IO_SQ, 0).with_prps(phys, 0);
+        c.dw[10] = qid as u32 | (entries - 1) << 16;
+        c.dw[11] = 1 | (cqid as u32) << 16;
+        Some(c)
+    }
+
+    /// Delete I/O Submission Queue (00h; NVMe Base 2.0, 5.7): CDW10 QID. Delete a submission queue before its
+    /// completion queue (5.6: QEMU refuses to delete a completion queue with a submission queue still on it).
+    pub const fn delete_io_sq(qid: u16) -> Command {
+        let mut c = Command::new(admin::DELETE_IO_SQ, 0);
+        c.dw[10] = qid as u32;
+        c
+    }
+
+    /// Delete I/O Completion Queue (04h; NVMe Base 2.0, 5.6): CDW10 QID.
+    pub const fn delete_io_cq(qid: u16) -> Command {
+        let mut c = Command::new(admin::DELETE_IO_CQ, 0);
+        c.dw[10] = qid as u32;
+        c
+    }
+
+    /// Read (02h) or Write (01h) (NVM Command Set 1.0, 3.2.4 / 3.2.6): `blocks` (1..=65536) logical blocks from
+    /// `slba` of `nsid`, data at `prp1`/`prp2` ([`crate::prp`]). CDW10–11: SLBA; CDW12: NLB 0-based (15:0), no FUA, no
+    /// limited retry, no protection information; CDW13: no dataset management. `None` for any other opcode or a block
+    /// count out of range.
+    pub const fn read_write(opcode: u8, nsid: u32, slba: u64, blocks: u32, prp1: u64, prp2: u64) -> Option<Command> {
+        if !matches!(opcode, nvm::READ | nvm::WRITE) || blocks == 0 || blocks > MAX_BLOCKS {
+            return None;
+        }
+        let mut c = Command::new(opcode, nsid).with_prps(prp1, prp2);
+        c.dw[10] = slba as u32;
+        c.dw[11] = (slba >> 32) as u32;
+        c.dw[12] = blocks - 1;
+        Some(c)
+    }
+
+    /// Flush (00h; NVM Command Set 1.0, 3.2.3): commits the volatile write cache of `nsid`. No data pointer.
+    pub const fn flush(nsid: u32) -> Command {
+        Command::new(nvm::FLUSH, nsid)
     }
 
     pub const fn opcode(&self) -> u8 {
@@ -141,6 +237,58 @@ mod tests {
         assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 1);
         assert_eq!(u64::from_le_bytes(b[24..32].try_into().unwrap()), 0xAABB_CC00_0000);
         assert_eq!(u32::from_le_bytes(b[40..44].try_into().unwrap()), u32::from(cns::NAMESPACE));
+    }
+
+    /// Every field position checked against QEMU's structs (`include/block/nvme.h`): byte offsets of `NvmeCreateCq`
+    /// (cqid 40, qsize 42, cq_flags 44, irq_vector 46), `NvmeCreateSq` (sqid 40, qsize 42, sq_flags 44, cqid 46),
+    /// `NvmeDeleteQ` (qid 40), `NvmeRwCmd` (slba 40, nlb 48) and the Set Features dwords (fid in CDW10, CDW11).
+    #[test]
+    fn io_queue_and_nvm_command_layouts_match_qemu() {
+        let u16_at = |b: &[u8; 64], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+        let cq = Command::create_io_cq(3, 64, 0x1_2345_6000).unwrap().to_bytes();
+        assert_eq!(cq[0], 0x05);
+        assert_eq!(u64::from_le_bytes(cq[24..32].try_into().unwrap()), 0x1_2345_6000);
+        assert_eq!((u16_at(&cq, 40), u16_at(&cq, 42), u16_at(&cq, 44), u16_at(&cq, 46)), (3, 63, 1, 0));
+        let sq = Command::create_io_sq(3, 64, 0x7000, 3).unwrap().to_bytes();
+        assert_eq!(sq[0], 0x01);
+        assert_eq!((u16_at(&sq, 40), u16_at(&sq, 42), u16_at(&sq, 44), u16_at(&sq, 46)), (3, 63, 1, 3));
+        assert_eq!(u64::from_le_bytes(sq[24..32].try_into().unwrap()), 0x7000);
+        for (c, op) in [(Command::delete_io_sq(9), 0x00), (Command::delete_io_cq(9), 0x04)] {
+            let b = c.to_bytes();
+            assert_eq!((b[0], u16_at(&b, 40)), (op, 9));
+            assert!(c.dw[1..10].iter().chain(&c.dw[11..]).all(|&d| d == 0));
+        }
+        let rw = Command::read_write(nvm::WRITE, 1, 0x1_0000_0002, 8, 0xA000, 0xB000).unwrap();
+        let b = rw.to_bytes();
+        assert_eq!((b[0], u32::from_le_bytes(b[4..8].try_into().unwrap())), (0x01, 1));
+        assert_eq!(u64::from_le_bytes(b[40..48].try_into().unwrap()), 0x1_0000_0002);
+        assert_eq!(u16_at(&b, 48), 7, "NLB is 0-based");
+        assert_eq!(u16_at(&b, 50), 0, "control: no FUA, no LR, no PI");
+        assert_eq!((rw.prp1(), rw.prp2()), (0xA000, 0xB000));
+        assert_eq!(Command::read_write(nvm::READ, 1, 0, 1, 0, 0).unwrap().dw[0] & 0xFF, 0x02);
+        let f = Command::flush(1);
+        assert_eq!((f.opcode(), f.nsid()), (0x00, 1));
+        assert!(f.dw[2..].iter().all(|&d| d == 0));
+        let q = Command::set_queue_count(4, 2).unwrap();
+        assert_eq!((q.opcode(), q.dw[10], q.dw[11]), (0x09, 0x07, 3 | 1 << 16));
+    }
+
+    #[test]
+    fn io_builders_refuse_invalid_fields() {
+        assert!(Command::create_io_cq(0, 64, 0).is_none(), "QID 0 is the admin queue");
+        assert!(Command::create_io_cq(1, 1, 0).is_none());
+        assert!(Command::create_io_cq(1, 65537, 0).is_none());
+        assert!(Command::create_io_cq(1, 2, 0x800).is_none(), "misaligned");
+        assert_eq!(Command::create_io_cq(1, 65536, 0).unwrap().dw[10] >> 16, 0xFFFF);
+        assert!(Command::create_io_sq(1, 64, 0, 0).is_none(), "CQID 0");
+        assert!(Command::create_io_sq(0, 64, 0, 1).is_none());
+        assert!(Command::set_queue_count(0, 1).is_none() && Command::set_queue_count(1, 0).is_none());
+        assert!(Command::set_queue_count(0x1_0000, 1).is_none(), "FFFFh 0-based is not allowed");
+        assert_eq!(Command::set_queue_count(0xFFFF, 1).unwrap().dw[11], 0xFFFE);
+        assert!(Command::read_write(nvm::FLUSH, 1, 0, 1, 0, 0).is_none());
+        assert!(Command::read_write(nvm::READ, 1, 0, 0, 0, 0).is_none());
+        assert!(Command::read_write(nvm::READ, 1, 0, MAX_BLOCKS + 1, 0, 0).is_none());
+        assert_eq!(Command::read_write(nvm::READ, 1, u64::MAX, MAX_BLOCKS, 0, 0).unwrap().dw[10..13], [!0, !0, 0xFFFF]);
     }
 
     #[test]

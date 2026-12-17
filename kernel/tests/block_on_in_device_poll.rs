@@ -20,7 +20,7 @@ use core::{
 use bootloader_api::{BootInfo, entry_point};
 use sifrdb_kernel::{
     BOOTLOADER_CONFIG, get_cpu_id,
-    reactor::{DevicePoll, block_on, set_device_poll},
+    reactor::{DevicePoll, DeviceSlot, block_on, set_device_poll},
     run_on, s_panic_println, s_print, s_println,
     testing::{QemuExitCode, exit_qemu},
     time,
@@ -45,7 +45,7 @@ impl DevicePoll for Forbidden {
 
 /// On CPU 1: installs the device; its loop polls it right after this call returns.
 fn install(_: usize) -> u64 {
-    set_device_poll(alloc::boxed::Box::new(Forbidden)).is_ok() as u64
+    set_device_poll(DeviceSlot::Net, alloc::boxed::Box::new(Forbidden)).is_ok() as u64
 }
 
 fn main(boot_info: &'static mut BootInfo) -> ! {

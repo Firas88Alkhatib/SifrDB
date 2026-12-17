@@ -8,11 +8,12 @@ Phase 1 is a Redis-compatible key-value store; Phase 2 is relational SQL. Archit
 [docs/architecture.md](docs/architecture.md).
 Decisions: [docs/decisions/](docs/decisions/). Progress and next task: [docs/roadmap.md](docs/roadmap.md).
 
-Status: M0–M4 and 5.1 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA pools, polled
+Status: M0–M5 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA pools, polled
 virtio-net, smoltcp TCP echo, `crates/resp`, a Redis-compatible KV server on port 6379 with per-core stores and
 cross-core forwarding, checked with redis-cli in `cargo xtask e2e`, `cargo xtask bench` against a Redis guest,
-`--net tap`, multiqueue with a stack per core over tap, adaptive idle (ADR 0009), NVMe controller init and
-Identify); next: roadmap 5.2 (per-core NVMe I/O queues). Per-task details: [docs/history.md](docs/history.md).
+`--net tap`, multiqueue with a stack per core over tap, adaptive idle (ADR 0009), NVMe with a polled I/O
+queue pair and an LBA range per core); next: roadmap 6.1 (`crates/wal`). Per-task details:
+[docs/history.md](docs/history.md).
 
 ## How we work
 
@@ -147,4 +148,5 @@ exits 0. While iterating use `cargo xtask check` (seconds).
 
 - Allocator details: whether to replace the pinned `buddy-slab-allocator` with per-core arenas (deferred to 7.1;
   includes padding the PerCpuSlab locks).
-- Exact on-disk layout (LBA ranges per core, SSTable block size), decided in M5–M7.
+- Exact on-disk layout inside a core's LBA range (WAL, SSTables, block size), decided in M6–M7 (the per-core equal
+  1 MiB-aligned ranges are recorded in docs/history.md 5.2).

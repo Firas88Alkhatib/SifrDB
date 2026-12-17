@@ -1,7 +1,8 @@
 //! In-QEMU tests of the NVMe driver against QEMU's `-device nvme,serial=sifr0,drive=nvm0` behind a PCIe root port, on
 //! xtask's 64 MiB raw image (`xtask/src/qemu.rs`, `NVME_IMAGE_SIZE`; `snapshot=on`, so nothing is written to it).
 //! Every test brings the controller up with `init` and shuts it down (or drops it) before it ends, so tests share no
-//! driver state; the boot probe (`probe_at_boot`) already shut it down once before any test.
+//! driver state; the boot probe (`probe_at_boot`) left the controller running with a queue pair per core, which the
+//! test entry point records and stops (`snapshot_after_boot`) before any test.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use nvme_core::{
@@ -493,27 +494,62 @@ fn nvme_init_identify_shutdown_many_times_on_every_core() {
     assert!(cpu_count() >= 2, "QEMU runs -smp 4: the test must cross cores");
 }
 
-/// CSTS, CC and the command register as the boot probe (`probe_at_boot`, inside `init`) left them; taken by the test
-/// entry point before any test touches the controller.
-static AFTER_BOOT: spin::Once<(u32, u32, u16)> = spin::Once::new();
+/// What the boot probe (`probe_at_boot`, inside `init`) left, and what stopping it did; taken by the test entry point
+/// before any test touches the controller.
+struct AfterBoot {
+    /// CSTS, CC and the command register as the boot left them.
+    running: (u32, u32, u16),
+    /// `storage::installed()` then.
+    installed: Option<u64>,
+    /// Bit per core: its reactor polled a storage device then.
+    polling: u64,
+    stopped: Result<super::ShutdownReport, NvmeError>,
+    /// CSTS, CC and the command register after `storage::stop`.
+    after_stop: (u32, u32, u16),
+}
+
+static AFTER_BOOT: spin::Once<AfterBoot> = spin::Once::new();
 
 pub(crate) fn snapshot_after_boot() {
     AFTER_BOOT.call_once(|| {
         let device = crate::pci::devices().iter().find(|d| d.class() == NVME_CLASS).expect("an NVMe controller");
         let r = Bar0(device.map_bar(0).expect("BAR0"));
-        (r.read32(regs::CSTS), r.read32(regs::CC), device.command())
+        let read = || (r.read32(regs::CSTS), r.read32(regs::CC), device.command());
+        let running = read();
+        let installed = super::storage::installed();
+        let mut polling = 0;
+        for cpu in 0..cpu_count() {
+            let polls =
+                run_on(cpu, |_| u64::from(crate::reactor::polls_device(crate::reactor::DeviceSlot::Storage)), 0);
+            polling |= u64::from(polls == Ok(1)) << cpu;
+        }
+        let stopped = super::storage::stop();
+        AfterBoot { running, installed, polling, stopped, after_stop: read() }
     });
 }
 
-/// The boot probe left the controller reset (CSTS 0, CC.EN 0), with bus mastering off and decode as found.
+/// The boot probe kept the controller running with an I/O queue pair on every core (each core's reactor polls it);
+/// stopping it shut the controller down and reset it (CSTS 0, CC.EN 0), with bus mastering off and decode as found.
 #[test_case]
-fn nvme_boot_probe_left_the_controller_reset() {
-    let &(csts, cc, cmd) = AFTER_BOOT.get().expect("the test entry point did not call snapshot_after_boot");
-    assert_eq!(csts, 0, "CSTS after the boot probe");
-    assert_eq!(cc & regs::cc::EN, 0, "CC {cc:#x} after the boot probe");
-    assert_eq!(cmd & command::BUS_MASTER, 0, "bus mastering left on by the boot probe");
+fn nvme_boot_probe_kept_a_queue_per_core_and_stops_cleanly() {
+    let boot = AFTER_BOOT.get().expect("the test entry point did not call snapshot_after_boot");
+    let all = (1u64 << cpu_count()) - 1;
+    let (csts, cc, cmd) = boot.running;
+    assert!(Csts(csts).ready() && !Csts(csts).fatal(), "CSTS {csts:#x} after the boot probe");
+    assert_eq!(Cc::decode(cc), Cc::DRIVER, "CC {cc:#x} after the boot probe");
+    assert_ne!(cmd & command::BUS_MASTER, 0, "bus mastering off while queues are live");
+    assert_eq!(boot.installed, Some(all), "cores with an I/O queue after boot");
+    assert_eq!(boot.polling, all, "cores whose reactor polls their queue");
+    let report = boot.stopped.as_ref().expect("storage::stop after boot");
+    assert_eq!(report.csts.shst(), Csts::SHST_COMPLETE);
+    let (csts, cc, cmd) = boot.after_stop;
+    assert_eq!(csts, 0, "CSTS after stop");
+    assert_eq!(cc & regs::cc::EN, 0, "CC {cc:#x} after stop");
+    assert_eq!(cmd & command::BUS_MASTER, 0, "bus mastering left on by stop");
     let device = crate::pci::devices().iter().find(|d| d.class() == NVME_CLASS).expect("an NVMe controller");
     assert_eq!(cmd & command::MEMORY_SPACE, device.command_at_boot() & command::MEMORY_SPACE, "decode not as found");
+    assert_eq!(super::storage::installed(), None);
+    assert_eq!(super::storage::stop().err(), Some(NvmeError::TornDown), "a second stop");
 }
 
 /// An `Admin` dropped before the controller was enabled (bus mastering never on) frees its region at once, leaves

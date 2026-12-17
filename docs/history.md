@@ -948,3 +948,46 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
   - Follow-ups: 5.2 keeps the probed `Controller` alive and hands it to the per-core queue setup (Set Features
     Number of Queues before creating I/O queues, CQ before its SQ); DSTRD ≠ 0 is tested only on the host;
     `ShutdownTimeout` only on the host fake.
+
+### 5.2 Per-core I/O queues
+
+- [x] **5.2 Per-core I/O queues**: one NVMe I/O SQ/CQ pair per core, polled reads and writes, a block-device trait,
+  an LBA range per core.
+  - Done: `crates/nvme` gains builders for Set Features Number of Queues, Create/Delete I/O CQ/SQ and Read / Write /
+    Flush (byte offsets checked against QEMU's `nvme.h`), PRP setup (`prp.rs`: PRP1, PRP2 or one list page, ≤ 513
+    pages, offset rules), and `io.rs`: queues granted, MDTS split into whole pages, per-core LBA ranges and a command
+    ID tracker. The kernel keeps the probed controller running (5.1's boot probe no longer shuts it down) and
+    `drivers/nvme/storage.rs` sets up one queue pair per core from the BSP (Set Features first, CQ before its SQ,
+    QSIZE `IO_ENTRIES` 64 capped at MQES + 1, PC = 1, IEN = 0; teardown deletes the SQ before its CQ), queue memory
+    from the owning core's pool, installed with `run_on`. `drivers/block.rs`: the `BlockDevice` trait;
+    `drivers/nvme/io.rs`: per-core `IoQueue`, its device poll and the `Io` future (splits at MDTS). The reactor
+    holds a fixed set of device slots per core (`DeviceSlot::{Net, Storage}`), armed Storage first so busy I/O never
+    churns the NIC's MSI-X; a core with I/O in flight never sleeps (`has_pending`, `arm` answers `Busy`); the long
+    idle spin (`IDLE_SPIN`) applies only to cores with a NIC, storage-only cores use `IDLE_POLL`. A full queue parks
+    the task in a room list (`TASKS + 16` entries, allocated with the queue) woken when command IDs free up.
+    DMA rules as in 5.1: buffers and PRP list pages of a broken queue stay lent until a confirmed reset, else leak.
+    A missing NVMe or failed queue setup does not stop the network; a core that fails to install keeps working
+    without a disk.
+  - **On-disk layout (decision recorded here, no ADR yet, author 2026-12-16):** the namespace is split into equal
+    contiguous ranges, one per core with an I/O queue pair, each a whole number of 1 MiB (`RANGE_ALIGN`); the
+    remainder at the end is unused. Each core does I/O only inside its own range (checked before submission). The
+    per-core WAL and LSM layout inside a range is decided in M6/M7; an ADR may follow then.
+  - Tests: host unit tests and proptests (an independent PRP walker modelled on QEMU's `nvme_map_prp`; PRP at 2, 3,
+    512, 513 pages and 514 refused; MDTS split boundaries; command IDs over 200k commands; tracker + rings never
+    overflow; ranges disjoint/aligned/in bounds for odd sizes and core counts; fewer queues granted than asked; 64
+    pairs). QEMU (46 nvme tests + reactor/net): every core writes and reads back its own range at once (1 block to
+    over MDTS), placement checked from the BSP independently of the driver, out-of-range refused, LBA past the
+    namespace → LBA Out of Range + DNR, Flush, 3× queue depth, a block rewritten while read always reads whole,
+    teardown/restart, stop with I/O in flight, an I/O timeout or a real CSTS.CFS breaking only that queue, a
+    future dropped in flight, a failed install on one core, a dead instance's queue never rings, an unconfirmed reset
+    leaking the I/O rings, a full queue waiting for room, net + storage on one core both progressing, a
+    storage-only core taking the short idle spin; KVM, release, xAPIC, TCG. 8 mutation checks, all caught.
+  - Measured (KVM release, 4 KiB, one core): QD1 write 151 µs, read 137 µs; QD16 33.7k / 33.5k IOPS (before the
+    waiter list and arm-order fix: 194/180 µs, 24.5k/23.2k). QEMU-bound: a bare Identify takes 88 µs. TCG: QD1
+    ~205 µs, QD16 21.9k IOPS.
+  - Network unchanged or better with the two-slot reactor: `bench --net tap --repeat 3` against the 4.3c baseline,
+    every case 0 to +42 % throughput and p99 0 to −48 % (partly host variance; the baseline is not re-saved).
+  - Follow-ups: NVMe MSI-X while idle (ADR 0009; today a core with no I/O in flight sleeps on the NIC or timers
+    only, which is enough while I/O is always started by a request); a command in flight during an unconfirmed reset
+    (its page leaks for good, untestable without breaking the pool-cap test); a grant of fewer queues than cores is
+    tested on the host only; persistence across a reboot needs the image without `snapshot=on` (M6 crash tests).

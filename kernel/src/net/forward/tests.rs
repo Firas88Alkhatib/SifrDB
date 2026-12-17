@@ -164,7 +164,8 @@ fn serve_echo_here(_: usize) -> u64 {
     let Ok(mut stack) = Stack::new(net, NetConfig::SLIRP) else { return u64::MAX };
     stack.device().tap = Some(syn_ack_tap);
     let Ok(echo) = Echo::new(&mut stack) else { return u64::MAX };
-    if reactor::set_device_poll(alloc::boxed::Box::new(Served { stack, app: echo })).is_err() {
+    if reactor::set_device_poll(reactor::DeviceSlot::Net, alloc::boxed::Box::new(Served { stack, app: echo })).is_err()
+    {
         return u64::MAX;
     }
     let mut word = [0u8; 8];
@@ -174,7 +175,7 @@ fn serve_echo_here(_: usize) -> u64 {
 
 /// On the AP: removes and drops its device poll (the stack, then the device: reset). 1 if there was one.
 fn stop_serving_here(_: usize) -> u64 {
-    reactor::take_device_poll().map(drop).is_ok() as u64
+    reactor::take_device_poll(reactor::DeviceSlot::Net).map(drop).is_ok() as u64
 }
 
 /// A SYN built on the BSP and forwarded (zero copy, `forward`) to an AP whose stack listens on port 7 reaches that

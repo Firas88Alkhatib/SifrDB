@@ -46,8 +46,7 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 ## M5 NVMe
 
 - [x] **5.1 Controller init**: [notes](history.md#51-controller-init)
-- [ ] **5.2 Per-core I/O queues**: one SQ/CQ pair per core, polled reads and writes, a block-device trait, an LBA range
-  per core. Tests: write/read-back patterns from every core at once.
+- [x] **5.2 Per-core I/O queues**: [notes](history.md#52-per-core-io-queues)
 
 ## M6 WAL and durability
 

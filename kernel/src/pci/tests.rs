@@ -235,8 +235,8 @@ pub(crate) fn snapshot_after_init() {
 }
 
 /// `init`'s probe left every function's command register as the firmware set it (decode was turned off while sizing
-/// and restored; the NVMe probe clears bus mastering), and every BAR register holding the address the firmware
-/// assigned. Compared against the snapshot taken before any test ran, so NVMe and virtio-net are checked too even
+/// and restored; the NVMe controller is left running for its I/O queues: decode and bus mastering on), and every BAR
+/// register holding the address the firmware assigned. Compared against the snapshot taken before any test ran, so NVMe and virtio-net are checked too even
 /// though other tests enable their decode.
 #[test_case]
 fn enumeration_left_command_and_bar_registers_unchanged() {
@@ -245,11 +245,12 @@ fn enumeration_left_command_and_bar_registers_unchanged() {
     let mut decode_on = 0;
     let mut bars_checked = 0;
     for (d, snap) in devices().iter().zip(after) {
-        // The NVMe boot probe (`drivers::nvme::probe_at_boot`, inside `init`) leaves its controller reset with bus
-        // mastering off, whatever the firmware left; every other bit must be as found.
+        // The NVMe boot probe (`drivers::nvme::probe_at_boot`, inside `init`) leaves its controller running with an
+        // I/O queue pair per core: decode and bus mastering on, whatever the firmware left; every other bit must be
+        // as found. (Stopping it restores decode: `nvme_boot_probe_kept_a_queue_per_core_and_stops_cleanly`.)
         let nvme = d.class() == crate::drivers::nvme::NVME_CLASS;
-        let probed = if nvme { pci_crate::command::BUS_MASTER } else { 0 };
-        assert_eq!(snap.command & probed, 0, "{}: the NVMe probe left bus mastering on", d.bdf());
+        let probed = if nvme { pci_crate::command::BUS_MASTER | pci_crate::command::MEMORY_SPACE } else { 0 };
+        assert_eq!(snap.command & probed, probed, "{}: the NVMe controller is not running after boot", d.bdf());
         assert_eq!(
             snap.command | probed,
             d.command_at_boot() | probed,

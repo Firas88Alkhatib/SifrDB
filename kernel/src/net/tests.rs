@@ -1210,9 +1210,9 @@ fn replies_landing_around_the_arm_point_always_wake_the_bsp() {
     };
     let probe = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(probe));
     // SAFETY: from `Box::into_raw` just above; the reactor owns it until `take_device_poll` hands it back.
-    assert!(reactor::set_device_poll(unsafe { alloc::boxed::Box::from_raw(probe) }).is_ok());
+    assert!(reactor::set_device_poll(reactor::DeviceSlot::Net, unsafe { alloc::boxed::Box::from_raw(probe) }).is_ok());
     signal.wait();
-    let device = reactor::take_device_poll().expect("the device poll was lost");
+    let device = reactor::take_device_poll(reactor::DeviceSlot::Net).expect("the device poll was lost");
     // SAFETY: the box handed back is the `ArpRounds` installed above (the BSP's only device poll in this test).
     let probe = unsafe { alloc::boxed::Box::from_raw(alloc::boxed::Box::into_raw(device).cast::<ArpRounds>()) };
     let (halted, woke, spurious) = (halts(me) - halts0, device_wakes(me) - wakes0, spurious_wakes(me) - spurious0);
@@ -1283,9 +1283,9 @@ fn a_sleeping_stack_wakes_for_smoltcps_own_deadline() {
     let halts0 = halts(me);
     let signal = DoneSignal::new();
     let watch = Watch { served: super::Served { stack, app: NoApp }, signal: signal.clone() };
-    assert!(reactor::set_device_poll(alloc::boxed::Box::new(watch)).is_ok());
+    assert!(reactor::set_device_poll(reactor::DeviceSlot::Net, alloc::boxed::Box::new(watch)).is_ok());
     signal.wait();
-    drop(reactor::take_device_poll().expect("the device poll was lost"));
+    drop(reactor::take_device_poll(reactor::DeviceSlot::Net).expect("the device poll was lost"));
     let gap = DEADLINE_SYN_AT[1].load(Ordering::Relaxed).saturating_sub(DEADLINE_SYN_AT[0].load(Ordering::Relaxed));
     info!("net: SYN retransmitted after {gap} ns, {} halts meanwhile", halts(me) - halts0);
     assert!(halts(me) > halts0, "the BSP never slept while waiting for the retransmission");
@@ -1321,7 +1321,7 @@ fn install_arp_rounds_here(seed: usize) -> u64 {
         signal: None,
         done: Some(&AP_ARP_DONE),
     };
-    match crate::reactor::set_device_poll(alloc::boxed::Box::new(probe)) {
+    match crate::reactor::set_device_poll(crate::reactor::DeviceSlot::Net, alloc::boxed::Box::new(probe)) {
         Ok(()) => 0,
         Err(_) => 1,
     }
@@ -1329,7 +1329,7 @@ fn install_arp_rounds_here(seed: usize) -> u64 {
 
 /// On CPU 1: takes the ARP rounds back, records their results and drops them (the NIC with them). 0 on success.
 fn take_arp_rounds_here(_: usize) -> u64 {
-    let Ok(device) = crate::reactor::take_device_poll() else { return 1 };
+    let Ok(device) = crate::reactor::take_device_poll(crate::reactor::DeviceSlot::Net) else { return 1 };
     // SAFETY: the box is the `ArpRounds` `install_arp_rounds_here` installed (CPU 1's only device poll in this test).
     let probe = unsafe { alloc::boxed::Box::from_raw(alloc::boxed::Box::into_raw(device).cast::<ArpRounds>()) };
     AP_ARP_RESULT[0].store(u64::from(probe.from_arm[0]), Ordering::Relaxed);
@@ -1423,4 +1423,255 @@ fn a_stack_whose_deadline_is_past_answers_it_and_the_next_pass_moves_it_ahead() 
         DeviceSleep::Until(Some(at)) => assert!(at > now, "still past after the due pass: {at:?} (now {now:?})"),
         other => panic!("the stack after its due pass answered {other:?}"),
     }
+}
+
+/// ARP round trips to the gateway that progress through `poll` alone (unlike `ArpRounds`, which sends some rounds
+/// only from `arm`, i.e. only when its core goes idle): a request at a random gap after the last reply, the reply taken
+/// in `poll`; armable (receive interrupt) between rounds. Progress is published in `AP_ARP_LEFT` / `AP_ARP_DONE`.
+struct ArpPinger {
+    net: VirtioNet,
+    seed: u64,
+    left: u32,
+    sent_at: Option<time::Instant>,
+    next_at: time::Instant,
+}
+
+impl ArpPinger {
+    fn send(&mut self) {
+        let mac = self.net.mac();
+        let mut tx = TxFrame::new(42).expect("no transmit buffer");
+        write_arp_request(tx.frame_mut(), mac, OUR_IP, GATEWAY_IP);
+        self.net.queues().send(tx).map_err(|e| e.error).expect("send");
+        self.net.queues().flush().expect("flush");
+        self.sent_at = Some(time::now());
+    }
+}
+
+impl crate::reactor::DevicePoll for ArpPinger {
+    fn poll(&mut self) -> bool {
+        let now = time::now();
+        let mut worked = false;
+        if self.left > 0 && self.sent_at.is_none() && now >= self.next_at {
+            self.send();
+            worked = true;
+        }
+        let mac = self.net.mac();
+        while let Some(frame) = self.net.queues().receive().expect("receive") {
+            worked = true;
+            if self.sent_at.is_none() || arp_reply_from(frame.frame(), GATEWAY_IP, mac).is_none() {
+                continue;
+            }
+            self.sent_at = None;
+            self.left -= 1;
+            let gap = xorshift(&mut self.seed) % (2 * crate::reactor::IDLE_SPIN.as_nanos() as u64);
+            self.next_at = time::now() + Duration::from_nanos(gap);
+            AP_ARP_LEFT.store(u64::from(self.left), Ordering::Release);
+            if self.left == 0 {
+                AP_ARP_DONE.store(true, Ordering::Release);
+            }
+        }
+        worked
+    }
+
+    fn arm(&mut self) -> crate::reactor::DeviceSleep {
+        if !self.net.queues().arm_rx_interrupt() {
+            return crate::reactor::DeviceSleep::Poll;
+        }
+        let at = match self.sent_at {
+            Some(sent) => Some(sent + Duration::from_secs(2)),
+            None if self.left > 0 => Some(self.next_at),
+            None => None,
+        };
+        crate::reactor::DeviceSleep::Until(at)
+    }
+
+    fn has_pending(&self) -> bool {
+        self.net.queues_ref().rx_pending()
+    }
+
+    fn disarm(&mut self) {
+        self.net.queues().disarm_rx_interrupt();
+    }
+}
+
+/// On the calling core: brings the NIC up there and installs an `ArpPinger` of `AP_ARP_ROUNDS` rounds in its net slot.
+fn install_pinger_here(seed: usize) -> u64 {
+    let pinger =
+        ArpPinger { net: up(), seed: seed as u64 | 1, left: AP_ARP_ROUNDS, sent_at: None, next_at: time::now() };
+    u64::from(crate::reactor::set_device_poll(crate::reactor::DeviceSlot::Net, alloc::boxed::Box::new(pinger)).is_err())
+}
+
+/// On the calling core: takes the pinger back and drops it (the NIC with it). 0 on success.
+fn take_pinger_here(_: usize) -> u64 {
+    u64::from(crate::reactor::take_device_poll(crate::reactor::DeviceSlot::Net).is_err())
+}
+
+/// Storage I/Os CPU 1's storage task completed (and verified) while its ARP rounds ran; its failures; its done flag.
+static NET_STORAGE_IOS: AtomicU64 = AtomicU64::new(0);
+static NET_STORAGE_BAD: AtomicU64 = AtomicU64::new(0);
+static NET_STORAGE_DONE: AtomicBool = AtomicBool::new(false);
+/// Writes of the held phase that completed.
+static NET_HELD_DONE: AtomicU64 = AtomicU64::new(0);
+
+/// A NIC (net slot, with its receive interrupt) and an NVMe queue (storage slot) on the same core (CPU 1), both busy:
+/// the ARP rounds all complete with no reply left lying (the per-round watchdog) while a storage task writes and reads
+/// back continuously, and the storage task makes progress throughout. Then, with the net slot idle and armable, a
+/// storage command in flight (held from the controller) keeps the core awake far past its idle spin (storage answers
+/// `Busy`); once it
+/// completes, the core sleeps through its NIC again.
+#[test_case]
+fn net_and_storage_on_one_core_both_progress_and_io_in_flight_keeps_it_awake() {
+    use crate::{
+        drivers::{
+            block::BlockDevice,
+            nvme::{self, io as nvme_io, storage},
+        },
+        reactor::{halts, is_sleeping, sleep_calloffs, spawn_on},
+    };
+    let ap = 1;
+    assert!(crate::cpu::cpu_count() >= 2, "no APs");
+    storage::start(nvme::init().expect("nvme init")).expect("storage start");
+    AP_ARP_DONE.store(false, Ordering::SeqCst);
+    AP_ARP_LEFT.store(u64::from(AP_ARP_ROUNDS), Ordering::SeqCst);
+    NET_STORAGE_IOS.store(0, Ordering::SeqCst);
+    NET_STORAGE_BAD.store(0, Ordering::SeqCst);
+    NET_STORAGE_DONE.store(false, Ordering::SeqCst);
+    NET_HELD_DONE.store(0, Ordering::SeqCst);
+    async fn storage_loop(_: usize) {
+        let d = nvme_io::disk().expect("CPU 1 has a disk");
+        let mut k = 0u64;
+        while !AP_ARP_DONE.load(Ordering::Acquire) {
+            let lba = k % 64 * 8;
+            let mut p = [Some(dma::alloc(SizeClass::Block).expect("block"))];
+            let stamp = k.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            p[0].as_mut()
+                .unwrap()
+                .as_bytes_mut()
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .for_each(|c| *c = stamp.to_le_bytes());
+            let ok = d.write(lba, 8, &mut p).await.is_ok() && {
+                p[0].as_mut().unwrap().as_bytes_mut().fill(0);
+                d.read(lba, 8, &mut p).await.is_ok()
+                    && p[0]
+                        .as_ref()
+                        .unwrap()
+                        .as_bytes()
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .all(|c| u64::from_le_bytes(*c) == stamp)
+            };
+            if !ok {
+                NET_STORAGE_BAD.fetch_add(1, Ordering::Relaxed);
+            }
+            NET_STORAGE_IOS.fetch_add(2, Ordering::Release);
+            k += 1;
+        }
+        NET_STORAGE_DONE.store(true, Ordering::Release);
+    }
+    assert!(spawn_on(ap, storage_loop, 0).is_ok(), "spawn the storage task");
+    let ios_at_start = {
+        let deadline = time::now() + TIMEOUT;
+        while NET_STORAGE_IOS.load(Ordering::Acquire) == 0 {
+            assert!(time::now() < deadline, "the storage task never ran");
+            core::hint::spin_loop();
+        }
+        NET_STORAGE_IOS.load(Ordering::Acquire)
+    };
+    let seed = time::tsc::read();
+    assert_eq!(crate::run_on(ap, install_pinger_here, seed as usize), Ok(0), "net install refused");
+    let mut left = u64::from(AP_ARP_ROUNDS);
+    let mut ios_seen = ios_at_start;
+    let mut rounds_with_storage_progress = 0u32;
+    while !AP_ARP_DONE.load(Ordering::Acquire) {
+        let deadline = time::now() + Duration::from_millis(1500);
+        while AP_ARP_LEFT.load(Ordering::Acquire) == left && !AP_ARP_DONE.load(Ordering::Acquire) {
+            assert!(time::now() < deadline, "seed {seed:#x}: CPU {ap}'s NIC made no progress for 1.5 s ({left} left)");
+            core::hint::spin_loop();
+        }
+        left = AP_ARP_LEFT.load(Ordering::Acquire);
+        let ios = NET_STORAGE_IOS.load(Ordering::Acquire);
+        if ios > ios_seen {
+            rounds_with_storage_progress += 1;
+        }
+        ios_seen = ios;
+    }
+    let deadline = time::now() + TIMEOUT;
+    while !NET_STORAGE_DONE.load(Ordering::Acquire) {
+        assert!(time::now() < deadline, "the storage task did not end");
+        core::hint::spin_loop();
+    }
+    let ios = NET_STORAGE_IOS.load(Ordering::Acquire);
+    info!(
+        "net+storage on CPU {ap}: {AP_ARP_ROUNDS} ARP rounds, {} storage I/Os meanwhile, storage progressed in \
+         {rounds_with_storage_progress} of the rounds",
+        ios - ios_at_start
+    );
+    assert_eq!(NET_STORAGE_BAD.load(Ordering::Relaxed), 0, "storage I/O failed or read back wrong data");
+    assert!(
+        rounds_with_storage_progress >= AP_ARP_ROUNDS / 2,
+        "storage stalled while the NIC was busy: progress in {rounds_with_storage_progress} of {AP_ARP_ROUNDS} rounds"
+    );
+
+    // Phase 2: the NIC is idle (its rounds are done: `arm` arms the receive interrupt, nothing pending).
+    let set_hold = |hold: bool| {
+        fn on(hold: usize) -> u64 {
+            u64::from(nvme_io::with_queue_for_test(|q| q.set_hold_doorbell(hold != 0)).is_some())
+        }
+        assert_eq!(crate::run_on(ap, on, usize::from(hold)), Ok(1));
+    };
+    let deadline = time::now() + TIMEOUT;
+    while !is_sleeping(ap) {
+        assert!(time::now() < deadline, "CPU {ap} never slept with an idle NIC and an idle queue");
+        core::hint::spin_loop();
+    }
+    set_hold(true);
+    async fn held_write(_: usize) {
+        let d = nvme_io::disk().expect("disk");
+        let mut p = [Some(dma::alloc(SizeClass::Block).expect("block"))];
+        if d.write(600, 1, &mut p).await.is_ok() {
+            NET_HELD_DONE.fetch_add(1, Ordering::Release);
+        }
+    }
+    fn in_flight(_: usize) -> u64 {
+        nvme_io::with_queue_for_test(|q| q.in_flight() as u64).unwrap_or(u64::MAX)
+    }
+    assert!(spawn_on(ap, held_write, 0).is_ok(), "spawn");
+    let deadline = time::now() + TIMEOUT;
+    while crate::run_on(ap, in_flight, 0) != Ok(1) {
+        assert!(time::now() < deadline, "the held write never went in flight");
+        core::hint::spin_loop();
+    }
+    let (halts0, busy0) = (halts(ap), sleep_calloffs(ap).busy);
+    let end = time::now() + crate::reactor::IDLE_SPIN * 20;
+    while time::now() < end {
+        core::hint::spin_loop();
+    }
+    assert_eq!(halts(ap), halts0, "CPU {ap} halted with a storage command in flight (its NIC idle)");
+    // The storage queue answers `Busy` (armed first): the sleep is called off before the NIC's interrupt is armed.
+    assert!(sleep_calloffs(ap).busy > busy0, "CPU {ap} never tried to sleep, or not called off as busy");
+    assert_eq!(NET_HELD_DONE.load(Ordering::Acquire), 0);
+    set_hold(false);
+    let deadline = time::now() + TIMEOUT;
+    while NET_HELD_DONE.load(Ordering::Acquire) == 0 {
+        assert!(time::now() < deadline, "the released write never completed");
+        core::hint::spin_loop();
+    }
+    // Idle again: the core goes back to `hlt` (`halts` counts a sleep when it ends: the take-back call ends it).
+    let (halts1, work1) = (halts(ap), sleep_calloffs(ap).work);
+    let deadline = time::now() + TIMEOUT;
+    while !is_sleeping(ap) {
+        assert!(time::now() < deadline, "CPU {ap} never slept again after its storage command completed");
+        core::hint::spin_loop();
+    }
+    assert_eq!(crate::run_on(ap, take_pinger_here, 0), Ok(0), "net take-back refused");
+    // It halted, or (the call raced the announce) its re-check called the announced sleep off: either way it got past
+    // arming both devices.
+    assert!(
+        halts(ap) > halts1 || sleep_calloffs(ap).work > work1,
+        "CPU {ap} did not sleep after its storage command completed"
+    );
+    storage::stop().expect("storage stop");
 }

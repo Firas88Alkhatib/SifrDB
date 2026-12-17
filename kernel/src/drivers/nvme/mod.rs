@@ -1,8 +1,9 @@
-//! NVMe (roadmap 5.1, ADR 0003): a polled driver for an NVMe controller (QEMU `-device nvme`, 1b36:0010, class
-//! 01.08.02): controller reset and enable, the admin queue pair, and Identify Controller / active namespace list /
-//! Identify Namespace. No interrupts: completions are found by polling the phase tag. The logic (register fields, the
-//! disable/enable/shutdown sequences, entries, ring indices, Identify parsing) is `crates/nvme` (`nvme_core`); this
-//! module maps BAR0, provides the DMA memory and runs admin commands.
+//! NVMe (roadmap 5.1, 5.2, ADR 0003): a polled driver for an NVMe controller (QEMU `-device nvme`, 1b36:0010, class
+//! 01.08.02): controller reset and enable, the admin queue pair, Identify Controller / active namespace list /
+//! Identify Namespace, and one I/O queue pair per core ([`io`], set up and torn down by [`storage`]). No interrupts:
+//! completions are found by polling the phase tag. The logic (register fields, the disable/enable/shutdown sequences,
+//! entries, ring indices, Identify parsing, PRPs, LBA ranges, the command identifier tracker) is `crates/nvme`
+//! (`nvme_core`); this module maps BAR0, provides the DMA memory and runs admin commands.
 //!
 //! # Use
 //!
@@ -17,7 +18,8 @@
 //!
 //! [`Controller::shutdown`] (or dropping it) does a normal shutdown (CC.SHN = 01b, CSTS.SHST = 10b within the RTD3
 //! entry latency, at least 5 s and at most 60 s, as Linux), resets the controller (CC.EN = 0, CSTS.RDY = 0), clears
-//! bus mastering, frees the admin queues and releases the claim; a later `init` starts again from the reset.
+//! bus mastering, frees the admin queues and the I/O queues given back to it ([`Controller::retire`]) and releases the
+//! claim; a later `init` starts again from the reset.
 //!
 //! One admin command is in flight at a time (`&mut self`); it is posted at the submission tail, the tail doorbell is
 //! written after a release fence, and its completion is polled at the completion head (phase tag first, then the
@@ -34,8 +36,14 @@
 //! only after its command completed; after a timeout or a protocol error it stays lent until a confirmed reset in
 //! teardown gives it back (leaked if the reset is not confirmed). The
 //! admin region is freed only after a reset the controller confirmed (CSTS.RDY = 0: it no longer touches host
-//! memory) or if bus mastering was never enabled; otherwise it is leaked.
+//! memory) or if bus mastering was never enabled; otherwise it is leaked. The same flag decides for every retired I/O
+//! queue: its rings, the data pages of commands still in flight and their PRP lists are freed only after the
+//! confirmed reset and leaked otherwise (`io` module docs).
 
+pub mod io;
+pub mod storage;
+
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 
 use nvme_core::{
@@ -44,6 +52,7 @@ use nvme_core::{
     cqe::{CQE_SIZE, Completion, Status},
     ctrl::{self, AdminQueues},
     identify::{self, IdController, IdNamespace, IdentifyError},
+    io::granted_queues,
     regs::{self, Cap, Cc, Csts, Version},
     ring::{CqRing, SqRing},
 };
@@ -126,6 +135,8 @@ pub enum NvmeError {
     TornDown,
     /// A DMA buffer is not 4 KiB aligned (PRP1 alone must describe it): a pool bug.
     Misaligned(u64),
+    /// A driver parameter out of what the controller or the command allows (e.g. a queue size or count): a caller bug.
+    Config(&'static str),
 }
 
 /// One instance at a time. Set by `init`, cleared when the `Controller` (or a failed init) is gone.
@@ -224,6 +235,8 @@ struct Admin {
     enabled: bool,
     shutdown_timeout: Duration,
     torn_down: bool,
+    /// I/O queues given back by their cores (`Controller::retire`): freed after the confirmed reset, leaked otherwise.
+    retired: Vec<io::IoQueue>,
     /// Dropped last: the next `init` may start only after this one's reset and frees.
     _claim: Claim,
 }
@@ -417,6 +430,7 @@ impl Admin {
             unsafe { self.pci.update_command(0, pci_crate::command::MEMORY_SPACE) };
         }
         let bdf = self.pci.bdf();
+        let retired = core::mem::take(&mut self.retired);
         match (&reset, self.region.take()) {
             (Ok(()), region) => {
                 drop(region);
@@ -425,17 +439,22 @@ impl Admin {
                     // reset means the controller no longer accesses host memory.
                     drop(unsafe { DmaBuf::from_raw(id) });
                 }
+                // SAFETY: the confirmed reset: the controller no longer accesses any queue or data page.
+                retired.into_iter().for_each(|q| unsafe { q.release() });
             }
             // The controller never had bus mastering: it cannot have written the region.
             (Err(e), region) if !self.bus_master => {
                 warn!("nvme {bdf}: reset failed ({})", e.as_str());
                 drop(region);
+                // SAFETY: without bus mastering the controller never reached any queue or page.
+                retired.into_iter().for_each(|q| unsafe { q.release() });
             }
             (Err(e), region) => {
-                warn!("nvme {bdf}: reset failed ({}); leaking the admin queues", e.as_str());
+                warn!("nvme {bdf}: reset failed ({}); leaking the admin and I/O queues", e.as_str());
                 if let Some(region) = region {
                     region.leak();
                 }
+                retired.into_iter().for_each(|q| q.leak());
             }
         }
         reset.map_err(NvmeError::Init)?;
@@ -529,6 +548,7 @@ impl Admin {
             enabled: false,
             shutdown_timeout: SHUTDOWN_MIN,
             torn_down: false,
+            retired: Vec::new(),
             _claim: claim,
         };
         // From here, every error drops `admin`: reset, bus mastering off, decode as found, region freed or leaked,
@@ -627,22 +647,101 @@ impl Controller {
     pub fn shutdown(mut self) -> Result<ShutdownReport, NvmeError> {
         self.admin.teardown()
     }
+
+    /// Whether an earlier timeout, fatal status or protocol error made the admin queue unusable.
+    pub fn is_broken(&self) -> bool {
+        self.admin.broken
+    }
+
+    /// Ends the boot probe's budget: later waits get their own timeouts again.
+    pub(crate) fn clear_limit(&mut self) {
+        self.admin.limit = None;
+    }
+
+    /// BAR0, for the I/O queues' doorbells and CSTS checks.
+    fn regs(&self) -> Bar0 {
+        self.admin.regs
+    }
+
+    /// Set Features Number of Queues (NVMe Base 2.0, 5.27.1.5), before any I/O queue exists: asks for `wanted` I/O
+    /// submission and completion queues and returns how many pairs may be created (the smallest of `wanted` and the
+    /// granted NSQA + 1 and NCQA + 1 from DW0). QEMU refuses it once a queue was created (Command Sequence Error).
+    pub fn set_queue_count(&mut self, wanted: u32) -> Result<u32, NvmeError> {
+        let cmd =
+            Command::set_queue_count(wanted, wanted).ok_or(NvmeError::Config("I/O queue count out of 1..=65535"))?;
+        let c = self.admin.execute(cmd, ADMIN_TIMEOUT)?;
+        let (sq, cq) = granted_queues(c.result);
+        Ok(wanted.min(sq).min(cq))
+    }
+
+    /// Creates I/O completion queue `qid` at `cq_phys`, then I/O submission queue `qid` at `sq_phys` feeding it (NVMe
+    /// Base 2.0, 5.4, 5.5: a submission queue names an existing completion queue), each of `entries` (2..=MQES + 1),
+    /// polled (IEN = 0). If the submission queue is refused, deletes the completion queue again.
+    ///
+    /// # Safety
+    ///
+    /// Both addresses are page-aligned, physically contiguous memory of `entries` entries that the caller owns and
+    /// keeps alive, unread and unwritten by the CPU except through raw volatile access, until the queues are deleted
+    /// and the controller reset (or forever, leaked): the controller reads the submission queue and writes the
+    /// completion queue by DMA.
+    pub unsafe fn create_queue_pair(
+        &mut self,
+        qid: u16,
+        entries: u32,
+        sq_phys: u64,
+        cq_phys: u64,
+    ) -> Result<(), NvmeError> {
+        if entries > self.admin.cap.max_queue_entries() {
+            return Err(NvmeError::Config("I/O queue larger than CAP.MQES + 1"));
+        }
+        let cq = Command::create_io_cq(qid, entries, cq_phys).ok_or(NvmeError::Config("I/O completion queue"))?;
+        let sq = Command::create_io_sq(qid, entries, sq_phys, qid).ok_or(NvmeError::Config("I/O submission queue"))?;
+        self.admin.execute(cq, ADMIN_TIMEOUT)?;
+        if let Err(e) = self.admin.execute(sq, ADMIN_TIMEOUT) {
+            if let Err(d) = self.admin.execute(Command::delete_io_cq(qid), ADMIN_TIMEOUT) {
+                warn!("nvme: deleting I/O completion queue {qid} after a refused submission queue: {d:?}");
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Deletes I/O submission queue `qid`, then its completion queue (NVMe Base 2.0, 5.6, 5.7: the controller aborts
+    /// the submission queue's outstanding commands; a completion queue is deleted only once no submission queue uses
+    /// it). Stops at the first failure. The queues' memory stays the caller's to retire ([`retire`](Self::retire)).
+    pub fn delete_queue_pair(&mut self, qid: u16) -> Result<(), NvmeError> {
+        self.admin.execute(Command::delete_io_sq(qid), ADMIN_TIMEOUT)?;
+        self.admin.execute(Command::delete_io_cq(qid), ADMIN_TIMEOUT)?;
+        Ok(())
+    }
+
+    /// Takes an I/O queue back for teardown: its memory (rings, pages of commands in flight, PRP lists) is freed after
+    /// the controller's confirmed reset and leaked otherwise (module docs).
+    pub fn retire(&mut self, queue: io::IoQueue) {
+        self.admin.retired.push(queue);
+    }
 }
 
-/// Boot: brings the controller up (which logs its identity) and shuts it down again, so a later driver user (5.2's
-/// per-core queues, the tests) claims a reset controller. A missing or failing controller is logged, never fatal:
-/// the network server does not need it. Every wait is cut at [`BOOT_PROBE_BUDGET`] (plus [`TEARDOWN_GRACE`] for the
-/// teardown), so a hung controller delays the boot by about 11 s at most; hitting the budget is logged. (5.2 will
-/// keep the probed controller instead and hand it to the per-core queue setup.)
+/// Boot: brings the controller up (which logs its identity) and hands it to [`storage::start`], which gives every
+/// core its I/O queue pair and keeps the controller. A missing or failing controller, or a failed queue setup, is
+/// logged, never fatal: the network server does not need it. Every wait is cut at [`BOOT_PROBE_BUDGET`] (plus
+/// [`TEARDOWN_GRACE`] for a teardown after a failure; the cross-core calls of the queue setup have their own
+/// `CALL_TIMEOUT`), so a hung controller delays the boot by about 11 s at most; hitting the budget is logged.
 pub fn probe_at_boot() {
     let Some(device) = pci::devices().iter().find(|d| d.class() == NVME_CLASS) else {
         info!("nvme: no controller");
         return;
     };
     let limit = time::now() + BOOT_PROBE_BUDGET;
-    let result = Controller::new(device, Some(limit)).and_then(Controller::shutdown);
-    if let Err(e) = result {
-        warn!("nvme: not available: {e:?}");
+    match Controller::new(device, Some(limit)) {
+        Ok(c) => {
+            if let Err(e) = storage::start(c) {
+                warn!("nvme: no I/O queues: {e:?}");
+            }
+        }
+        Err(e) => {
+            warn!("nvme: not available: {e:?}");
+        }
     }
     if time::now() >= limit {
         warn!("nvme: the boot probe hit its {} s budget", BOOT_PROBE_BUDGET.as_secs());

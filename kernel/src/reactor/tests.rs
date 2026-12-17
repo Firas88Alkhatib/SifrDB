@@ -15,9 +15,9 @@ use core::{
 };
 
 use super::{
-    DevicePoll, DevicePollError, DeviceSleep, Elapsed, IDLE_SPIN, RequestError, SpawnError, SpawnOnError, TASK_SLOT,
-    TASKS, block_on, device_polls, device_wakes, halts, is_sleeping, kinds, live_tasks, polls_device, request,
-    requests_in_flight, requests_served, set_device_poll, sleep, sleep_calloffs, sleep_until, spawn, spawn_on,
+    DevicePoll, DevicePollError, DeviceSleep, DeviceSlot, Elapsed, IDLE_SPIN, RequestError, SpawnError, SpawnOnError,
+    TASK_SLOT, TASKS, block_on, device_polls, device_wakes, halts, is_sleeping, kinds, live_tasks, polls_device,
+    request, requests_in_flight, requests_served, set_device_poll, sleep, sleep_calloffs, sleep_until, spawn, spawn_on,
     spurious_wakes, stale_replies, take_device_poll, timeout, timers_armed,
 };
 use crate::{
@@ -1691,7 +1691,7 @@ static AP_DEVICE_POLLS: AtomicU64 = AtomicU64::new(0);
 /// On the target core: installs a `CountingDevice` that never reports work (an idle NIC). Returns 0 on success.
 fn install_idle_device(_: usize) -> u64 {
     let device = alloc::boxed::Box::new(CountingDevice { polls: &AP_DEVICE_POLLS, worked: false });
-    match set_device_poll(device) {
+    match set_device_poll(DeviceSlot::Net, device) {
         Ok(()) => 0,
         Err(refused) => 1 + refused.error as u64,
     }
@@ -1699,7 +1699,7 @@ fn install_idle_device(_: usize) -> u64 {
 
 /// On the target core: removes its device. Returns 0 on success.
 fn remove_device(_: usize) -> u64 {
-    match take_device_poll() {
+    match take_device_poll(DeviceSlot::Net) {
         Ok(_) => 0,
         Err(e) => 1 + e as u64,
     }
@@ -1734,7 +1734,7 @@ fn a_core_with_a_device_busy_polls_it_while_the_others_still_sleep() {
     assert!(device_polls(dev_core) + 1 >= passes + 100_000, "the reactor's count disagrees");
     // Another core is unaffected: it sleeps.
     assert!(spin_until(Duration::from_secs(1), || is_sleeping(idle_core)), "CPU {idle_core} stopped sleeping");
-    assert!(!polls_device(), "the BSP polls a device it was never given");
+    assert!(!polls_device(DeviceSlot::Net), "the BSP polls a device it was never given");
 
     assert_eq!(run_on(dev_core, remove_device, 0), Ok(0), "removal refused");
     assert_eq!(run_on(dev_core, remove_device, 0), Ok(1 + DevicePollError::NoDevice as u64));
@@ -1758,11 +1758,11 @@ impl DevicePoll for ReentrantDevice {
     fn poll(&mut self) -> bool {
         if BSP_DEVICE_POLLS.load(Ordering::Relaxed) == 0 {
             let other = alloc::boxed::Box::new(CountingDevice { polls: &BSP_DEVICE_POLLS, worked: false });
-            let set = match set_device_poll(other) {
+            let set = match set_device_poll(DeviceSlot::Net, other) {
                 Ok(()) => 0,
                 Err(refused) => 1 + refused.error as u64,
             };
-            let take = match take_device_poll() {
+            let take = match take_device_poll(DeviceSlot::Net) {
                 Ok(_) => 0,
                 Err(e) => 1 + e as u64,
             };
@@ -1780,10 +1780,11 @@ impl DevicePoll for ReentrantDevice {
 fn block_on_polls_the_bsps_device_and_a_poll_cannot_install_or_remove_one() {
     BSP_DEVICE_POLLS.store(0, Ordering::Relaxed);
     IN_POLL_RESULTS.iter().for_each(|r| r.store(u64::MAX, Ordering::Relaxed));
-    assert_eq!(take_device_poll().err(), Some(DevicePollError::NoDevice));
-    assert!(set_device_poll(alloc::boxed::Box::new(ReentrantDevice)).is_ok());
-    assert!(polls_device());
-    let refused = set_device_poll(alloc::boxed::Box::new(ReentrantDevice)).expect_err("a second device");
+    assert_eq!(take_device_poll(DeviceSlot::Net).err(), Some(DevicePollError::NoDevice));
+    assert!(set_device_poll(DeviceSlot::Net, alloc::boxed::Box::new(ReentrantDevice)).is_ok());
+    assert!(polls_device(DeviceSlot::Net));
+    let refused =
+        set_device_poll(DeviceSlot::Net, alloc::boxed::Box::new(ReentrantDevice)).expect_err("a second device");
     assert_eq!(refused.error, DevicePollError::Occupied);
     // Not polled outside `block_on` (the BSP runs no loop).
     assert_eq!(BSP_DEVICE_POLLS.load(Ordering::Relaxed), 0);
@@ -1795,8 +1796,8 @@ fn block_on_polls_the_bsps_device_and_a_poll_cannot_install_or_remove_one() {
     assert!(polls >= 2, "the device was polled {polls} times in {took:?}");
     assert_eq!(IN_POLL_RESULTS[0].load(Ordering::Relaxed), 1 + DevicePollError::InPoll as u64);
     assert_eq!(IN_POLL_RESULTS[1].load(Ordering::Relaxed), 1 + DevicePollError::InPoll as u64);
-    assert!(take_device_poll().is_ok(), "the device was lost");
-    assert!(!polls_device());
+    assert!(take_device_poll(DeviceSlot::Net).is_ok(), "the device was lost");
+    assert!(!polls_device(DeviceSlot::Net));
     // After removal, `block_on` no longer polls it.
     block_on(sleep(Duration::from_millis(1)));
     assert_eq!(BSP_DEVICE_POLLS.load(Ordering::Relaxed), polls);
@@ -1861,7 +1862,7 @@ fn synthetic_arrival(apic: u32) {
 }
 
 fn install_synthetic_device(_: usize) -> u64 {
-    match set_device_poll(alloc::boxed::Box::new(SyntheticDevice)) {
+    match set_device_poll(DeviceSlot::Net, alloc::boxed::Box::new(SyntheticDevice)) {
         Ok(()) => 0,
         Err(refused) => 1 + refused.error as u64,
     }
@@ -1995,7 +1996,7 @@ impl DevicePoll for PacedDevice {
 }
 
 fn install_paced_device(_: usize) -> u64 {
-    match set_device_poll(alloc::boxed::Box::new(PacedDevice { last_work: time::now().as_nanos() })) {
+    match set_device_poll(DeviceSlot::Net, alloc::boxed::Box::new(PacedDevice { last_work: time::now().as_nanos() })) {
         Ok(()) => 0,
         Err(refused) => 1 + refused.error as u64,
     }
@@ -2098,7 +2099,10 @@ impl DevicePoll for DueDevice {
 }
 
 fn install_due_device(seed: usize) -> u64 {
-    match set_device_poll(alloc::boxed::Box::new(DueDevice { seed: seed as u64 | 1, due: None, past_halts: None })) {
+    match set_device_poll(
+        DeviceSlot::Net,
+        alloc::boxed::Box::new(DueDevice { seed: seed as u64 | 1, due: None, past_halts: None }),
+    ) {
         Ok(()) => 0,
         Err(refused) => 1 + refused.error as u64,
     }
@@ -2191,7 +2195,7 @@ impl DevicePoll for CallOffDevice {
 }
 
 fn install_calloff_device(_: usize) -> u64 {
-    match set_device_poll(alloc::boxed::Box::new(CallOffDevice)) {
+    match set_device_poll(DeviceSlot::Net, alloc::boxed::Box::new(CallOffDevice)) {
         Ok(()) => 0,
         Err(refused) => 1 + refused.error as u64,
     }
@@ -2255,6 +2259,130 @@ fn every_called_off_sleep_is_counted_and_a_past_deadline_retries_after_one_pass(
     assert!(busy, "`Busy` call-offs not counted: {:?}", sleep_calloffs(dev));
     assert!(poll, "`Poll` call-offs not counted: {:?}", sleep_calloffs(dev));
     assert!(slept, "CPU {dev} did not sleep again with no deadline");
+}
+
+/// `StorageDevice`: what `arm` answers (0 `Until(None)`, 1 `Busy`, 2 `Until(None)` with `has_pending` true, 3
+/// `Until(now + 2 ms)`), and its polls.
+static STORAGE_MODE: AtomicU64 = AtomicU64::new(0);
+static STORAGE_POLLS: AtomicU64 = AtomicU64::new(0);
+/// `StorageDevice`: armed now, polls that found it armed, and `time::now()` (ns) at its last `arm`.
+static STORAGE_ARMED: AtomicBool = AtomicBool::new(false);
+static STORAGE_POLLED_ARMED: AtomicU64 = AtomicU64::new(0);
+static STORAGE_LAST_ARM: AtomicU64 = AtomicU64::new(0);
+
+/// A second device on the same core, in the storage slot.
+struct StorageDevice;
+
+impl DevicePoll for StorageDevice {
+    fn poll(&mut self) -> bool {
+        if STORAGE_ARMED.load(Ordering::Relaxed) {
+            bump_relaxed(&STORAGE_POLLED_ARMED);
+        }
+        bump_relaxed(&STORAGE_POLLS);
+        false
+    }
+
+    fn arm(&mut self) -> DeviceSleep {
+        STORAGE_LAST_ARM.store(time::now().as_nanos(), Ordering::Release);
+        let mode = STORAGE_MODE.load(Ordering::Acquire);
+        if mode != 1 {
+            STORAGE_ARMED.store(true, Ordering::Relaxed);
+        }
+        match mode {
+            1 => DeviceSleep::Busy,
+            3 => DeviceSleep::Until(Some(time::now() + Duration::from_millis(2))),
+            _ => DeviceSleep::Until(None),
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        STORAGE_MODE.load(Ordering::Acquire) == 2
+    }
+
+    fn disarm(&mut self) {
+        STORAGE_ARMED.store(false, Ordering::Relaxed);
+    }
+}
+
+/// On the target core: a `CallOffDevice` (mode 3: arms, no deadline) in the net slot and a `StorageDevice` in the
+/// storage slot. 0 on success; then 1 + the error of a second storage device (it must be `Occupied`).
+fn install_two_devices(_: usize) -> u64 {
+    if set_device_poll(DeviceSlot::Net, alloc::boxed::Box::new(CallOffDevice)).is_err()
+        || set_device_poll(DeviceSlot::Storage, alloc::boxed::Box::new(StorageDevice)).is_err()
+    {
+        return u64::MAX;
+    }
+    match set_device_poll(DeviceSlot::Storage, alloc::boxed::Box::new(StorageDevice)) {
+        Ok(()) => u64::MAX,
+        Err(refused) => 1 + refused.error as u64,
+    }
+}
+
+/// Two devices on one core (one per `DeviceSlot`): both are polled every pass; each slot refuses a second device on
+/// its own; the core sleeps only if both arm, storage first: a `Busy` storage device calls the sleep off before the
+/// net device is armed, a `Busy` net device disarms the storage device again before the next poll; neither may have
+/// work pending; the earliest device deadline ends the sleep; taking one device back leaves the other.
+#[test_case]
+fn two_device_slots_on_one_core_are_polled_and_armed_together() {
+    cores();
+    let dev = 1;
+    CALLOFF_MODE.store(3, Ordering::SeqCst);
+    STORAGE_MODE.store(0, Ordering::SeqCst);
+    for c in [&CALLOFF_POLLED_ARMED, &CALLOFF_POLLS, &CALLOFF_ARMS, &STORAGE_POLLS, &STORAGE_POLLED_ARMED] {
+        c.store(0, Ordering::SeqCst);
+    }
+    CALLOFF_ARMED.store(false, Ordering::SeqCst);
+    STORAGE_ARMED.store(false, Ordering::SeqCst);
+    assert_eq!(run_on(dev, install_two_devices, 0), Ok(1 + DevicePollError::Occupied as u64));
+    // Both polled (a call is a pass).
+    for _ in 0..3 {
+        assert_eq!(run_on(dev, |_| 0, 0), Ok(0));
+    }
+    assert!(spin_until(Duration::from_secs(2), || is_sleeping(dev)), "CPU {dev} did not sleep with both armed");
+    // (`CallOffDevice::arm` resets its poll count: its arms show it took part.)
+    assert!(CALLOFF_ARMS.load(Ordering::Relaxed) > 0 && STORAGE_POLLS.load(Ordering::Relaxed) > 0, "not both used");
+
+    // The storage device is busy: called off before the net device is armed.
+    let prev = sleep_calloffs(dev);
+    let halted = halts(dev);
+    STORAGE_MODE.store(1, Ordering::SeqCst);
+    assert_eq!(run_on(dev, |_| 0, 0), Ok(0));
+    let net_arms = CALLOFF_ARMS.load(Ordering::Acquire);
+    let busy = spin_until(Duration::from_secs(2), || sleep_calloffs(dev).busy > prev.busy + 3);
+    let net_armed_while_busy = CALLOFF_ARMS.load(Ordering::Acquire) - net_arms;
+    // The net device is busy: called off, the storage device (armed first) disarmed again.
+    let prev_net = sleep_calloffs(dev);
+    STORAGE_MODE.store(0, Ordering::SeqCst);
+    CALLOFF_MODE.store(1, Ordering::SeqCst);
+    let net_busy = spin_until(Duration::from_secs(2), || sleep_calloffs(dev).busy > prev_net.busy + 3);
+    CALLOFF_MODE.store(3, Ordering::SeqCst);
+    let halted_busy = halts(dev) - halted;
+    // Work pending in the second device: called off as work.
+    STORAGE_MODE.store(2, Ordering::SeqCst);
+    let pending = spin_until(Duration::from_secs(2), || sleep_calloffs(dev).work > prev.work + 3);
+    let halted_pending = halts(dev) - halted - halted_busy;
+    // The second device's deadline wakes the core again and again (the first has none).
+    STORAGE_MODE.store(3, Ordering::SeqCst);
+    let before = halts(dev);
+    let timed = spin_until(Duration::from_secs(5), || halts(dev) > before + 5);
+    STORAGE_MODE.store(0, Ordering::SeqCst);
+    // Taking the net device back leaves the storage device polled.
+    assert_eq!(run_on(dev, remove_device, 0), Ok(0), "removal refused");
+    let polls = STORAGE_POLLS.load(Ordering::Relaxed);
+    assert_eq!(run_on(dev, |_| 0, 0), Ok(0));
+    let still_polled = STORAGE_POLLS.load(Ordering::Relaxed) > polls;
+    let removed = run_on(dev, |_| u64::from(take_device_poll(DeviceSlot::Storage).is_ok()), 0);
+    assert_eq!(removed, Ok(1), "storage device lost");
+    assert!(busy, "a busy storage device did not call the sleep off: {:?}", sleep_calloffs(dev));
+    assert_eq!(net_armed_while_busy, 0, "the net device was armed although the storage device was busy");
+    assert!(net_busy, "a busy net device did not call the sleep off: {:?}", sleep_calloffs(dev));
+    assert!(halted_busy <= 1, "CPU {dev} halted {halted_busy} times with a busy device");
+    assert_eq!(CALLOFF_POLLED_ARMED.load(Ordering::Relaxed), 0, "the net device was polled armed (not disarmed)");
+    assert_eq!(STORAGE_POLLED_ARMED.load(Ordering::Relaxed), 0, "the storage device was polled armed (not disarmed)");
+    assert!(pending, "a second device with work did not call the sleep off: {:?}", sleep_calloffs(dev));
+    assert!(halted_pending <= 1, "CPU {dev} halted {halted_pending} times with work pending");
+    assert!(timed, "the second device's deadline did not wake the core");
+    assert!(still_polled, "removing the net device stopped the storage device's polls");
 }
 
 /// Spurious device interrupts (no work) on a sleeping core each wake it once, are counted (`device_wakes` and
@@ -2401,4 +2529,39 @@ fn a_doorbell_and_a_device_interrupt_arriving_together_both_get_their_work_taken
     );
     assert!(asleep_rounds >= ROUNDS / 2, "only {asleep_rounds} rounds found CPU {dev} asleep");
     assert!(woke > 0, "no round woke CPU {dev} by its device");
+}
+
+/// Only a network device stretches the idle spin to `IDLE_SPIN` (`spins_long`): a core whose only device is storage
+/// (no interrupt, nothing to answer fast) arms it and sleeps after `IDLE_POLL`, like a core without devices.
+#[test_case]
+fn a_storage_only_core_sleeps_after_the_short_idle_poll() {
+    use super::spins_long;
+    assert!(!spins_long(0));
+    assert!(!spins_long(DeviceSlot::Storage.bit()));
+    assert!(spins_long(DeviceSlot::Net.bit()));
+    assert!(spins_long(DeviceSlot::Net.bit() | DeviceSlot::Storage.bit()));
+    cores();
+    let dev = 1;
+    STORAGE_MODE.store(0, Ordering::SeqCst);
+    fn install(_: usize) -> u64 {
+        u64::from(set_device_poll(DeviceSlot::Storage, alloc::boxed::Box::new(StorageDevice)).is_ok())
+    }
+    assert_eq!(run_on(dev, install, 0), Ok(1), "install refused");
+    // From a call (the last work) to the next arm: the idle period plus the wakeup; the smallest of a few rounds.
+    let mut best = u64::MAX;
+    for _ in 0..8 {
+        assert!(spin_until(Duration::from_secs(2), || is_sleeping(dev)), "CPU {dev} did not sleep");
+        let t0 = time::now().as_nanos();
+        assert_eq!(run_on(dev, |_| 0, 0), Ok(0));
+        assert!(
+            spin_until(Duration::from_secs(2), || STORAGE_LAST_ARM.load(Ordering::Acquire) > t0),
+            "CPU {dev} never armed its storage device again"
+        );
+        best = best.min(STORAGE_LAST_ARM.load(Ordering::Acquire) - t0);
+    }
+    let removed = run_on(dev, |_| u64::from(take_device_poll(DeviceSlot::Storage).is_ok()), 0);
+    assert_eq!(removed, Ok(1), "storage device lost");
+    info!("reactor: storage-only core armed {best} ns after its last work (IDLE_POLL {} ns)", ns(super::IDLE_POLL));
+    assert!(best >= ns(super::IDLE_POLL), "armed {best} ns after the last work, before IDLE_POLL");
+    assert!(best < ns(IDLE_SPIN) * 3 / 4, "armed {best} ns after the last work: the long IDLE_SPIN, not IDLE_POLL");
 }
