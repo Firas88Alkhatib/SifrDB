@@ -991,3 +991,47 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     only, which is enough while I/O is always started by a request); a command in flight during an unconfirmed reset
     (its page leaks for good, untestable without breaking the pool-cap test); a grant of fewer queues than cores is
     tested on the host only; persistence across a reboot needs the image without `snapshot=on` (M6 crash tests).
+
+## M6 WAL and durability
+
+### 6.1 `crates/wal`
+
+- [x] **6.1 `crates/wal`**: record format (CRC32C, LSN), group commit writer, recovery. Tests: host unit, torn-write
+  and corruption cases, fuzz the decoder.
+  - Done: a new no_std crate `wal` (no allocation; tier medium). `crc.rs`: CRC32C (Castagnoli), software
+    slicing-by-8 plus an SSE4.2 path in inline `asm!` (`crc32 r64` / `crc32 r8`), picked by the caller after CPUID
+    (`unsafe fn Crc32c::sse42`; `#[target_feature(enable = "sse4.2")]` is refused on `x86_64-unknown-none`).
+    `format.rs`: `Config` (sector size 512/4096, region and batch sizes in sectors, a `log_id` seeding every sector
+    CRC so an older log in the same region is not taken for corruption), `Position`, sector headers. `writer.rs`:
+    group commit over two alternating caller-provided buffers, one batch in flight; records appended during a write
+    go to the next batch; the durable position advances only on `complete`; `release(Position)` frees slots up to
+    a durable batch boundary. `recover.rs`: `recover` scans from a start `Position`, calls back per record, and
+    returns the next position, the oldest sector and `pad_through`.
+  - Format (little-endian; full layout in `crates/wal/src/lib.rs`): every sector has a 32-byte header (magic
+    `SWAL`, version, flags, `used`, `seq`, `batch_off`, `batch_len`, `prev` = CRC of the previous sector, a chain, and
+    its own CRC); sector `seq` lives at slot `seq mod region_sectors` (circular-ready; reuse needs M7 checkpoints).
+    Records (16-byte header: LSN, length, record CRC) run as one stream over a batch's sectors and never cross
+    batches. Each batch is padded to a sector boundary and a written sector is never rewritten, so a torn write can
+    only hit the unacknowledged batch. Deviation from the plan: no per-sector FIRST/MIDDLE/LAST fragment headers
+    (recovery never resyncs past a bad sector, so they would carry nothing).
+  - Recovery rules: a batch counts only if every sector checks out (magic, seq, `batch_off`/`batch_len`, chain,
+    CRC); a torn batch is dropped whole, never a prefix. A bad batch followed by valid sectors of a later batch
+    within a look-ahead window of 2×`batch_sectors` is `Corrupt` (with its position) rather than a silent truncation;
+    stale sectors from an older lap or log end the log. After a torn write the writer's first batch pads over the
+    leftover sectors (`pad_through`): defense in depth, as `batch_off`, `batch_len` and the chain already reject them.
+    Recovery may use a larger `batch_sectors` than the writer did. Starts and LSNs near `u64::MAX` are range-checked
+    at entry (`Config::start_ok`, `RecoverError::Start`, `ConfigError::Resume`); `append` returns `LogFull` at the
+    LSN limit.
+  - Tests: 11+ unit tests, recovery scenarios (torn at every sector and mid-sector, bit flips, stale laps, region
+    wrap with a two-run batch torn on either side, later-batch corruption, oversize recovery batch, starts at the
+    limits), 7 proptests at 1024 cases (any append/seal/complete/release sequence recovers exactly; torn tails return
+    exactly the acknowledged batches; bit flips never give a wrong record; random bytes never panic or loop; starts
+    near `u64::MAX`). Miri on unit + scenario tests (the crate is not in ci's miri list: its only `unsafe` is the CRC
+    instruction). 3 deliberate breaks (chain check, padding, later-batch check) all caught. Reviewed by one
+    `code-reviewer`; one fix round.
+  - Measured (host, release, `cargo test -p wal --release --test bench -- --ignored --nocapture`), software / SSE4.2:
+    CRC 4 KiB 2.9 / 14.8 GB/s; append 64 B record 31.6 / 10.2 ns, 1 KiB 373 / 70 ns; seal 64 KiB batch 23 / 4.9 µs;
+    recovery 1.3 / 3.3–5.7 GB/s.
+  - Follow-ups: the cargo-fuzz target for the decoder (with `cargo xtask fuzz`); damage to the last batch can't be
+    told from a torn write and is truncated silently until M7 checkpoints; computing the record CRC during the copy
+    (one pass less per byte) if 6.2 profiling shows CRC cost; the kernel's DMA-page buffers are tested in 6.2.

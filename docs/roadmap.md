@@ -50,8 +50,8 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 
 ## M6 WAL and durability
 
-- [ ] **6.1 `crates/wal`**: record format (CRC32C, LSN), group commit writer, recovery. Tests: host unit, torn-write
-  and corruption cases, fuzz the decoder.
+- [x] **6.1 `crates/wal`**: [notes](history.md#61-crateswal) (the cargo-fuzz target for the decoder is deferred to
+  `cargo xtask fuzz`; proptests cover it until then)
 - [ ] **6.2 WAL in the kernel**: a WAL per core on NVMe, wired into SET/DEL; acknowledge after the write is durable.
   Tests: QEMU, plus E2E restart keeps the data.
 - [ ] **6.3 Crash tests**: kill QEMU during writes, reboot, verify that nothing acknowledged was lost. Tests: E2E crash

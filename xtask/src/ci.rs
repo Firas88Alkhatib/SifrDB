@@ -63,6 +63,7 @@ const NO_STD_CRATES: &[&str] = &[
     "netcfg",
     "steer",
     "nvme-core",
+    "wal",
 ];
 
 /// The kernel's target triple.
@@ -1070,6 +1071,8 @@ mod tests {
         assert!(NO_STD_CRATES.contains(&"nvme-core") && !MIRI_CRATES.contains(&"nvme-core"));
         // `netcfg` (roadmap 4.3a) is a pure parser without `unsafe`.
         assert!(NO_STD_CRATES.contains(&"netcfg") && !MIRI_CRATES.contains(&"netcfg"));
+        // `wal`'s only `unsafe` is the SSE4.2 CRC call (no memory, no sharing): not in the miri stage.
+        assert!(NO_STD_CRATES.contains(&"wal") && !MIRI_CRATES.contains(&"wal"));
     }
 
     #[test]

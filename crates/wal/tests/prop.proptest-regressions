@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ea22196716c7a2539ee02248aa21027d5a4c0bf99ca8e19bc66413a6d204394a # shrinks to (sector, region, batch) = (512, 1, 1), ops = [Append(0, 0)], pick = (0, 0, 0), seed = 0
+cc 59eb44275d8baf68383c6f9db9efbecbfc8bcdc4da0b5a88d77892a7b2e578ee # shrinks to (sector, region, batch) = (512, 8, 3), cycles = [([], 465, [Written, Lost, Written, Written, Written])], tail = [], seed = 0
+cc 1ec372013d098a951f69494401f6278c8a5eddff2fc7ce13e41f31fea37c1b0f # shrinks to (sector, region, batch) = (512, 3, 1), ops = [Append(114, 140821793), Append(0, 1190162589), Append(0, 661180523), Append(34, 743427202), Append(78, 242167891), Append(106, 214933505), Flush, Append(0, 0), Flush, Append(0, 0)], pick = (2828116698, 0, 0), seed = 0

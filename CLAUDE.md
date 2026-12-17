@@ -12,8 +12,8 @@ Status: M0–M5 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA p
 virtio-net, smoltcp TCP echo, `crates/resp`, a Redis-compatible KV server on port 6379 with per-core stores and
 cross-core forwarding, checked with redis-cli in `cargo xtask e2e`, `cargo xtask bench` against a Redis guest,
 `--net tap`, multiqueue with a stack per core over tap, adaptive idle (ADR 0009), NVMe with a polled I/O
-queue pair and an LBA range per core); next: roadmap 6.1 (`crates/wal`). Per-task details:
-[docs/history.md](docs/history.md).
+queue pair and an LBA range per core); in M6, `crates/wal` (record format, group commit, recovery) is done; next:
+roadmap 6.2 (WAL in the kernel). Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work
 
@@ -71,7 +71,8 @@ the brief); briefs to agents point to files instead of pasting them.
   refcounted copy-on-write values lent across cores) and `netcfg` (the guest IPv4 configuration from fw_cfg:
   `<address>/<prefix> <gateway>` parsing and checks) and `steer` (frame classification, the symmetric TCP/IPv4 flow
   hash and its owner core for multiqueue steering, the forwarded-frame queue) and `nvme` (package `nvme-core`: NVMe
-  registers, controller enable/disable/shutdown sequences, commands, completions, ring indices, Identify parsing);
+  registers, controller enable/disable/shutdown sequences, commands, completions, ring indices, Identify parsing) and
+  `wal` (the write-ahead log: sector format with CRC32C and LSNs, group commit writer, torn-tail-aware recovery);
   loom models under `--cfg loom`). The kernel is a library
   (`kernel/src/lib.rs`, crate `sifrdb_kernel`: all modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
   (`kernel/src/main.rs`). Kernel tests: `#[test_case]` unit tests inside the module they test (run by the lib's test

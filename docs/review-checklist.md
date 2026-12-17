@@ -115,3 +115,5 @@ these issues are fixed before review instead of after it. Add an item when a rev
   key the policy (idle thresholds, spin lengths) on the capability, not on the slot being present.
 - Backpressure ("queue full, retry later") parks the waiter on a list woken by whatever frees room; `wake_by_ref` in
   the same executor pass re-polls the task up to the pass budget.
+- Positions, counters and lengths loaded from disk (checkpoint, superblock, record headers) are range-checked before
+  any arithmetic on them; property tests cover values near the type's limits instead of narrowing inputs (`>> 1`).
