@@ -189,6 +189,19 @@ impl<B: SectorBuf> Writer<B> {
         self.records
     }
 
+    /// Payload stream bytes in the active batch (records with their headers): the next record of `len` bytes needs
+    /// sectors up to `(pending_bytes() + RECORD_HEADER_LEN + len).div_ceil(sector_size - SECTOR_HEADER_LEN)`.
+    pub fn pending_bytes(&self) -> usize {
+        self.fill
+    }
+
+    /// The buffer the active batch fills, for an I/O layer that backs its sectors lazily (the kernel adds DMA pages
+    /// before an append that needs them). The caller must leave the bytes of sectors already holding appended data as
+    /// they are; [`seal`](Self::seal) rewrites every sector it covers.
+    pub fn active_buf_mut(&mut self) -> &mut B {
+        &mut self.bufs[self.active]
+    }
+
     /// Slots free before the oldest needed sector, for the active batch.
     fn room(&self) -> u64 {
         (self.oldest + self.cfg.region_sectors()).saturating_sub(self.at.seq)
@@ -350,7 +363,12 @@ mod tests {
         assert_eq!(w.append(b"one"), Ok(1));
         assert_eq!(w.append(b""), Ok(2));
         assert_eq!(w.append(b"three"), Ok(3));
+        assert_eq!(w.pending_bytes(), 3 * 16 + 8);
+        let active = w.active_buf_mut().as_ptr();
         let s = w.seal().unwrap().unwrap();
+        assert_eq!(w.pending_bytes(), 0);
+        assert_eq!(w.in_flight().unwrap().1.as_ptr(), active, "the active buffer is the one sealed");
+        assert_ne!(w.active_buf_mut().as_ptr(), active, "the other buffer fills next");
         assert_eq!((s.first_seq, s.sectors, s.records), (0, 1, 3));
         assert_eq!(s.runs(), &[Run { slot: 0, first: 0, sectors: 1 }]);
         assert_eq!(s.end, Position { seq: 1, next_lsn: 4, chain: s.end.chain });

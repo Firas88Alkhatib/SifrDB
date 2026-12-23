@@ -145,6 +145,8 @@ steer = { path = "../crates/steer" }
 shard = { path = "../crates/shard" }
 kvstore = { package = "kv", path = "../crates/kv" }
 resp = { path = "../crates/resp" }
+# The write-ahead log (roadmap 6.1/6.2): sector format, group commit writer, recovery, the per-core range superblock.
+wal = { path = "../crates/wal" }
 # Not a new crate: `buddy-slab-allocator` already depends on it. Without `smp` its `SpinRaw` locks (the heap's buddy
 # allocator and per-CPU slabs) compile to no-ops, which is only sound on one core (roadmap 1.3).
 ax-kspin = { version = "0.3.17", default-features = false, features = ["smp"] }

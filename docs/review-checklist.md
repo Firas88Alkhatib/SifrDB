@@ -117,3 +117,7 @@ these issues are fixed before review instead of after it. Add an item when a rev
   the same executor pass re-polls the task up to the pass budget.
 - Positions, counters and lengths loaded from disk (checkpoint, superblock, record headers) are range-checked before
   any arithmetic on them; property tests cover values near the type's limits instead of narrowing inputs (`>> 1`).
+- A multi-step on-disk initialisation (a format over several cores or blocks) is resumable or atomic: a crash between
+  its steps must not leave a state that every later boot refuses.
+- A fan-out write's error reply does not hide that other cores applied their part: document per-core atomicity (and
+  test it), or have every owner admit the write before any applies it.

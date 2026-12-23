@@ -169,6 +169,37 @@ impl Value {
         Ok(())
     }
 
+    /// Appends `data` only if that needs no allocation (the value is unique and has the room): whether it did. Never
+    /// fails otherwise, so a logged APPEND (`Store::append_logged`) can apply it after its record is written.
+    pub fn append_in_place(&mut self, data: &[u8]) -> bool {
+        if self.loans() > 0 || self.capacity() - self.len() < data.len() {
+            return false;
+        }
+        let len = self.len();
+        // SAFETY: unique, with room for `len + data.len()` bytes (checked above); `data` is not inside this value (see
+        // `try_append`).
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), self.data_mut().add(len), data.len());
+            (*self.ptr.as_ptr()).len = len + data.len();
+        }
+        true
+    }
+
+    /// A new value holding this one's bytes followed by `data`, with `try_append`'s capacity rule (at least doubling,
+    /// so repeated appends stay amortized). This value is unchanged.
+    pub fn try_concat(&self, data: &[u8]) -> Result<Value, AllocError> {
+        let len = self.len();
+        let cap = self.append_capacity(data.len())?.unwrap_or(self.capacity());
+        let mut fresh = Value::with_capacity(cap.max(len + data.len()))?;
+        // SAFETY: `fresh` holds at least `len + data.len()` bytes and is a different allocation from both sources.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.as_slice().as_ptr(), fresh.data_mut(), len);
+            core::ptr::copy_nonoverlapping(data.as_ptr(), fresh.data_mut().add(len), data.len());
+            (*fresh.ptr.as_ptr()).len = len + data.len();
+        }
+        Ok(fresh)
+    }
+
     /// Replaces the contents with `data`, reusing the allocation when it is unique and large enough (copy-on-write
     /// otherwise). Used for INCR's decimal result.
     pub fn try_assign(&mut self, data: &[u8]) -> Result<(), AllocError> {

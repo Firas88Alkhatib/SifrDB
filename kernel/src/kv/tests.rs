@@ -17,6 +17,7 @@ use core::{
 use smoltcp::storage::RingBuffer;
 
 mod hardening;
+mod wal;
 
 use super::{
     KeyArg, Op, Outcome, executed, hasher, init, key_message,

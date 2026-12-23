@@ -241,3 +241,31 @@ fn large_allocations_are_charged_as_buddy_blocks() {
     assert_eq!(s.append(1, b"a", &std::vec![0; 1 << 20]), Err(KvError::Oom));
     assert_eq!(s.used(), s.charged());
 }
+
+/// The logged APPEND's two halves: `append_in_place` only when unique with room (never allocates, never fails
+/// otherwise); `try_concat` builds a new value and leaves the old one (and a loan of it) as they were.
+#[test]
+fn append_in_place_and_concat() {
+    let mut v = Value::try_from_slice(b"abc").unwrap();
+    let room = v.capacity() - v.len();
+    assert!(!v.append_in_place(&alloc::vec![b'x'; room + 1]), "no room: refused");
+    assert_eq!(v.as_slice(), b"abc");
+    if room > 0 {
+        assert!(v.append_in_place(b"d"));
+        assert_eq!(v.as_slice(), b"abcd");
+    }
+    let loan = v.lend();
+    assert!(!v.append_in_place(b""), "lent: refused");
+    let w = v.try_concat(b"-tail").unwrap();
+    assert_eq!(w.as_slice(), [v.as_slice(), b"-tail"].concat());
+    assert!(w.capacity() >= w.len() && w.loans() == 0);
+    assert_eq!(loan.as_slice(), v.as_slice(), "the loan still reads the old bytes");
+    loan.release();
+    // Concatenating grows like `try_append` (at least doubling), so repeated appends stay amortized.
+    let mut c = Value::try_from_slice(&[7u8; 100]).unwrap();
+    for _ in 0..20 {
+        c = c.try_concat(&[1u8; 10]).unwrap();
+    }
+    assert_eq!(c.len(), 300);
+    assert!(c.capacity() >= 300);
+}

@@ -1,5 +1,5 @@
 //! In-QEMU tests of the NVMe driver against QEMU's `-device nvme,serial=sifr0,drive=nvm0` behind a PCIe root port, on
-//! xtask's 64 MiB raw image (`xtask/src/qemu.rs`, `NVME_IMAGE_SIZE`; `snapshot=on`, so nothing is written to it).
+//! xtask's 1 GiB raw image (`xtask/src/qemu.rs`, `NVME_IMAGE_SIZE`; `snapshot=on`, so nothing is written to it).
 //! Every test brings the controller up with `init` and shuts it down (or drops it) before it ends, so tests share no
 //! driver state; the boot probe (`probe_at_boot`) left the controller running with a queue pair per core, which the
 //! test entry point records and stops (`snapshot_after_boot`) before any test.
@@ -29,7 +29,7 @@ const fn assert_send<T: Send>() {}
 const _: () = assert_send::<Controller>();
 
 /// `xtask/src/qemu.rs` `NVME_IMAGE_SIZE`: the namespace is the whole image.
-const IMAGE_BYTES: u64 = 64 << 20;
+const IMAGE_BYTES: u64 = 1 << 30;
 /// QEMU's PCI IDs and Identify strings (hw/nvme/ctrl.c `nvme_init_ctrl`, `nvme_init_pci`).
 const QEMU_VID: u16 = 0x1B36;
 const QEMU_SSVID: u16 = 0x1AF4;

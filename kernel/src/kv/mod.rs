@@ -37,8 +37,16 @@
 //! fixed overhead); a write that would grow it past that, or whose allocation the heap refuses, gets Redis's `OOM`
 //! error. All cores share the 64 MiB kernel heap today, so the caps together exceed it: the heap's own failure is the
 //! outer bound (per-core arenas are roadmap 7.1).
+//!
+//! # Durability
+//!
+//! With the write-ahead log on (`wal`, roadmap 6.2; fw_cfg `opt/sifrdb/wal`, on by default) every write goes through
+//! the owner's log before it is applied, and every reply waits until what it may have seen is durable (`wal` module
+//! docs). `init` recovers the logs into the stores before anything is served; the key hash's seed then comes from the
+//! disk.
 
 pub mod server;
+pub mod wal;
 
 #[cfg(test)]
 mod tests;
@@ -57,6 +65,7 @@ use spin::Once;
 use crate::{
     cpu::{cpu_count, get_cpu_id, smp::call::MAX_CPUS},
     mesh::Message,
+    reactor::Reply,
     run_on_all,
 };
 
@@ -98,12 +107,40 @@ pub fn executed(cpu: usize) -> u64 {
     EXECUTED.get(cpu).map_or(0, |c| c.0.load(Ordering::Relaxed))
 }
 
-/// Builds every core's store (each on its own core) and seeds the key hash. Idempotent; call on the BSP after
-/// `reactor::init`.
+/// Builds every core's store (each on its own core), seeds the key hash and, with the WAL on, formats or recovers
+/// every core's log into its store (`wal`: the seed then comes from the disk). Idempotent; call on the BSP after
+/// `reactor::init` and the NVMe probe, outside `block_on`, before serving. `Err` (logged): the server must not serve
+/// (a disk it must not touch, or no storage with the WAL on).
 pub fn init() -> Result<(), &'static str> {
+    init_once(wal::switch_from_fw_cfg)
+}
+
+/// Test builds: `init` with the WAL off (the test binary stops storage after boot; the WAL tests start it and a log
+/// session of their own, `tests::wal`). Call before anything else calls `init`.
+#[cfg(test)]
+pub(crate) fn init_for_tests() -> Result<(), &'static str> {
+    init_once(|| false)
+}
+
+/// The seed of the key hash (`init`).
+static SEED: Once<u64> = Once::new();
+
+/// The key hash's seed (`init`), for a WAL test that formats a log for the running stores.
+#[cfg(test)]
+pub(crate) fn seed() -> u64 {
+    *SEED.get().expect("kv::init")
+}
+
+fn init_once(wal_on: impl FnOnce() -> bool) -> Result<(), &'static str> {
     static DONE: Once<Result<(), &'static str>> = Once::new();
     *DONE.call_once(|| {
-        HASHER.call_once(|| KeyHasher::new(crate::net::random_seed()));
+        let prepared = wal::prepare(wal_on())?;
+        let seed = match &prepared {
+            wal::Prepared::Off => crate::net::random_seed(),
+            wal::Prepared::On { seed, .. } => *seed,
+        };
+        SEED.call_once(|| seed);
+        HASHER.call_once(|| KeyHasher::new(seed));
         let mut ok = 0;
         run_on_all(setup_store, MEMORY_CAP, |_, made| ok += made as usize)
             .map_err(|_| "kv: a core did not build its store")?;
@@ -111,6 +148,9 @@ pub fn init() -> Result<(), &'static str> {
             return Err("kv: a core could not build its store");
         }
         info!("kv: {} stores of up to {} MiB, key hash seeded", ok, MEMORY_CAP >> 20);
+        if let wal::Prepared::On { slots, .. } = prepared {
+            wal::start(slots)?;
+        }
         Ok(())
     })
 }
@@ -239,6 +279,10 @@ pub(crate) enum Fail {
     Oom,
     /// The request reached a core without a store, or was malformed (a bug).
     Internal,
+    /// The owner's write-ahead log has no room left (`wal`).
+    WalFull,
+    /// The owner's write-ahead log failed an I/O (`wal`).
+    WalIo,
 }
 
 impl Fail {
@@ -247,6 +291,8 @@ impl Fail {
             1 => Fail::NotInteger,
             2 => Fail::Overflow,
             3 => Fail::Oom,
+            5 => Fail::WalFull,
+            6 => Fail::WalIo,
             _ => Fail::Internal,
         }
     }
@@ -258,6 +304,8 @@ impl Fail {
             Fail::Overflow => shard::command::ERR_OVERFLOW,
             Fail::Oom => shard::command::ERR_OOM,
             Fail::Internal => b"ERR internal error",
+            Fail::WalFull => shard::command::ERR_WAL_FULL,
+            Fail::WalIo => shard::command::ERR_WAL_IO,
         }
     }
 }
@@ -374,14 +422,116 @@ impl Outcome {
 
 const _: () = assert!(SMALL == 4 * 8, "a small value fills payload[2..6]");
 
-/// Runs `op` on this core's store. Shared by the requester's local path and the owner's handler.
-pub(crate) fn execute(op: Op, args: Args<'_>) -> Outcome {
+/// A write that cannot run now for want of room in its owner's log batch (`wal`, backpressure): run it again later,
+/// after the batch in flight completes. Nothing changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Busy;
+
+/// Runs `op` on this core's store (through its write-ahead log when that is on: `wal`). Shared by the requester's
+/// local path and the owner's handler. The reply it gives must wait for [`wal::tag`] to be durable.
+pub(crate) fn execute(op: Op, args: Args<'_>) -> Result<Outcome, Busy> {
     let me = get_cpu_id();
-    let out = with_store(|s| run(s, op, args, me)).unwrap_or(Outcome::Err(Fail::Internal));
+    let out = if wal::on() {
+        let bound = record_bound(op, &args, me);
+        let room = if bound == 0 { Ok(()) } else { wal::reserve(bound) };
+        match room {
+            Ok(()) => with_store(|s| wal::with_log(|log, scratch| run_logged(s, log, scratch, op, args, me))).flatten(),
+            Err(wal::Room::Busy) => return Err(Busy),
+            Err(wal::Room::Fail(f)) => Some(Outcome::Err(f)),
+        }
+    } else {
+        with_store(|s| run(s, op, args, me))
+    };
     if let Some(c) = EXECUTED.get(me) {
         c.0.store(c.0.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
-    out
+    Ok(out.unwrap_or(Outcome::Err(Fail::Internal)))
+}
+
+/// The longest redo record `op` can log on core `me` (0: it logs nothing): `kvstore::redo`'s layouts.
+fn record_bound(op: Op, args: &Args<'_>, me: usize) -> usize {
+    use kvstore::redo::KEY_RECORD_OVERHEAD as KEY;
+    match (op, args) {
+        (Op::Set | Op::SetNx | Op::SetXx | Op::GetSet | Op::Append, Args::Key { key, value, .. }) => {
+            KEY + key.len() + value.len()
+        }
+        // An `i64`'s decimal text: at most 20 bytes.
+        (Op::IncrBy, Args::Key { key, .. }) => KEY + key.len() + 20,
+        (Op::Del, Args::Key { key, .. }) => KEY + key.len(),
+        (Op::DelMany, Args::Keys { keys, cores }) => del_many_bound(keys, *cores, me),
+        (Op::FlushAll, _) => 1,
+        _ => 0,
+    }
+}
+
+/// The longest record a multi-key DEL logs on core `me`: its tag and this core's keys; 0 when none of them is this
+/// core's (it logs nothing here, so it needs no room and is never refused for want of it).
+pub(crate) fn del_many_bound(keys: &[KeyRef], cores: usize, me: usize) -> usize {
+    use kvstore::redo::KEY_RECORD_OVERHEAD as KEY;
+    let local = keys.iter().filter(|k| shard::owner(k.hash, cores) == me).map(|k| KEY - 1 + k.len);
+    let (n, bytes) = local.fold((0usize, 0usize), |(n, b), l| (n + 1, b + l));
+    if n == 0 { 0 } else { 1 + bytes }
+}
+
+/// `run` through the log `log` (module docs, "Durability"): the same results, every change logged before it is
+/// applied.
+fn run_logged(
+    s: &mut Store,
+    log: &mut wal::WalLog<'_>,
+    scratch: &mut alloc::vec::Vec<u8>,
+    op: Op,
+    args: Args<'_>,
+    me: usize,
+) -> Outcome {
+    use kvstore::LoggedError;
+    let fail = |e: LoggedError<wal::LogRefusal>| match e {
+        LoggedError::Kv(e) => Outcome::Err(e.into()),
+        LoggedError::Log(r) => Outcome::Err(r.into()),
+    };
+    let int = |v: usize| Outcome::Int(v as i64);
+    match (op, args) {
+        (Op::FlushAll, _) => s.flush_logged(log).map_or_else(|r| Outcome::Err(r.into()), |()| Outcome::Ok),
+        (Op::DelMany, Args::Keys { keys, cores }) => {
+            let mine = keys.iter().filter(|k| shard::owner(k.hash, cores) == me).map(|k| {
+                // SAFETY: as in `run`: every key is in memory its lender owns and does not touch until this request's
+                // answer, or in the caller's own bytes for a local command.
+                (k.hash, unsafe { slice::from_raw_parts(k.ptr, k.len) })
+            });
+            s.del_many_logged(log, mine, scratch).map_or_else(fail, int)
+        }
+        (Op::Set | Op::SetNx | Op::SetXx, Args::Key { hash, key, value, .. }) => {
+            let cond = match op {
+                Op::SetNx => Cond::Nx,
+                Op::SetXx => Cond::Xx,
+                _ => Cond::Always,
+            };
+            match s.set_logged(log, hash, key, value, cond) {
+                Ok(true) => Outcome::Ok,
+                Ok(false) => Outcome::Nil,
+                Err(e) => fail(e),
+            }
+        }
+        (Op::GetSet, Args::Key { hash, key, value, .. }) => match s.getset_logged(log, hash, key, value) {
+            Ok(None) => Outcome::Nil,
+            Ok(Some(old)) if old.len() <= SMALL => Outcome::value(&old),
+            Ok(Some(old)) => {
+                let len = old.len();
+                Outcome::lent(old.into_loan(), len)
+            }
+            Err(e) => fail(e),
+        },
+        (Op::Del, Args::Key { hash, key, .. }) => {
+            s.del_logged(log, hash, key).map_or_else(|r| Outcome::Err(r.into()), |hit| int(usize::from(hit)))
+        }
+        (Op::IncrBy, Args::Key { hash, key, n, .. }) => {
+            s.incr_by_logged(log, hash, key, n).map_or_else(fail, Outcome::Int)
+        }
+        (Op::Append, Args::Key { hash, key, value, .. }) => {
+            s.append_logged(log, hash, key, value).map_or_else(fail, int)
+        }
+        // Reads log nothing.
+        _ => run(s, op, args, me),
+    }
 }
 
 fn run(s: &mut Store, op: Op, args: Args<'_>, me: usize) -> Outcome {
@@ -505,11 +655,29 @@ pub(crate) fn bare_message(op: Op) -> Message {
     m
 }
 
-/// The owner's side of a `KV` request (a reactor handler: runs inside this core's mesh poll).
-pub(crate) fn handle_request(_src: usize, m: &Message) -> Option<Message> {
+/// The owner's side of a `KV` request (a reactor handler: runs inside this core's mesh poll). With the WAL on the
+/// answer may wait for durability, or the request for room in the log (`wal::on_request`).
+pub(crate) fn handle_request(src: usize, m: &Message) -> Reply {
+    if wal::on() {
+        return wal::on_request(src, m);
+    }
+    // Without the log nothing is ever busy.
+    Reply::Now(reply_message(run_request(m).unwrap_or(Outcome::Err(Fail::Internal))))
+}
+
+/// The reply message of `outcome` (the executing core goes into the flags).
+pub(crate) fn reply_message(outcome: Outcome) -> Message {
+    let mut reply = Message::new(crate::reactor::kinds::KV, 0);
+    reply.flags = get_cpu_id() as u32 & 0xFFFF;
+    reply.payload = outcome.to_payload();
+    reply
+}
+
+/// Decodes a `KV` request and runs it here (`execute`).
+pub(crate) fn run_request(m: &Message) -> Result<Outcome, Busy> {
     let p = &m.payload;
-    let outcome = match Op::from_flags(m.flags) {
-        None => Outcome::Err(Fail::Internal),
+    match Op::from_flags(m.flags) {
+        None => Ok(Outcome::Err(Fail::Internal)),
         Some(op @ (Op::DelMany | Op::ExistsMany)) => {
             // SAFETY: the key list (`p[0]`, `p[1]` entries) and every key in it are memory the requester owns and
             // lends until it has read this request's answer (module docs).
@@ -544,11 +712,7 @@ pub(crate) fn handle_request(_src: usize, m: &Message) -> Option<Message> {
             };
             execute(op, Args::Key { hash, key, value, n })
         }
-    };
-    let mut reply = Message::new(crate::reactor::kinds::KV, 0);
-    reply.flags = get_cpu_id() as u32 & 0xFFFF;
-    reply.payload = outcome.to_payload();
-    Some(reply)
+    }
 }
 
 /// A lent slice's pointer: a zero-length slice's pointer may be anything, so null becomes dangling.
@@ -558,14 +722,14 @@ fn nonnull(p: u64) -> *const u8 {
 }
 
 /// The owner's side of `KV_RELEASE`: gives back `payload[0]` loans listed in `payload[1..]`.
-pub(crate) fn handle_release(_src: usize, m: &Message) -> Option<Message> {
+pub(crate) fn handle_release(_src: usize, m: &Message) -> Reply {
     let n = (m.payload[0] as usize).min(RELEASE_BATCH);
     for &raw in &m.payload[1..=n] {
         // SAFETY: each raw loan was made on this core (`Outcome::lent`) and is sent back once, after the requester's
         // last read of its bytes (the ring orders that read before this message).
         unsafe { Loan::from_raw(raw as usize) }.release();
     }
-    None
+    Reply::None
 }
 
 /// Gives back a loan made on this core.

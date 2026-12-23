@@ -65,6 +65,53 @@ pub struct QemuOptions {
     /// `max_virtqueue_pairs` 1 (slirp has one queue), so the control queue and `MQ_VQ_PAIRS_SET` run without the tap
     /// (the `virtio_net_mq` test binary: `qemu_test::test_options`).
     pub user_mq: bool,
+    /// The durability switch passed to the kernel (`--wal`; fw_cfg `WAL_FW_CFG`).
+    pub wal: Wal,
+    /// Which NVMe image backs the controller.
+    pub disk: NvmeDisk,
+}
+
+/// The key-value service's durability (`--wal`, roadmap 6.2): the kernel reads it from the fw_cfg file `WAL_FW_CFG`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Wal {
+    /// Every write is acknowledged only once its write-ahead log record is durable.
+    #[default]
+    On,
+    /// No log: the service as before 6.2 (writes are lost at a restart; `bench`'s mode, like its Redis baseline).
+    Off,
+}
+
+impl Wal {
+    /// `--wal`'s value.
+    pub fn parse(value: &str) -> std::result::Result<Wal, String> {
+        match value {
+            "on" => Ok(Wal::On),
+            "off" => Ok(Wal::Off),
+            other => Err(format!("`--wal` must be `on` or `off`, got `{other}`")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Wal::On => "on",
+            Wal::Off => "off",
+        }
+    }
+}
+
+/// fw_cfg file with the durability switch (`kernel/src/kv/wal.rs`, `WAL_FILE`).
+pub const WAL_FW_CFG: &str = "opt/sifrdb/wal";
+
+/// The NVMe controller's backing image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NvmeDisk {
+    /// The shared zero image `target/nvme-test.img`, opened with `snapshot=on`: every boot sees a blank disk and
+    /// writes nothing to it.
+    #[default]
+    Scratch,
+    /// A private image of this process (`persistent_nvme_image(n)`), written for real: a reboot on it sees what the
+    /// previous boot wrote (`e2e`'s restart check).
+    Persistent(u32),
 }
 
 /// The network backend of the guest's virtio-net device (`--net`).
@@ -569,7 +616,21 @@ impl Vm {
         if accel == Accel::Tcg && forced.is_none() {
             eprintln!("xtask: /dev/kvm is not usable, falling back to TCG (slow)");
         }
-        vm.command.args(qemu_args(accel, opts, vhost, code, &vm.vars, image, &nvme_image()?));
+        let nvme = match opts.disk {
+            NvmeDisk::Scratch => nvme_image()?,
+            NvmeDisk::Persistent(n) => {
+                let path = persistent_nvme_image(n);
+                if !fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == NVME_IMAGE_SIZE) {
+                    return Err(format!(
+                        "the persistent NVMe image {} is missing (create_persistent_nvme_image)",
+                        path.display()
+                    )
+                    .into());
+                }
+                path
+            }
+        };
+        vm.command.args(qemu_args(accel, opts, vhost, code, &vm.vars, image, &nvme));
         if let Some(test) = test {
             vm.command.args(fw_cfg_string_args(TEST_PROBE_FW_CFG, probe_value(test.filter.is_some())));
             if let Some(filter) = test.filter {
@@ -589,13 +650,58 @@ impl Drop for Vm {
     }
 }
 
-/// Size of the NVMe test disk (sparse: it takes no space until written, and with `snapshot=on` it never is).
-const NVME_IMAGE_SIZE: u64 = 64 << 20;
+/// Size of the NVMe disk (sparse: it takes no space until written, and with `snapshot=on` it never is): 256 MiB per
+/// core, room for each core's write-ahead log until checkpoints exist (M7).
+pub const NVME_IMAGE_SIZE: u64 = 1 << 30;
 
-/// The NVMe controller's backing image, `target/nvme-test.img`: 64 MiB of zeros, created on first use. Concurrent runs
-/// stay safe: a missing or wrong-sized file is replaced by renaming a complete file of this process's own over it
-/// (atomic; every candidate is identical zeros, and a QEMU that already opened the old file keeps it), and QEMU opens
-/// it read-only (`snapshot=on`), so no run ever writes it.
+/// The path of this process's persistent NVMe image number `n` (`NvmeDisk::Persistent`).
+pub fn persistent_nvme_image(n: u32) -> PathBuf {
+    target_dir().join(format!("nvme-persist-{}-{n}.img", process::id()))
+}
+
+/// Creates this process's persistent NVMe image number `n` afresh: `NVME_IMAGE_SIZE` sparse zeros (an old one is
+/// truncated). The caller removes it when done (`remove_persistent_nvme_image`); images of processes that died
+/// before they could are swept first (`sweep_stale_persistent_images`).
+pub fn create_persistent_nvme_image(n: u32) -> Result<PathBuf> {
+    sweep_stale_persistent_images(&target_dir());
+    let path = persistent_nvme_image(n);
+    fs::create_dir_all(target_dir())
+        .and_then(|()| fs::File::create(&path))
+        .and_then(|file| file.set_len(NVME_IMAGE_SIZE))
+        .map_err(|e| format!("creating the NVMe image {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// The pid in a persistent image's file name (`nvme-persist-<pid>-<n>.img`).
+fn persistent_image_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("nvme-persist-")?.strip_suffix(".img")?;
+    let (pid, n) = rest.split_once('-')?;
+    n.parse::<u32>().ok()?;
+    pid.parse().ok()
+}
+
+/// Deletes the persistent images in `dir` whose process is gone (a killed xtask leaves its 1 GiB images behind).
+fn sweep_stale_persistent_images(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(pid) = persistent_image_pid(&name.to_string_lossy())
+            && !Path::new(&format!("/proc/{pid}")).exists()
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Deletes this process's persistent NVMe image number `n` (if it is there).
+pub fn remove_persistent_nvme_image(n: u32) {
+    let _ = fs::remove_file(persistent_nvme_image(n));
+}
+
+/// The NVMe controller's backing image, `target/nvme-test.img`: `NVME_IMAGE_SIZE` of zeros, created on first use.
+/// Concurrent runs stay safe: a missing or wrong-sized file is replaced by renaming a complete file of this process's
+/// own over it (atomic; every candidate is identical zeros, and a QEMU that already opened the old file keeps it), and
+/// QEMU opens it read-only (`snapshot=on`), so no run ever writes it.
 fn nvme_image() -> Result<PathBuf> {
     let path = target_dir().join("nvme-test.img");
     if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == NVME_IMAGE_SIZE) {
@@ -656,8 +762,10 @@ fn qemu_args(
     // above: writes go to a temporary overlay) behind a PCIe root port (so enumeration crosses a bridge: the NVMe
     // sits on bus 1), and a modern-only virtio-net device on QEMU user networking or the host tap device (whose
     // address the kernel reads from fw_cfg).
+    // A persistent disk (`NvmeDisk::Persistent`) is written for real; it is private to its run.
+    let snapshot = if opts.disk == NvmeDisk::Scratch { "snapshot=on," } else { "" };
     args.push("-drive".to_owned());
-    args.push(format!("if=none,id=nvm0,format=raw,snapshot=on,file={}", nvme.display()));
+    args.push(format!("if=none,id=nvm0,format=raw,{snapshot}file={}", nvme.display()));
     args.extend(
         [
             "-device",
@@ -667,6 +775,7 @@ fn qemu_args(
         ]
         .map(str::to_owned),
     );
+    args.extend(fw_cfg_string_args(WAL_FW_CFG, opts.wal.name()));
     match opts.net {
         Net::User => {
             args.extend(["-netdev".to_owned(), netdev(opts.hostfwd, opts.redis_fwd)]);
@@ -841,6 +950,25 @@ impl Service {
         self.kill();
         let lease = self._vm.as_mut().and_then(|vm| vm._tap.take());
         (self.output(), lease)
+    }
+
+    /// Kills QEMU itself with SIGKILL, as a crash would end it (no shutdown: the guest is cut off mid-run, and QEMU
+    /// flushes nothing), waits for it, and returns everything it printed. QEMU is the only child of its `timeout`
+    /// (`bounded`), which then exits.
+    pub fn crash(mut self) -> Vec<u8> {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = Command::new("pkill")
+                .args(["-KILL", "-P", &self.child.id().to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let deadline = Instant::now() + KILL_AFTER;
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        self.kill();
+        self.output()
     }
 
     fn kill(&mut self) {
@@ -1022,7 +1150,15 @@ mod tests {
     fn command_line() {
         let args = qemu_args(
             Accel::Kvm,
-            QemuOptions { no_x2apic: true, hostfwd: None, redis_fwd: None, net: Net::User, user_mq: false },
+            QemuOptions {
+                no_x2apic: true,
+                hostfwd: None,
+                redis_fwd: None,
+                net: Net::User,
+                user_mq: false,
+                wal: Wal::On,
+                disk: NvmeDisk::Scratch,
+            },
             false,
             Path::new("/o/code.fd"),
             Path::new("/t/k.img.vars.7.fd"),
@@ -1039,6 +1175,7 @@ mod tests {
              -device ide-hd,drive=boot0,bus=ide.0,bootindex=0 -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
              -drive if=none,id=nvm0,format=raw,snapshot=on,file=/t/nvme-test.img \
              -device pcie-root-port,id=rp0,bus=pcie.0,chassis=1,slot=1 -device nvme,serial=sifr0,drive=nvm0,bus=rp0 \
+             -fw_cfg name=opt/sifrdb/wal,string=on \
              -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-legacy=on"
         );
         let default = qemu_args(
@@ -1106,6 +1243,71 @@ mod tests {
             assert_eq!(Net::parse(net.name()), Ok(net));
         }
         assert!(Net::parse("bridge").unwrap_err().contains("`user` or `tap`"));
+    }
+
+    /// `--wal` reaches the kernel through fw_cfg (on by default); a persistent disk is opened for writing, the scratch
+    /// one with `snapshot=on`.
+    #[test]
+    fn the_wal_switch_and_the_persistent_disk() {
+        let line = |opts| {
+            qemu_args(Accel::Kvm, opts, false, Path::new("c"), Path::new("v"), Path::new("i"), Path::new("/t/n.img"))
+                .join(" ")
+        };
+        assert_eq!(QemuOptions::default().wal, Wal::On);
+        assert!(line(QemuOptions::default()).contains(" -fw_cfg name=opt/sifrdb/wal,string=on "));
+        let off = QemuOptions { wal: Wal::Off, ..QemuOptions::default() };
+        assert!(line(off).contains(" -fw_cfg name=opt/sifrdb/wal,string=off "));
+        assert!(line(QemuOptions::default()).contains("-drive if=none,id=nvm0,format=raw,snapshot=on,file=/t/n.img "));
+        let persistent = QemuOptions { disk: NvmeDisk::Persistent(3), ..QemuOptions::default() };
+        assert!(line(persistent).contains("-drive if=none,id=nvm0,format=raw,file=/t/n.img "));
+        for wal in [Wal::On, Wal::Off] {
+            assert_eq!(Wal::parse(wal.name()), Ok(wal));
+        }
+        assert!(Wal::parse("yes").unwrap_err().contains("`on` or `off`"));
+        // The kernel's copy of the name, and the words it accepts.
+        let kernel = fs::read_to_string(crate::workspace_root().join("kernel/src/kv/wal.rs")).unwrap();
+        assert!(kernel.contains(&format!("pub const WAL_FILE: &str = \"{WAL_FW_CFG}\";")));
+        assert!(kernel.contains("None | Some(\"on\") => true,") && kernel.contains("Some(\"off\") => false,"));
+    }
+
+    /// A persistent image is created blank at the full size, private to this process and number, and removed.
+    #[test]
+    fn persistent_nvme_images_are_fresh_and_private() {
+        let n = 900_000 + process::id() % 1000;
+        let path = create_persistent_nvme_image(n).unwrap();
+        assert_eq!(path, persistent_nvme_image(n));
+        assert!(path.file_name().unwrap().to_string_lossy().contains(&process::id().to_string()));
+        assert_ne!(persistent_nvme_image(n), persistent_nvme_image(n + 1));
+        fs::write(&path, b"old").unwrap();
+        let path = create_persistent_nvme_image(n).unwrap();
+        let mut head = [0xffu8; 3];
+        fs::File::open(&path).unwrap().read_exact(&mut head).unwrap();
+        assert_eq!((fs::metadata(&path).unwrap().len(), head), (NVME_IMAGE_SIZE, [0; 3]), "not fresh");
+        remove_persistent_nvme_image(n);
+        assert!(!path.exists());
+        // 256 MiB per core: room for each core's log.
+        assert_eq!(NVME_IMAGE_SIZE / u64::from(VM_SMP), 256 << 20);
+    }
+
+    /// Images of dead processes are swept; this process's, other live ones' and other files are kept.
+    #[test]
+    fn stale_persistent_images_are_swept() {
+        let dir = target_dir().join(format!("sweep-test-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // pid 0x7fff_fff0 is above Linux's pid_max (4194304 at most).
+        let dead = format!("nvme-persist-{}-0.img", 0x7fff_fff0u32);
+        let mine = format!("nvme-persist-{}-3.img", process::id());
+        for name in [dead.as_str(), mine.as_str(), "nvme-persist-x-1.img", "nvme-test.img"] {
+            fs::write(dir.join(name), b"").unwrap();
+        }
+        sweep_stale_persistent_images(&dir);
+        assert!(!dir.join(&dead).exists());
+        for kept in [mine.as_str(), "nvme-persist-x-1.img", "nvme-test.img"] {
+            assert!(dir.join(kept).exists(), "{kept}");
+        }
+        assert_eq!(persistent_image_pid(&mine), Some(process::id()));
+        assert_eq!(persistent_image_pid("nvme-persist-12-x.img"), None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The kernel's copy of the fw_cfg name, and the kernel's parser's format (`<ip>/<prefix> <gateway>`).
@@ -1413,6 +1615,24 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!alive(pid), "the command under timeout outlived its service");
+    }
+
+    /// `crash` kills the command under `timeout` with SIGKILL (its TERM trap never runs) and returns its output.
+    #[test]
+    fn a_crashed_service_dies_by_sigkill() {
+        let script = "trap 'echo got term; exit 0' TERM; echo pid $$; while :; do sleep 0.05; done";
+        let mut service = fake_service_with(script, Some(Duration::from_secs(60)));
+        assert_eq!(service.wait_for("pid ", Duration::from_secs(10)), Wait::Found);
+        let pid = inner_pid(&service);
+        let start = Instant::now();
+        let output = String::from_utf8(service.crash()).unwrap();
+        assert!(start.elapsed() < KILL_AFTER, "needed the SIGTERM fallback");
+        assert!(output.contains("pid ") && !output.contains("got term"), "{output}");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while alive(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!alive(pid), "the command survived the crash");
     }
 
     /// The pid a fake service's script printed (`pid <n>` on its first line).

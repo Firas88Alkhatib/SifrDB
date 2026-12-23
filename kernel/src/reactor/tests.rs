@@ -66,8 +66,8 @@ fn ticks_to_ns(ticks: u64) -> u64 {
 // Test handlers (in `request::HANDLERS` under `cfg(test)`)
 
 /// `kinds::TEST_SILENT`: never replies.
-pub(super) fn silent(_: usize, _: &Message) -> Option<Message> {
-    None
+pub(super) fn silent(_: usize, _: &Message) -> crate::reactor::Reply {
+    crate::reactor::Reply::None
 }
 
 #[repr(C, align(128))]
@@ -80,11 +80,11 @@ struct NoteLog {
 static NOTES: [NoteLog; MAX_CPUS] = [const { NoteLog { count: AtomicU64::new(0), at: AtomicU64::new(0) } }; MAX_CPUS];
 
 /// `kinds::TEST_NOTE`: one-way; counts the note on the receiving core and records when it ran.
-pub(super) fn note(_: usize, _: &Message) -> Option<Message> {
+pub(super) fn note(_: usize, _: &Message) -> crate::reactor::Reply {
     let log = &NOTES[get_cpu_id()];
     log.at.store(time::now().as_nanos(), Ordering::Relaxed);
     log.count.fetch_add(1, Ordering::Release);
-    None
+    crate::reactor::Reply::None
 }
 
 fn notes(cpu: usize) -> u64 {

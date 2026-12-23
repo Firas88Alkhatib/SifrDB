@@ -1035,3 +1035,52 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
   - Follow-ups: the cargo-fuzz target for the decoder (with `cargo xtask fuzz`); damage to the last batch can't be
     told from a torn write and is truncated silently until M7 checkpoints; computing the record CRC during the copy
     (one pass less per byte) if 6.2 profiling shows CRC cost; the kernel's DMA-page buffers are tested in 6.2.
+
+### 6.2 WAL in the kernel
+
+- [x] **6.2 WAL in the kernel**: a WAL per core on NVMe, wired into SET/DEL; acknowledge after the write is durable.
+  Tests: QEMU, plus E2E restart keeps the data.
+  - Done: `kernel/src/kv/wal.rs` (module docs hold the full design): a log per core in its LBA range, group commit
+    by a committer task per core, recovery at boot before the server listens. Every KV write is logged (SET and its
+    NX/XX forms, GETSET, INCR/DECR family, APPEND, DEL, multi-key DEL, FLUSHALL), not only SET/DEL. Redo records in
+    `crates/kv/src/redo.rs` (physical: INCR/GETSET/SETNX log the resulting value; APPEND logs the appended bytes;
+    nothing is logged when nothing changed); `crates/kv/src/logged.rs` appends the record before applying
+    (append-before-apply: a refused append changes nothing). Mesh replies can be deferred (`reactor::Reply::Later`).
+  - Author's decisions (2026-12-22): a durability switch, fw_cfg `opt/sifrdb/wal` = `on`|`off` (xtask `--wal`, default
+    on); `bench` boots with the WAL off and keeps comparing with persistence-off Redis (`params.sifrdb_wal`); a
+    durable comparison (Redis `appendfsync always`) waits for M7's log reuse. Until then a full log answers
+    `-ERR WAL full` and changes nothing; the NVMe test image grew from 64 MiB to 1 GiB (sparse, 256 MiB per core).
+  - On-disk layout (recorded here, no ADR yet): each core's range starts with a 1 MiB header area whose first page
+    is the superblock (`crates/wal/src/superblock.rs`: magic, version, core index and count, range blocks, block
+    size, key-hash seed, log id, WAL region; CRC32C); the rest is the core's log, 4 KiB log sectors. The key-hash
+    seed lives on disk so keys route to the same owner after a reboot. Boot decision (`superblock::decide`): all
+    blank → format; all valid with this geometry and one seed → recover; some valid and the rest blank (a format
+    interrupted by a crash or a failed core) → finish the format after checking the formatted logs are empty;
+    anything else (corrupt, other geometry, no NVMe) → refuse: nothing written, the KV server doesn't start.
+  - Durability gate: every reply executed on a core, reads included, is tagged with that core's last appended LSN
+    and released only when the durable LSN reaches it: nothing a client sees can be lost; with nothing pending a
+    reply goes out at once. Remote replies wait in a per-core queue allocated once (`(cores-1) * PENDING` entries,
+    which it can't exceed); backpressure (`Busy`: the batch is full while one is in flight) leaves a local request in
+    the socket and queues a remote one unexecuted, later requests behind it. Durable = written, then Flush (QEMU's
+    controller reports a volatile write cache). An I/O error stops the core's log for good: every held and later
+    reply from that core gets `-ERR WAL I/O error` until a restart recovers. Writes over several cores (FLUSHALL,
+    multi-key DEL) are atomic per core, not across cores (documented, tested). With the WAL off the cost is one
+    load and branch per command and per reply.
+  - Tests: QEMU (`kernel/src/kv/tests/wal.rs`, debug/release/TCG): every write command survives a restart on every
+    core; replies wait for durability, local and remote, including a pipeline over all cores released out of order;
+    remote and local backpressure; log full; an I/O error with replies held (no `+OK` escapes, loans returned); a
+    torn batch on disk padded over and recovered twice; replay over the memory cap refused; superblock decisions,
+    refusals that write nothing, an interrupted format finished; a full mesh ring on the answer path; fan-out writes
+    per-core atomic. Host: redo proptest (log replay equals the live store), decoder on random bytes, superblock
+    decisions, miri on a deterministic model run. E2E (`xtask/src/e2e_restart.rs`): writes through redis-cli on a
+    private persistent image, SIGKILL of QEMU, reboot, 510 keys read back exactly. 8 mutation checks, all caught.
+    One review and one fix round (resumable format, per-core atomicity, a stranded-requests path, DelMany reserve).
+  - Measured, WAL on (slirp, release, SET 64 B): c1 P1 1437 rps / p99 1.42 ms; c1 P16 9984 / 2.31; c12 P1 6437 /
+    3.43; c12 P16 49 900 / 4.06 (WAL off on the same path: 2528, 28 506, 19 976, 199 203). Bound by QEMU's write
+    plus flush per batch. WAL off over tap (`bench --net tap --repeat 3` against the 4.3c baseline): every case 0 to
+    +44 % throughput and p99 0 to −43 % (partly host variance after a WSL restart; baseline not re-saved); SifrDB at
+    or above Redis in all 18 cases, SET c12 P16 4.59×.
+  - Follow-ups: log reuse needs M7 checkpoints (until then a full log refuses writes); FUA writes instead of write +
+    Flush when the controller has no volatile cache or to save a command; a durable bench against Redis `appendfsync
+    always` after M7; the failed batch's DMA pages stay with the dead log until a restart; NVMe MSI-X while idle
+    (a core waiting on its WAL batch spins with I/O in flight, from 5.2); 6.3 crash loop.

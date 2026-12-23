@@ -546,7 +546,7 @@ mod start_on_ap {
         let cores = cpu_count();
         assert!(cores >= 2, "needs an AP");
         let (pair, mac) = stale_pair();
-        let job = ApStart { pair: Some(pair), mac, config: NetConfig::SLIRP, cores };
+        let job = ApStart { pair: Some(pair), mac, config: NetConfig::SLIRP, cores, kv: true };
         let Err((e, back)) = serve_on(1, job) else { panic!("pair 0 started on CPU 1") };
         assert_eq!(e, StackError::Remote { core: 1, code: 6 });
         assert!(back.is_some_and(|p| p.index() == 0), "the refused pair did not come back");
@@ -561,7 +561,7 @@ mod start_on_ap {
     fn starting_on_a_core_that_does_not_exist_fails_without_running() {
         let (pair, mac) = stale_pair();
         let core = cpu_count();
-        let job = ApStart { pair: Some(pair), mac, config: NetConfig::SLIRP, cores: 1 };
+        let job = ApStart { pair: Some(pair), mac, config: NetConfig::SLIRP, cores: 1, kv: true };
         let Err((e, back)) = serve_on(core, job) else { panic!("started on a core that does not exist") };
         assert_eq!(e, StackError::Remote { core, code: u64::MAX });
         assert!(back.is_some(), "the pair of a call that never ran did not come back");

@@ -162,7 +162,7 @@ pub fn run_image(
     lease: Option<qemu::TapLease>,
 ) -> Result<TapNumbers> {
     let start = Instant::now();
-    let mut service = e2e::boot_tap(image, boot_timeout, boot_timeout + CHECKS_BUDGET, log, lease)?;
+    let mut service = e2e::boot_tap(image, qemu::Wal::On, boot_timeout, boot_timeout + CHECKS_BUDGET, log, lease)?;
     log.line(&format!("e2e: guest up on tap {} after {:.1} s", qemu::TAP_DEV, start.elapsed().as_secs_f64()));
     let addr: SocketAddr = format!("{}:{}", qemu::TAP_GUEST_IP, qemu::GUEST_REDIS_PORT).parse()?;
     let result = checks(&mut service, addr, log);

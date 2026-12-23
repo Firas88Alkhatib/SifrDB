@@ -31,9 +31,12 @@
 //! to read. Raw `mesh::send` users are outside the invariant; for them the deferred-reply queue and the per-source
 //! read limit (`Reactor::read_limit`) still keep a stalled peer from stopping the others.
 //!
-//! Async handlers come later: a handler that needs to wait (I/O) will spawn a task with the request's source and tag
-//! and send the reply (`FLAG_REPLY`, same tag) when it is done, instead of the `FLAG_NO_REPLY` answer. Nothing on the
-//! requester's side changes.
+//! **Later answers.** A handler that cannot answer yet (the key-value owner waiting for its write-ahead log to make a
+//! write durable, roadmap 6.2) returns [`Reply::Later`], keeps the request's source and tag, and answers exactly once
+//! later with [`answer`]. Nothing on the requester's side changes, and the reply-room invariant still holds: the
+//! request keeps its entry in the requester's table until that answer is read, so the answer counts against the same
+//! `PENDING` budget as any other. [`answer`] refuses (hands the reply back) only for raw `mesh::send` traffic outside the
+//! invariant; the caller keeps the reply and tries again.
 
 use core::{
     cell::Cell,
@@ -86,7 +89,24 @@ pub mod kinds {
 /// A message handler: runs on the destination core inside its mesh poll, with the source core and the message;
 /// returns the reply to a request (ignored for one-way messages). It may `mesh::send`, wake tasks and spawn, but not
 /// poll the mesh or `block_on`.
-pub type Handler = fn(src: usize, message: &Message) -> Option<Message>;
+pub type Handler = fn(src: usize, message: &Message) -> Reply;
+
+/// A handler's answer to a request (ignored for one-way messages).
+#[derive(Clone, Copy, Debug)]
+pub enum Reply {
+    /// The reply, sent now.
+    Now(Message),
+    /// No reply: an empty `FLAG_NO_REPLY` answer (the requester keeps waiting and times out).
+    None,
+    /// The handler answers later with [`answer`] (module docs): nothing is sent now.
+    Later,
+}
+
+impl From<Option<Message>> for Reply {
+    fn from(reply: Option<Message>) -> Reply {
+        reply.map_or(Reply::None, Reply::Now)
+    }
+}
 
 /// The handler of each message kind.
 static HANDLERS: [Option<Handler>; kinds::COUNT] = {
@@ -103,10 +123,10 @@ static HANDLERS: [Option<Handler>; kinds::COUNT] = {
     table
 };
 
-fn echo(_: usize, request: &Message) -> Option<Message> {
+fn echo(_: usize, request: &Message) -> Reply {
     let mut reply = *request;
     reply.payload[5] = crate::cpu::get_cpu_id() as u64;
-    Some(reply)
+    Reply::Now(reply)
 }
 
 /// Why a [`request`] failed.
@@ -408,6 +428,25 @@ pub fn notify(dst: usize, mut message: Message) -> Result<(), SendError> {
     send_non_answer(dst, message)
 }
 
+/// Answers request `tag` of core `dst` with `reply`, for a handler that returned [`Reply::Later`] (exactly once per
+/// such request; the reactor's flags in `reply` are replaced). On this core, from a handler, a task or a device poll.
+/// `Err` hands the reply back when the ring to `dst` is full (only raw `mesh::send` traffic, outside the reply-room
+/// invariant, can fill it): keep it and try again later.
+pub fn answer(dst: usize, tag: u64, reply: Message) -> Result<(), Message> {
+    let answer = Message { tag, flags: (reply.flags & !REACTOR_FLAGS) | FLAG_REPLY, ..reply };
+    match mesh::send(dst, answer) {
+        Ok(()) => {
+            if let Some(reactor) = local() {
+                bump(&reactor.stats().served, 1);
+            }
+            Ok(())
+        }
+        // `NoSuchCore`/`NotReady`: `dst` sent the request, so it exists and the mesh is up; nothing to retry.
+        Err(mesh::SendError::Full(_)) => Err(reply),
+        Err(_) => Ok(()),
+    }
+}
+
 /// Handles one message from core `src` (inside the run loop's mesh poll).
 pub(super) fn dispatch(reactor: &Reactor, src: usize, message: Message) {
     if message.flags & (FLAG_REPLY | FLAG_NO_REPLY) != 0 {
@@ -417,7 +456,7 @@ pub(super) fn dispatch(reactor: &Reactor, src: usize, message: Message) {
         return;
     }
     let handler = HANDLERS.get(message.kind as usize).copied().flatten();
-    let reply = handler.and_then(|h| h(src, &message));
+    let reply = handler.map(|h| h(src, &message));
     if message.flags & FLAG_REQUEST == 0 {
         if handler.is_none() {
             bump(&reactor.stats().unknown_kinds, 1);
@@ -425,10 +464,12 @@ pub(super) fn dispatch(reactor: &Reactor, src: usize, message: Message) {
         return;
     }
     // Exactly one answer per request (module docs).
-    let (reply, flags) = match (handler, reply) {
-        (None, _) => (Message::new(message.kind, 0), FLAG_REPLY | FLAG_NO_HANDLER),
-        (Some(_), None) => (Message::new(message.kind, 0), FLAG_NO_REPLY),
-        (Some(_), Some(reply)) => (reply, FLAG_REPLY),
+    let (reply, flags) = match reply {
+        None => (Message::new(message.kind, 0), FLAG_REPLY | FLAG_NO_HANDLER),
+        Some(Reply::None) => (Message::new(message.kind, 0), FLAG_NO_REPLY),
+        Some(Reply::Now(reply)) => (reply, FLAG_REPLY),
+        // `answer` sends it (and counts it served).
+        Some(Reply::Later) => return,
     };
     let answer = Message { tag: message.tag, flags: (reply.flags & !REACTOR_FLAGS) | flags, ..reply };
     reactor.send_reply(src, answer);

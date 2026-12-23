@@ -200,11 +200,11 @@ pub(crate) fn count_out_dropped() {
 }
 
 /// The `NET_FRAME` mesh handler (`reactor::kinds`): queues the frame for this core's stack, or frees it. One-way.
-pub(crate) fn handle_frame(_src: usize, message: &Message) -> Option<Message> {
+pub(crate) fn handle_frame(_src: usize, message: &Message) -> crate::reactor::Reply {
     let word = message.payload[0];
     let Some(slot) = here() else {
         drop(rebuild(word));
-        return None;
+        return crate::reactor::Reply::None;
     };
     let inbox = slot.inbox.load(Ordering::Relaxed);
     // SAFETY: a registered inbox stays valid until `unregister` on this core, which cannot run inside this handler
@@ -216,5 +216,5 @@ pub(crate) fn handle_frame(_src: usize, message: &Message) -> Option<Message> {
         drop(rebuild(word));
         bump(&slot.stats.in_dropped);
     }
-    None
+    crate::reactor::Reply::None
 }

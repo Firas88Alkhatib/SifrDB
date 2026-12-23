@@ -79,7 +79,8 @@ use x86_64::instructions::interrupts;
 
 pub use exec::TaskId;
 pub use request::{
-    FLAG_NO_HANDLER, FLAG_NO_REPLY, FLAG_REPLY, FLAG_REQUEST, Handler, Request, RequestError, kinds, notify, request,
+    FLAG_NO_HANDLER, FLAG_NO_REPLY, FLAG_REPLY, FLAG_REQUEST, Handler, Reply, Request, RequestError, answer, kinds,
+    notify, request,
 };
 pub use timer::{Elapsed, Sleep, Timeout, sleep, sleep_until, timeout};
 

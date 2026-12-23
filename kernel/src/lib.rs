@@ -100,6 +100,9 @@ fn test_kernel_start(boot_info: &'static mut BootInfo) -> ! {
     // Before any test touches a device: what `init` left in configuration space.
     pci::tests::snapshot_after_init();
     drivers::nvme::snapshot_after_boot();
+    // The stores with the WAL off: the snapshot above stopped storage, and the NVMe tests start, stop and write it.
+    // The WAL tests (`kv::tests::wal`) start storage and every core's log for their own session.
+    kv::init_for_tests().unwrap_or_else(|e| panic!("kv::init failed: {e}"));
     test_main();
     // `test_runner` already exits; this covers a harness that returns.
     testing::exit_qemu(testing::QemuExitCode::Success)

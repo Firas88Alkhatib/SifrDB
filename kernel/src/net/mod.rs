@@ -188,6 +188,17 @@ impl<A: App + ?Sized> App for Box<A> {
     }
 }
 
+/// An app that may be absent (the Redis server when the key-value service refused to start).
+impl<A: App> App for Option<A> {
+    fn poll(&mut self, sockets: &mut SocketSet<'_>, now: Instant) -> bool {
+        self.as_mut().is_some_and(|a| a.poll(sockets, now))
+    }
+
+    fn poll_at(&self) -> Option<Instant> {
+        self.as_ref().and_then(App::poll_at)
+    }
+}
+
 /// Two apps on one stack (the echo and Redis servers): both run every time, the first first.
 impl<A: App, B: App> App for (A, B) {
     fn poll(&mut self, sockets: &mut SocketSet<'_>, now: Instant) -> bool {

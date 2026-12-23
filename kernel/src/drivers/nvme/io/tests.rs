@@ -1,4 +1,4 @@
-//! In-QEMU tests of the per-core I/O queues against QEMU's NVMe controller (xtask: 64 MiB namespace of 512-byte
+//! In-QEMU tests of the per-core I/O queues against QEMU's NVMe controller (xtask: 1 GiB namespace of 512-byte
 //! blocks, `snapshot=on`, MDTS 7, 64 queue pairs). Every test starts storage (`storage::start` on a fresh `init`) and
 //! stops it before it ends; the boot's storage was stopped by the test entry point (`snapshot_after_boot`).
 
@@ -235,7 +235,7 @@ fn nvme_every_core_writes_and_reads_back_its_range_at_once() {
     let cores = cpu_count();
     assert!(cores >= 2, "QEMU runs -smp 4: the test must cross cores");
     assert_eq!(started.queues as usize, cores);
-    assert_eq!(started.range_blocks, (64 << 20) / 512 / cores as u64 / 2048 * 2048);
+    assert_eq!(started.range_blocks, (1 << 30) / 512 / cores as u64 / 2048 * 2048);
     for r in &RESULT[..cores] {
         r.store(0, Ordering::Relaxed);
     }
@@ -333,7 +333,7 @@ fn nvme_io_outside_the_range_or_with_bad_pages_is_refused_before_submission() {
 fn nvme_lba_beyond_the_namespace_is_an_error_status() {
     start();
     let d = my_disk();
-    let nsze = (64 << 20) / 512;
+    let nsze = (1 << 30) / 512;
     block_on(async {
         let mut p = pages(1, 0x22);
         for (op, lba, blocks) in [(nvm::READ, nsze, 1), (nvm::WRITE, nsze - 1, 2), (nvm::READ, u64::MAX, 1)] {

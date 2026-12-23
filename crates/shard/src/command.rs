@@ -177,6 +177,12 @@ pub const ERR_OOM: &[u8] = b"OOM command not allowed when used memory > 'maxmemo
 pub const ERR_NOPROTO: &[u8] = b"NOPROTO unsupported protocol version";
 /// `HELLO` with a version that is not an integer.
 pub const ERR_HELLO_VERSION: &[u8] = b"ERR Protocol version is not an integer or out of range";
+/// SifrDB (no Redis equivalent): a write refused because its core's write-ahead log has no room left (it is reused
+/// only once checkpoints exist, roadmap M7). Nothing changed; reads keep working.
+pub const ERR_WAL_FULL: &[u8] = b"ERR WAL full: write refused";
+/// SifrDB: the core's write-ahead log failed an I/O; it acknowledges nothing more: every reply that core gives from
+/// then on, reads included (each may have seen a write that never became durable), is this error, until a restart.
+pub const ERR_WAL_IO: &[u8] = b"ERR WAL I/O error: not durable";
 
 /// Longest error text [`CmdError::write`] produces: `ERR unknown command '<128>', with args beginning with: ` (178
 /// bytes) plus the quoted arguments (at most 131 bytes: arguments are added while fewer than 128 bytes are there,

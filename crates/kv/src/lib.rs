@@ -18,12 +18,15 @@
 extern crate alloc;
 
 pub mod fifo;
+pub mod logged;
+pub mod redo;
 pub mod value;
 
 use alloc::boxed::Box;
 
 pub use fifo::Fifo;
 use hashbrown::HashTable;
+pub use logged::{Log, LoggedError};
 pub use value::{AllocError, Loan, Value};
 
 /// Why a command failed on the store. Nothing changed in the store.
@@ -283,6 +286,11 @@ impl Store {
     pub fn flush(&mut self) {
         self.table = HashTable::new();
         self.used = 0;
+    }
+
+    /// Every key and its value, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &Value)> {
+        self.table.iter().map(|e| (&*e.key, &e.value))
     }
 
     /// Recomputes the charge from the entries (tests: must equal [`used`](Self::used)).

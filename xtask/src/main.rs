@@ -4,6 +4,7 @@ mod bench;
 mod changes;
 mod ci;
 mod e2e;
+mod e2e_restart;
 mod e2e_tap;
 mod frames;
 mod image;
@@ -17,7 +18,7 @@ mod workspace;
 
 use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
-use qemu::{Net, QemuOptions};
+use qemu::{Net, QemuOptions, Wal};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -32,8 +33,10 @@ commands:
               is printed whole when it ends), report pass/fail per executable
   e2e         build the release image, boot it with a host port forwarded to the guest's TCP echo server (port 7),
               and test it from the host: echoes small and 1 MiB, concurrent connections, a client that closes
-              mid-stream, reconnects; logs round-trip times and throughput. With `--net tap`: the release image on
-              the host tap with a queue pair per core: connections spread over the cores, flows that change queue
+              mid-stream, reconnects; logs round-trip times and throughput; restart keeps the data (writes, SIGKILL,
+              reboot on the same private NVMe image, every acknowledged write read back). With `--net tap`: the
+              release image on the host tap with a queue pair per core: connections spread over the cores, flows
+              that change queue
   bench       build the release image, boot it with the Redis server forwarded to a free host port, fill the keys and
               run redis-benchmark over a fixed matrix (PING_MBULK, SET, GET; 1, 8, 12 clients; pipeline 1 and 16);
               writes target/bench/latest.json, prints a table, compares with bench/baseline.json (throughput -10%,
@@ -69,6 +72,9 @@ options:
                       `cargo xtask run --hostfwd 5555`, then `nc 127.0.0.1 5555` and type a line
   --redis <port>      run: forward 127.0.0.1:<port> on the host to the guest's Redis server (10.0.2.15:6379), e.g.
                       `cargo xtask run --redis 6380`, then `redis-cli -p 6380`
+  --wal on|off        run, qemu-test: the key-value service's durability (default on): `on` acknowledges a write only
+                      once its write-ahead log record is on the NVMe disk; `off` keeps no log (bench always boots with
+                      it off, like its Redis baseline without persistence)
   --filter <substr>   qemu-test, check: run only the kernel tests whose full name contains <substr> (e.g.
                       `time::tests`), without rebuilding (passed through QEMU fw_cfg). A kernel/tests/*.rs executable
                       runs only if its name (e.g. `page_fault`) contains <substr>. Fails if nothing matches.
@@ -229,6 +235,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
                 let value = args.next().ok_or_else(|| format!("`--net` needs `user` or `tap`\n\n{USAGE}"))?;
                 qemu_opts.net = Net::parse(&value)?;
             }
+            "--wal" => {
+                let value = args.next().ok_or_else(|| format!("`--wal` needs `on` or `off`\n\n{USAGE}"))?;
+                qemu_opts.wal = Wal::parse(&value)?;
+            }
             "--filter" => {
                 let value = args.next().ok_or_else(|| format!("`--filter` needs a value\n\n{USAGE}"))?;
                 qemu_test::check_filter(&value)?;
@@ -252,13 +262,13 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
             }
             (
                 Command::Run(opts, qemu_opts),
-                &["--release", "--features", "--no-x2apic", "--hostfwd", "--redis", "--net"],
+                &["--release", "--features", "--no-x2apic", "--hostfwd", "--redis", "--net", "--wal"],
             )
         }
         "test" => (Command::Test, &[]),
         "qemu-test" => (
             Command::QemuTest(opts, qemu_opts, filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)),
-            &["--release", "--features", "--timeout", "--no-x2apic", "--filter"],
+            &["--release", "--features", "--timeout", "--no-x2apic", "--filter", "--wal"],
         ),
         "check" => (Command::Check(filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout", "--filter"]),
         "ci" => (Command::Ci(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT), full), &["--timeout", "--full"]),
@@ -385,6 +395,18 @@ mod tests {
             Command::QemuTest(DEBUG, no_x2apic, None, DEFAULT_TEST_TIMEOUT)
         );
         assert_eq!(parse("ci --timeout 9").unwrap(), Command::Ci(Duration::from_secs(9), false));
+    }
+
+    #[test]
+    fn parses_the_wal_switch() {
+        let off = QemuOptions { wal: Wal::Off, ..QemuOptions::default() };
+        assert_eq!(parse("run --wal off").unwrap(), Command::Run(DEBUG, off));
+        assert_eq!(parse("run --wal on").unwrap(), Command::Run(DEBUG, QemuOptions::default()));
+        assert_eq!(parse("qemu-test --wal off").unwrap(), Command::QemuTest(DEBUG, off, None, DEFAULT_TEST_TIMEOUT));
+        assert!(parse("run --wal").unwrap_err().contains("`--wal` needs `on` or `off`"));
+        assert!(parse("run --wal maybe").unwrap_err().contains("got `maybe`"));
+        assert!(parse("bench --wal on").unwrap_err().contains("`--wal` does not apply to `bench`"));
+        assert!(parse("e2e --wal off").unwrap_err().contains("`--wal` does not apply to `e2e`"));
     }
 
     #[test]

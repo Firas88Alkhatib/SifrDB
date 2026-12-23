@@ -79,6 +79,7 @@ extern crate std;
 mod crc;
 mod format;
 mod recover;
+pub mod superblock;
 mod writer;
 
 pub use crc::Crc32c;

@@ -18,6 +18,9 @@
 //! `redis` section (this run's first), SifrDB/Redis ratios per case are printed too. `--save-baseline` writes the run
 //! to `bench/baseline.json` (an existing `redis` section is kept unless this run has its own). Not part of `ci`: too
 //! slow and too noisy for a gate.
+//!
+//! SifrDB boots with its write-ahead log off (`SIFRDB_WAL`, recorded as `params.sifrdb_wal`): Redis's default config
+//! runs without persistence, so both do the same work; durability's cost is measured apart (roadmap 6.2's notes).
 
 use std::{
     collections::BTreeMap,
@@ -78,6 +81,9 @@ const VALUE_SIZE: usize = 64;
 /// Keys (`-r`: redis-benchmark draws `key:<12-digit n>`, n < KEYSPACE). Filled before the matrix (`fill`), so GET
 /// always hits.
 const KEYSPACE: usize = 100_000;
+/// SifrDB's durability switch in the bench (roadmap 6.2): off, like the Redis baseline (default config, persistence
+/// off), so the figures compare the same work; recorded as `params.sifrdb_wal`.
+const SIFRDB_WAL: qemu::Wal = qemu::Wal::Off;
 /// A case that fails (a connection the guest refused while its sockets were still closing) is run again, this often
 /// in total.
 const ATTEMPTS: usize = 3;
@@ -311,9 +317,14 @@ pub fn run(opts: BenchOptions) -> Result<ExitCode> {
     let tagged = e2e::Tagged::with_prefix(&log, "bench:");
     let lifetime = opts.boot_timeout + MATRIX_BUDGET * opts.repeat as u32;
     let start = Instant::now();
+    println!(
+        "bench: SifrDB boots with its write-ahead log {} (writes not durable), as Redis runs with persistence off",
+        SIFRDB_WAL.name()
+    );
     let (service, addr) = match opts.net {
         Net::User => {
-            let (service, _echo_port, port) = e2e::boot(&image, opts.boot_timeout, lifetime, &tagged)?;
+            let base = QemuOptions { wal: SIFRDB_WAL, ..QemuOptions::default() };
+            let (service, _echo_port, port) = e2e::boot(&image, base, opts.boot_timeout, lifetime, &tagged)?;
             println!(
                 "bench: Redis server up after {:.1} s, forwarded from 127.0.0.1:{port}",
                 start.elapsed().as_secs_f64()
@@ -321,7 +332,7 @@ pub fn run(opts: BenchOptions) -> Result<ExitCode> {
             (service, SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
         }
         Net::Tap => {
-            let service = e2e::boot_tap(&image, opts.boot_timeout, lifetime, &tagged, None)?;
+            let service = e2e::boot_tap(&image, SIFRDB_WAL, opts.boot_timeout, lifetime, &tagged, None)?;
             let addr = tap_redis_addr();
             println!("bench: Redis server up after {:.1} s at {addr} (tap)", start.elapsed().as_secs_f64());
             (service, addr)
@@ -584,6 +595,7 @@ fn document(results: &[(Case, Outcome)], redis: Option<(&[(Case, Outcome)], &Red
             "keyspace": KEYSPACE,
             "repeat": env.repeat,
             "client_threads": CLIENT_THREADS,
+            "sifrdb_wal": SIFRDB_WAL.name(),
         },
         "sifrdb": cases_json(results),
         "redis": redis,
@@ -1107,6 +1119,8 @@ mod tests {
         assert_eq!(setup(&d).client_threads, CLIENT_THREADS);
         assert_eq!(redis_setup(&d["redis"]), setup(&d));
         assert_eq!(redis_source(&d, None).map(|(_, from)| from), Some("this run"));
+        // SifrDB ran without its write-ahead log, like Redis without persistence.
+        assert_eq!(d["params"]["sifrdb_wal"], "off");
     }
 
     #[test]

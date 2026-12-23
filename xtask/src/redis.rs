@@ -59,7 +59,7 @@ pub fn redis_cli_available() -> Result<()> {
 pub type Check<T> = std::result::Result<T, String>;
 
 /// `redis-cli -h 127.0.0.1 -p <port> --no-raw <args>`: its stdout without the final newline.
-fn cli(port: u16, args: &[&str]) -> Check<String> {
+pub fn cli(port: u16, args: &[&str]) -> Check<String> {
     let out = Command::new("redis-cli")
         .args(["-h", "127.0.0.1", "-p", &port.to_string(), "--no-raw"])
         .args(args)
@@ -74,7 +74,7 @@ fn cli(port: u16, args: &[&str]) -> Check<String> {
 }
 
 /// redis-cli with `input` on stdin and `args`; its stdout.
-fn cli_stdin(port: u16, args: &[&str], input: &[u8]) -> Check<Vec<u8>> {
+pub fn cli_stdin(port: u16, args: &[&str], input: &[u8]) -> Check<Vec<u8>> {
     let mut child = Command::new("redis-cli")
         .args(["-h", "127.0.0.1", "-p", &port.to_string()])
         .args(args)

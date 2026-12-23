@@ -42,6 +42,15 @@
 //! core waits for a credit or ring room), so commands on one key run in order; local keys run at parse time, and no
 //! other core touches them.
 //!
+//! # Durability
+//!
+//! With the write-ahead log on (`super::wal`), a reply run on this core waits in its slot until what it may have seen
+//! is durable: each slot keeps the tag `wal::tag` gave when it ran, and `retire` writes a reply only once
+//! `wal::durable` reaches it (one comparison per reply; a tag of 0, the log off or nothing written yet, never waits).
+//! The connection keeps being polled meanwhile (it has requests queued). A remote reply arrives only once its owner
+//! made it durable. A local write that finds no room in the log's batch (`kv::Busy`) is left in the socket and parsed
+//! again on a later pass, as a request that finds the arena full; a linearized one stays in its buffer.
+//!
 //! # Ending a connection
 //!
 //! QUIT and a protocol error (`-ERR Protocol error: ...`) end parsing; the socket is closed once that reply is
@@ -404,6 +413,8 @@ struct Slot {
     reply: Reply,
     /// Bytes of a streamed reply already queued.
     sent: usize,
+    /// The WAL tag of a reply run on this core: written only once it is durable (module docs, "Durability").
+    lsn: u64,
     buf_len: usize,
     buf: [u8; SLOT_BUF],
 }
@@ -417,6 +428,7 @@ impl Slot {
             close_after: false,
             reply: Reply::Buf,
             sent: 0,
+            lsn: 0,
             buf_len: 0,
             buf: [0; SLOT_BUF],
         }
@@ -471,6 +483,16 @@ impl Slot {
                 self.state = SlotState::Ready;
             }
         }
+    }
+
+    /// The reply's data never became durable (the WAL failed): `-ERR WAL I/O error` instead, its loan given back.
+    fn fail_wal(&mut self, sh: &mut Shared) {
+        if let Reply::Bulk { loan: Some((core, raw)), .. } = self.reply {
+            // Made on this core (only local replies carry a tag): released at once.
+            sh.release(core, raw);
+        }
+        self.error(super::Fail::WalIo.text());
+        self.lsn = 0;
     }
 
     /// Queues as much of the reply as fits; whether all of it is queued.
@@ -684,6 +706,10 @@ pub(crate) struct Conn {
     inflight: Box<[u16]>,
     /// HELLO's `id` (0: not assigned yet).
     id: u64,
+    /// A request was left for a later pass for want of room in the WAL (`kv::Busy`): poll again.
+    wal_wait: bool,
+    /// The last `dispatch` returned `Retry` because of the WAL (`wal_busy`), not the arena.
+    wal_busy_last: bool,
     /// No more parsing: a reply that closes the connection is queued.
     closing: bool,
     /// That reply is queued: close the socket.
@@ -715,6 +741,8 @@ impl Conn {
             fan: Fan { parts: (0..cores).map(|_| Part::Idle).collect(), open: 0, sum: 0, op: Op::DbSize, fail: None },
             inflight: vec![0; cores].into_boxed_slice(),
             id: 0,
+            wal_wait: false,
+            wal_busy_last: false,
             closing: false,
             close: false,
             dead: false,
@@ -748,6 +776,8 @@ impl Conn {
         self.lin_active = false;
         self.lent = 0;
         self.id = 0;
+        self.wal_wait = false;
+        self.wal_busy_last = false;
         self.closing = false;
         self.close = false;
         self.dead = false;
@@ -768,13 +798,14 @@ impl Conn {
             sh.next_id += 1;
             self.id = sh.next_id;
         }
+        self.wal_wait = false;
         self.progress(sh);
         let mut worked = self.retire(Some(&mut *pipe), sh);
         worked |= self.parse(pipe, sh);
         self.progress(sh);
         worked |= self.retire(Some(pipe), sh);
         sh.moved |= worked;
-        worked || self.len != 0
+        worked || self.len != 0 || self.wal_wait
     }
 
     /// A dead connection: sends nothing more (requests not sent yet are dropped), lets the sent ones finish and
@@ -828,6 +859,8 @@ impl Conn {
                 if self.fan_progress(sh, &mut blocked) {
                     let fan = &self.fan;
                     let o = match (fan.fail, fan.op) {
+                        // A core refused its part (e.g. its WAL is full): the client gets that error, though the
+                        // other cores applied theirs (atomic per core only: `wal`'s module docs, "Writes").
                         (Some(f), _) => Outcome::Err(f),
                         (None, Op::FlushAll) => Outcome::Ok,
                         (None, _) => Outcome::Int(fan.sum),
@@ -939,6 +972,13 @@ impl Conn {
             if !matches!(slot.state, SlotState::Ready) {
                 break;
             }
+            // Not before what it may have seen is durable (module docs, "Durability").
+            if slot.lsn != 0 && slot.lsn > super::wal::durable() {
+                if !super::wal::failed() {
+                    break;
+                }
+                slot.fail_wal(sh);
+            }
             let before = slot.sent;
             if let Some(p) = pipe.as_deref_mut()
                 && !self.dead
@@ -966,6 +1006,7 @@ impl Conn {
             slot.home = Home::None;
             slot.reply = Reply::Buf;
             slot.sent = 0;
+            slot.lsn = 0;
             slot.lends = false;
             slot.close_after = false;
             self.head = (self.head + 1) % DEPTH;
@@ -1088,7 +1129,15 @@ impl Conn {
                     // is not touched (it is rebuilt below only if `dispatch` did not keep the buffer).
                     let input = unsafe { slice::from_raw_parts(buf.base, buf.len) };
                     let d = self.dispatch(sh, argc, input, scratch.as_deref().unwrap_or(&[]), Some(buf), used);
-                    debug_assert!(d != Dispatch::Retry, "kv: a linearized request is always taken");
+                    if d == Dispatch::Retry {
+                        // Only a WAL-busy request (`wal_busy`; the arena never refuses a linearized one): it stays
+                        // whole in its buffer and is parsed again on a later pass.
+                        debug_assert!(self.wal_busy_last, "kv: a linearized request is always taken");
+                        self.lin = ManuallyDrop::into_inner(lin);
+                        self.lin_active = true;
+                        self.scratch = scratch;
+                        return Some(false);
+                    }
                     if d != Dispatch::TookLin {
                         let mut v = ManuallyDrop::into_inner(lin);
                         v.clear();
@@ -1261,8 +1310,8 @@ impl Conn {
         scratch_used: bool,
     ) -> Dispatch {
         sh.stats.commands += 1;
+        self.wal_busy_last = false;
         let idx = self.push_slot();
-        let (cores, me) = (sh.cores, sh.me);
         let argv = &sh.argv;
         let a = |i: usize| argv[i].get(input, scratch);
         let spec = match shard::lookup(a(0), (argc > 1).then(|| a(1)), argc) {
@@ -1362,18 +1411,14 @@ impl Conn {
             },
             Cmd::Append => Some((Op::Append, a(2), 0)),
             Cmd::Strlen => Some((Op::Strlen, NONE, 0)),
-            Cmd::DbSize => {
-                self.fan_all(cores, me, idx, Op::DbSize);
-                None
-            }
+            Cmd::DbSize => return self.fan_all(sh, idx, Op::DbSize),
             Cmd::FlushAll => {
                 let ok = argc == 1
                     || (argc == 2 && (a(1).eq_ignore_ascii_case(b"sync") || a(1).eq_ignore_ascii_case(b"async")));
                 if ok {
-                    self.fan_all(cores, me, idx, Op::FlushAll);
-                } else {
-                    slot.error(command::ERR_SYNTAX);
+                    return self.fan_all(sh, idx, Op::FlushAll);
                 }
+                slot.error(command::ERR_SYNTAX);
                 None
             }
         };
@@ -1384,7 +1429,9 @@ impl Conn {
         let owner = shard::owner(hash, sh.cores);
         if owner == sh.me {
             // Runs now, on the request's bytes where they are.
-            self.slots[idx].outcome(execute(op, Args::Key { hash, key, value, n }));
+            let Ok(outcome) = execute(op, Args::Key { hash, key, value, n }) else { return self.wal_busy(sh) };
+            self.slots[idx].outcome(outcome);
+            self.slots[idx].lsn = super::wal::tag();
             return Dispatch::Done;
         }
         let long_key = key.len() > INLINE_KEY;
@@ -1487,10 +1534,24 @@ impl Conn {
             }
         }
         if !any_remote {
-            // Only this core's keys: read here and now, from the request's bytes.
-            let local = execute(op, Args::Keys { keys: &self.keys[..n], cores: sh.cores });
+            // Only this core's keys: run here and now, from the request's bytes.
+            let Ok(local) = execute(op, Args::Keys { keys: &self.keys[..n], cores: sh.cores }) else {
+                return self.wal_busy(sh);
+            };
             self.slots[idx].outcome(local);
+            self.slots[idx].lsn = super::wal::tag();
             return Dispatch::Done;
+        }
+        // The local part runs below, after its home is taken: room in the WAL first, so it cannot be busy then.
+        if op == Op::DelMany && super::wal::on() {
+            // 0: no key here, nothing to log (and nothing to refuse).
+            let bound = super::del_many_bound(&self.keys[..n], sh.cores, sh.me);
+            match if bound == 0 { Ok(()) } else { super::wal::reserve(bound) } {
+                Ok(()) => {}
+                Err(super::wal::Room::Busy) => return self.wal_busy(sh),
+                // `execute` refuses it again below, with this error.
+                Err(super::wal::Room::Fail(_)) => {}
+            }
         }
         let records = n * size_of::<KeyRef>() + 8;
         let (mut w, home, took) = match self.place(records + bytes, records, lin, scratch_used) {
@@ -1514,7 +1575,9 @@ impl Conn {
         // SAFETY: the `n` entries were just written; from here they are only read (here and by the owners) until the
         // slot retires.
         let keys = unsafe { slice::from_raw_parts(list.cast_const(), n) };
-        let local = execute(op, Args::Keys { keys, cores: sh.cores });
+        // Room was reserved above: never busy here.
+        let local = execute(op, Args::Keys { keys, cores: sh.cores }).unwrap_or(Outcome::Err(Fail::Internal));
+        self.slots[idx].lsn = super::wal::tag();
         let msg = keys_message(op, list.cast_const(), n, sh.cores);
         self.set_home(idx, home);
         self.start_fan(idx, op, local, |c| remote.has(c), msg);
@@ -1522,13 +1585,27 @@ impl Conn {
     }
 
     /// DBSIZE / FLUSHALL: this core's part at once, every other core's by request.
-    fn fan_all(&mut self, cores: usize, me: usize, idx: usize, op: Op) {
-        let local = execute(op, Args::None);
-        if cores == 1 {
+    fn fan_all(&mut self, sh: &mut Shared, idx: usize, op: Op) -> Dispatch {
+        let Ok(local) = execute(op, Args::None) else { return self.wal_busy(sh) };
+        self.slots[idx].lsn = super::wal::tag();
+        if sh.cores == 1 {
             self.slots[idx].outcome(local);
-            return;
+            return Dispatch::Done;
         }
+        let me = sh.me;
         self.start_fan(idx, op, local, |c| c != me, bare_message(op));
+        Dispatch::Done
+    }
+
+    /// The request just taken found no room in the WAL (`kv::Busy`): its slot is given back and it is parsed again on
+    /// a later pass (module docs, "Durability").
+    fn wal_busy(&mut self, sh: &mut Shared) -> Dispatch {
+        // Its slot and its count back (`unpush_slot`): counted once, when it runs.
+        self.unpush_slot(sh);
+        self.wal_wait = true;
+        self.wal_busy_last = true;
+        super::wal::count_local_busy();
+        Dispatch::Retry
     }
 
     fn start_fan(&mut self, idx: usize, op: Op, local: Outcome, to: impl Fn(usize) -> bool, msg: Message) {

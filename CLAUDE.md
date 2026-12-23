@@ -12,8 +12,8 @@ Status: M0–M5 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA p
 virtio-net, smoltcp TCP echo, `crates/resp`, a Redis-compatible KV server on port 6379 with per-core stores and
 cross-core forwarding, checked with redis-cli in `cargo xtask e2e`, `cargo xtask bench` against a Redis guest,
 `--net tap`, multiqueue with a stack per core over tap, adaptive idle (ADR 0009), NVMe with a polled I/O
-queue pair and an LBA range per core); in M6, `crates/wal` (record format, group commit, recovery) is done; next:
-roadmap 6.2 (WAL in the kernel). Per-task details: [docs/history.md](docs/history.md).
+queue pair and an LBA range per core); in M6, `crates/wal` (record format, group commit, recovery) and a durable WAL per
+core on NVMe (replies released once durable, recovery at boot, `--wal on|off`) are done; next: roadmap 6.3 (crash tests). Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work
 
@@ -82,7 +82,8 @@ the brief); briefs to agents point to files instead of pasting them.
   features (e.g. `bitflags/std`) and the kernel fails to build. Use `-p <package>` per package.
 - Dev machine: Linux under WSL2, with `/dev/kvm` and `qemu-system-x86_64` (built with libslirp: every VM gets
   `-netdev user` for its virtio-net device; xtask checks once and fails clearly without it). Every VM also gets an
-  NVMe device (behind a PCIe root port, on a sparse image under `target/`). `--net tap` (`run`, `bench`) needs the
+  NVMe device (behind a PCIe root port, on a 1 GiB sparse image under `target/`, 256 MiB per core, opened with
+  `snapshot=on`). `--net tap` (`run`, `bench`) needs the
   host tap device `sifr0` (multi-queue, owned by the user, host 10.0.3.1/24, guest 10.0.3.2): the author creates it
   with `sudo scripts/tap-setup.sh` after every host/WSL restart; xtask fails with that hint when it is missing.
 - rust-analyzer loads the root workspace and checks one package at a time (`.vscode/settings.json`).
@@ -94,7 +95,10 @@ the brief); briefs to agents point to files instead of pasting them.
 `--features <list>` (kernel cargo features) for `build`/`run`/`qemu-test`; `--timeout <secs>` for `qemu-test`, `check`
 and `ci` (per QEMU test run, default 120); `--full` for `ci` runs loom and miri for every crate (default: only crates
 under `crates/` with uncommitted changes, or all when the toolchain, lockfile, workspace manifest or `ci` code
-changed); `--no-x2apic` for `run`/`qemu-test` hides x2APIC (tests the xAPIC path);
+changed); `--no-x2apic` for `run`/`qemu-test` hides x2APIC (tests the xAPIC path); `--wal on|off` for
+`run`/`qemu-test` is the key-value service's durability switch (fw_cfg `opt/sifrdb/wal`, default `on`: a write is
+acknowledged once its write-ahead log record is on the NVMe disk; the lib test binary runs with it off and the WAL
+tests open their own sessions);
 `--hostfwd <port>` for `run` forwards host 127.0.0.1:<port> to the guest's echo server (10.0.2.15:7; try
 `nc 127.0.0.1 <port>`); `--redis <port>` for `run` forwards it to the Redis server (10.0.2.15:6379; try
 `redis-cli -p <port>`); `--net user|tap` for `run` and `bench` (default `user`, QEMU's slirp): `tap` puts the guest on
@@ -117,8 +121,8 @@ exits 0. While iterating use `cargo xtask check` (seconds).
 | `cargo xtask test` | host unit tests: `cargo test` for every workspace member except the kernel (from `cargo metadata`) |
 | `cargo xtask check` | fast inner-loop gate: fmt check, clippy, host tests, debug QEMU tests (KVM) only |
 | `cargo xtask qemu-test` | in-QEMU kernel tests (`#[test_case]`; exit via isa-debug-exit; `--features harness-selftest-fail` must fail) |
-| `cargo xtask e2e` | `--net tap` runs the multiqueue checks instead (needs `sifr0`; connections spread over the cores, a flow that changes queue after tun's flow expiry keeps working; ci's `e2e-tap` stage, skipped with its reason when `sifr0` is missing or busy). Default: end-to-end tests: boots the debug and release images with a hostfwd port to the guest's echo server (port 7), waits for its serial marker, checks echoes from the host (small, 1 MiB byte-exact, more clients than sockets, abandoned stream), runs the real `redis-cli` (from `redis-tools`) against port 6379 for every command, error reply, pipelining and large values, and logs RTT/throughput; later crash/restart |
-| `cargo xtask bench` | boots the release image, runs `redis-benchmark` over a fixed matrix (PING_MBULK/SET/GET, 1/8/12 clients, pipeline 1/16, 64 B values, 100k keys, `redis-benchmark --threads 4`, ~4 s per case; ~80 s on KVM), writes `target/bench/latest.json`, compares with `bench/baseline.json` (throughput -10%, p99 +20% flagged, an error only with `--strict`; a case redis-benchmark fails 3 times is always an error); `--repeat <n>` keeps medians, `--save-baseline` writes the baseline; `--redis-baseline` also runs the matrix against Redis (Debian 12 `redis-server`, default config, persistence off) in a Linux guest of the same VM shape as the `redis` section, and every run with a `redis` section at hand (this run's or the baseline's) prints SifrDB/Redis ratios (the first `--redis-baseline` downloads the Debian cloud image into `target/bench/` and installs Redis, ~2 min); not part of `ci` |
+| `cargo xtask e2e` | `--net tap` runs the multiqueue checks instead (needs `sifr0`; connections spread over the cores, a flow that changes queue after tun's flow expiry keeps working; ci's `e2e-tap` stage, skipped with its reason when `sifr0` is missing or busy). Default: end-to-end tests: boots the debug and release images with a hostfwd port to the guest's echo server (port 7), waits for its serial marker, checks echoes from the host (small, 1 MiB byte-exact, more clients than sockets, abandoned stream), runs the real `redis-cli` (from `redis-tools`) against port 6379 for every command, error reply, pipelining and large values, and logs RTT/throughput; alongside, on the release image, restart keeps the data: writes on a private persistent NVMe image (fresh per run, deleted after; stale ones of dead runs swept), SIGKILL of QEMU, a reboot on the same image, every acknowledged write read back exactly |
+| `cargo xtask bench` | boots the release image with the WAL off (`params.sifrdb_wal`, like Redis with persistence off), runs `redis-benchmark` over a fixed matrix (PING_MBULK/SET/GET, 1/8/12 clients, pipeline 1/16, 64 B values, 100k keys, `redis-benchmark --threads 4`, ~4 s per case; ~80 s on KVM), writes `target/bench/latest.json`, compares with `bench/baseline.json` (throughput -10%, p99 +20% flagged, an error only with `--strict`; a case redis-benchmark fails 3 times is always an error); `--repeat <n>` keeps medians, `--save-baseline` writes the baseline; `--redis-baseline` also runs the matrix against Redis (Debian 12 `redis-server`, default config, persistence off) in a Linux guest of the same VM shape as the `redis` section, and every run with a `redis` section at hand (this run's or the baseline's) prints SifrDB/Redis ratios (the first `--redis-baseline` downloads the Debian cloud image into `target/bench/` and installs Redis, ~2 min); not part of `ci` |
 | `cargo xtask fuzz` | cargo-fuzz targets |
 | `cargo xtask ci` | the gate: fmt check, clippy `-D warnings` (one run per package), host tests, `x86_64-unknown-none` build of the no_std crates, loom and miri (Stacked + Tree Borrows, many seeds) for the changed lock-free crates (all with `--full`; a skipped stage shows as `skip` with its reason), QEMU tests (debug, `--release`, debug with `--no-x2apic`, and a filtered run whose counts must add up), harness self-test (must fail), e2e; every unfiltered run must report its test counts with 0 filtered out; independent stages run in parallel (loom/miri alongside, then a pool of QEMU runs; ~20 s warm); every stage runs, then a summary table with wall time; exit 1 if any failed |
 

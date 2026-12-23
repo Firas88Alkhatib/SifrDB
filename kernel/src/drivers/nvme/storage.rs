@@ -20,7 +20,7 @@
 //! (`LIVE_INSTANCE`), and its memory is never freed.
 
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use nvme_core::io::{LbaRange, max_blocks};
 use spin::Mutex;
@@ -55,6 +55,15 @@ enum State {
 static STORAGE: Mutex<State> = Mutex::new(State::Idle);
 /// The next storage instance (never 0: `LIVE_INSTANCE` 0 means none).
 static NEXT_INSTANCE: AtomicU32 = AtomicU32::new(1);
+
+/// Whether the running controller reports a volatile write cache (Identify Controller VWC bit 0): a completed write is
+/// durable only after a Flush. Set by `start` before any queue is installed.
+static VOLATILE_CACHE: AtomicBool = AtomicBool::new(true);
+
+/// Whether writes need a Flush to be durable (module docs, `VOLATILE_CACHE`); `true` when unknown (no storage).
+pub fn volatile_cache() -> bool {
+    VOLATILE_CACHE.load(Ordering::Relaxed)
+}
 
 /// Most cores that get a queue pair: `installed` is a 64-bit mask (QEMU's default is 64 pairs too).
 pub const MAX_QUEUE_PAIRS: usize = 64;
@@ -101,7 +110,9 @@ fn start_unlocked(mut controller: Controller) -> Result<(Started, Storage), Nvme
     let Some(first) = LbaRange::of(ns.nsze, ns.lbads, pairs, 0) else {
         return Err(NvmeError::Config("namespace smaller than 1 MiB per core"));
     };
+    VOLATILE_CACHE.store(controller.identity().vwc & 1 != 0, Ordering::Relaxed);
     let instance = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
+    // Every core gets its queue after this through `run_on`, whose call handshake orders this store before its reads.
     io::LIVE_INSTANCE.store(instance, Ordering::Release);
     let mut installed = 0u64;
     for core in 0..pairs {

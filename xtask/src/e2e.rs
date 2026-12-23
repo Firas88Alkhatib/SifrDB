@@ -13,6 +13,9 @@
 //! 7. the Redis server on port 6379 (a second forwarded port) with the real `redis-cli` and a raw client
 //!    (`crate::redis`: every command and its errors, pipelining across cores, large values, protocol errors, figures).
 //!
+//! Alongside, on the release image: the restart check (`crate::e2e_restart`: writes, SIGKILL, reboot on the same
+//! disk, every acknowledged write read back). Every boot runs with the write-ahead log on (the kernel's default).
+//!
 //! A connection the server could not take (all sockets busy: slirp accepts on the host, then the guest resets it) is
 //! retried until a deadline; one that got any echo back is never retried. Then the guest's own report (printed once
 //! it is idle) gives its time per pass with input, the guest's share of a round trip. QEMU is stopped at the end, on
@@ -30,7 +33,7 @@ use std::{
 };
 
 use crate::{
-    BuildOptions, Profile, Result, image,
+    BuildOptions, Profile, Result, e2e_restart, image,
     output::Log,
     qemu::{self, QemuOptions, Service, Wait},
     redis::{self, RedisNumbers},
@@ -117,11 +120,29 @@ pub fn run(boot_timeout: Duration, log: &Log) -> Result<Vec<(Profile, Numbers)>>
     run_images(&images, boot_timeout, log)
 }
 
-/// `run_image` for every image at once (each its own VM and host port); the numbers in the order given, or every
-/// failure.
+/// The restart check's outcome, as its thread hands it back.
+type RestartResult = std::result::Result<e2e_restart::RestartNumbers, String>;
+
+/// `run_image` for every image at once (each its own VM and host port), and alongside them the restart check
+/// (`e2e_restart`) on the release image; the numbers in the order given, or every failure.
 pub fn run_images(images: &[(Profile, PathBuf)], boot_timeout: Duration, log: &Log) -> Result<Vec<(Profile, Numbers)>> {
     redis::redis_cli_available()?;
-    let results: Vec<(Profile, Result<Numbers>)> = thread::scope(|s| {
+    let (results, restart): (Vec<(Profile, Result<Numbers>)>, Option<RestartResult>) = thread::scope(|s| {
+        let restart = images.iter().find(|(p, _)| *p == Profile::Release).map(|(_, image)| {
+            let log = Tagged::new(log, "restart");
+            s.spawn(move || {
+                let n = e2e_restart::run(image, boot_timeout, &log).map_err(|e| e.to_string())?;
+                log.line(&format!(
+                    "e2e: ok: {} keys read back after SIGKILL and reboot; {} records replayed on {} cores; reboot to \
+                     marker {:.1} s",
+                    n.keys,
+                    n.replayed,
+                    n.cores,
+                    secs(n.reboot)
+                ));
+                Ok(n)
+            })
+        });
         let runs: Vec<_> = images
             .iter()
             .map(|(profile, image)| {
@@ -129,17 +150,22 @@ pub fn run_images(images: &[(Profile, PathBuf)], boot_timeout: Duration, log: &L
                 (*profile, s.spawn(move || run_image(image, boot_timeout, &log).map_err(|e| e.to_string())))
             })
             .collect();
-        runs.into_iter()
+        let results = runs
+            .into_iter()
             .map(|(profile, run)| {
                 let result = run.join().unwrap_or_else(|_| Err("the run panicked".to_owned()));
                 (profile, result.map_err(Into::into))
             })
-            .collect()
+            .collect();
+        (results, restart.map(|r| r.join().unwrap_or_else(|_| Err("the restart check panicked".to_owned()))))
     });
-    let failures: Vec<String> = results
+    let mut failures: Vec<String> = results
         .iter()
         .filter_map(|(profile, r)| r.as_ref().err().map(|e| format!("{}: {e}", profile_name(*profile))))
         .collect();
+    if let Some(Err(e)) = restart {
+        failures.push(e);
+    }
     if !failures.is_empty() {
         return Err(failures.join("; ").into());
     }
@@ -196,7 +222,8 @@ pub fn summary(n: &Numbers) -> String {
 /// Boots `image` and runs the checks; QEMU's output goes to `log` if anything failed.
 pub fn run_image(image: &Path, boot_timeout: Duration, log: &Tagged) -> Result<Numbers> {
     let start = Instant::now();
-    let (mut service, port, redis_port) = boot(image, boot_timeout, boot_timeout + CHECKS_BUDGET, log)?;
+    let (mut service, port, redis_port) =
+        boot(image, QemuOptions::default(), boot_timeout, boot_timeout + CHECKS_BUDGET, log)?;
     log.line(&format!(
         "e2e: echo server up after {:.1} s, forwarded from 127.0.0.1:{port} (Redis from 127.0.0.1:{redis_port})",
         secs(start.elapsed())
@@ -241,10 +268,17 @@ fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
 }
 
-/// Boots QEMU with two free host ports forwarded (to the echo server and to the Redis server), until the marker
-/// appears (both servers listen by then); retries with other ports if QEMU could not bind the ones picked. QEMU's
-/// `timeout` ends it after `lifetime` at the latest. Returns the service, the echo port and the Redis port.
-pub fn boot(image: &Path, boot_timeout: Duration, lifetime: Duration, log: &Tagged) -> Result<(Service, u16, u16)> {
+/// Boots QEMU (`base`: its options apart from the forwards) with two free host ports forwarded (to the echo server and
+/// to the Redis server), until the marker appears (both servers listen by then); retries with other ports if QEMU
+/// could not bind the ones picked. QEMU's `timeout` ends it after `lifetime` at the latest. Returns the service, the
+/// echo port and the Redis port.
+pub fn boot(
+    image: &Path,
+    base: QemuOptions,
+    boot_timeout: Duration,
+    lifetime: Duration,
+    log: &Tagged,
+) -> Result<(Service, u16, u16)> {
     for attempt in 1..=PORT_ATTEMPTS {
         let port = free_port()?;
         let redis_port = loop {
@@ -253,7 +287,7 @@ pub fn boot(image: &Path, boot_timeout: Duration, lifetime: Duration, log: &Tagg
                 break p;
             }
         };
-        let opts = QemuOptions { hostfwd: Some(port), redis_fwd: Some(redis_port), ..QemuOptions::default() };
+        let opts = QemuOptions { hostfwd: Some(port), redis_fwd: Some(redis_port), ..base };
         let mut service = qemu::spawn_service(image, opts, lifetime)?;
         match service.wait_for(MARKER, boot_timeout) {
             Wait::Found => return Ok((service, port, redis_port)),
@@ -284,15 +318,16 @@ pub fn boot(image: &Path, boot_timeout: Duration, lifetime: Duration, log: &Tagg
 /// `TAP_BOOT_ATTEMPTS` times, each logged.
 ///
 /// `lease`: the tap lease the caller already holds (claimed here if `None`); the retries keep it, so no other run can
-/// take the tap between them.
+/// take the tap between them. `wal`: the durability switch.
 pub fn boot_tap(
     image: &Path,
+    wal: qemu::Wal,
     boot_timeout: Duration,
     lifetime: Duration,
     log: &Tagged,
     mut lease: Option<qemu::TapLease>,
 ) -> Result<Service> {
-    let opts = QemuOptions { net: qemu::Net::Tap, ..QemuOptions::default() };
+    let opts = QemuOptions { net: qemu::Net::Tap, wal, ..QemuOptions::default() };
     let marker = marker(opts.net.guest_ip());
     for attempt in 1..=TAP_BOOT_ATTEMPTS {
         let mut service = qemu::spawn_service_leased(image, opts, lifetime, lease.take())?;

@@ -273,10 +273,13 @@ pub fn serve_forever() -> StackError {
         Err(e) => return e,
     };
     let [a, b, c, d] = served.served.stack.config().ip;
+    let kv = served.served.app.1.is_some();
     if let Err(refused) = reactor::set_device_poll(reactor::DeviceSlot::Net, served) {
         return StackError::Reactor(refused.error);
     }
-    s_println!("kv: listening on {a}.{b}.{c}.{d}:{KV_PORT}");
+    if kv {
+        s_println!("kv: listening on {a}.{b}.{c}.{d}:{KV_PORT}");
+    }
     // The marker `cargo xtask e2e` waits for.
     s_println!("echo: listening on {a}.{b}.{c}.{d}:{ECHO_PORT}");
     // Never completes: this core's loop polls the stack from now on, below this frame.
@@ -293,18 +296,24 @@ fn start() -> Result<Box<Reported>, StackError> {
         Some(c) => (c, "from fw_cfg"),
         None => (NetConfig::SLIRP, "slirp default"),
     };
-    if let Err(e) = kv::init() {
-        error!("{e}");
-        return Err(StackError::NoMemory);
-    }
+    // Before anything is served: the stores, and with the WAL on every core's log recovered into them. Refused (a disk
+    // it must not touch, no storage): the echo server still runs, the Redis server does not (no write would be
+    // durable).
+    let kv = match kv::init() {
+        Ok(()) => true,
+        Err(e) => {
+            s_println!("[ERROR] kv: not serving: {e}");
+            false
+        }
+    };
     let wanted = cpu_count().clamp(1, usize::from(MAX_PAIRS)) as u16;
     let mut net = virtio_net::init_multi(wanted).map_err(StackError::Device)?;
     let mac = net.mac();
     let pairs = net.pairs();
     // Pair `i` serves core `i` (`Stack::with_pair` checks it): the APs' stacks first (function docs).
-    start_aps(&mut net, mac, config, pairs)?;
+    start_aps(&mut net, mac, config, pairs, kv)?;
     let mut stack = Stack::new(net, config)?;
-    let mut apps = apps(&mut stack)?;
+    let mut apps = apps(&mut stack, kv)?;
     match announce(&mut stack, &mut apps) {
         Ok(gateway) => {
             info!(
@@ -346,6 +355,8 @@ struct ApStart {
     mac: [u8; 6],
     config: NetConfig,
     cores: usize,
+    /// Whether the Redis server runs (`kv::init` succeeded).
+    kv: bool,
 }
 
 /// Starts `job`'s stack and servers on core `core` (a control call; it then serves from its reactor loop). On failure
@@ -424,7 +435,7 @@ fn start_here(pair: QueuePair, job: &mut ApStart) -> Result<(), StackError> {
             return Err(refused.error);
         }
     };
-    let apps = apps(&mut stack)?;
+    let apps = apps(&mut stack, job.kv)?;
     let served = Box::new(Reported::new(Served { stack, app: apps }));
     reactor::set_device_poll(reactor::DeviceSlot::Net, served).map_err(|refused| StackError::Reactor(refused.error))
 }
@@ -433,10 +444,16 @@ fn start_here(pair: QueuePair, job: &mut ApStart) -> Result<(), StackError> {
 /// `serve_on`'s temporaries take stack only while it runs). On failure the cores already serving are stopped and a
 /// refused pair goes back into `net`.
 #[inline(never)]
-fn start_aps(net: &mut virtio_net::VirtioNet, mac: [u8; 6], config: NetConfig, pairs: u16) -> Result<(), StackError> {
+fn start_aps(
+    net: &mut virtio_net::VirtioNet,
+    mac: [u8; 6],
+    config: NetConfig,
+    pairs: u16,
+    kv: bool,
+) -> Result<(), StackError> {
     for core in 1..pairs {
         let Some(pair) = net.take_pair(core) else { unreachable!("net: active pair {core} is out already") };
-        let job = ApStart { pair: Some(pair), mac, config, cores: usize::from(pairs) };
+        let job = ApStart { pair: Some(pair), mac, config, cores: usize::from(pairs), kv };
         if let Err((e, back)) = serve_on(usize::from(core), job) {
             // A pair the core handed back goes into the device again (freed with it on return). The cores already
             // serving stop (their stacks are dropped there, their pairs leak: `with_pair`), so none keeps polling a
@@ -451,11 +468,12 @@ fn start_aps(net: &mut virtio_net::VirtioNet, mac: [u8; 6], config: NetConfig, p
     Ok(())
 }
 
-/// The echo and Redis servers on `stack`, on the heap (own frame: their setup's temporaries are released here).
+/// The echo and (if `kv`) Redis servers on `stack`, on the heap (own frame: their setup's temporaries are released
+/// here).
 #[inline(never)]
-fn apps(stack: &mut Stack) -> Result<Box<(Echo, KvServer)>, StackError> {
+fn apps(stack: &mut Stack, kv: bool) -> Result<Box<(Echo, Option<KvServer>)>, StackError> {
     let echo = Echo::new(stack)?;
-    let server = KvServer::new(stack)?;
+    let server = if kv { Some(KvServer::new(stack)?) } else { None };
     Ok(Box::new((echo, server)))
 }
 
@@ -473,12 +491,12 @@ struct Report {
 
 /// The echo and Redis servers as a core's device poll, with the `Report`.
 struct Reported {
-    served: Served<Box<(Echo, KvServer)>>,
+    served: Served<Box<(Echo, Option<KvServer>)>>,
     report: Report,
 }
 
 impl Reported {
-    fn new(served: Served<Box<(Echo, KvServer)>>) -> Reported {
+    fn new(served: Served<Box<(Echo, Option<KvServer>)>>) -> Reported {
         Reported { served, report: Report { pending: false, last_work: time::now() } }
     }
 }
@@ -522,10 +540,10 @@ impl DevicePoll for Reported {
 pub const NET_REPORT: &str = "net: core ";
 
 #[cold]
-fn print_report(served: &mut Served<Box<(Echo, KvServer)>>) {
+fn print_report(served: &mut Served<Box<(Echo, Option<KvServer>)>>) {
     let s = served.stack.stats();
     let e = served.app.0.stats();
-    let k = served.app.1.stats();
+    let k = served.app.1.as_ref().map(KvServer::stats).unwrap_or_default();
     let p = served.stack.device().stats();
     let me = get_cpu_id();
     let f = forward::stats(me);
