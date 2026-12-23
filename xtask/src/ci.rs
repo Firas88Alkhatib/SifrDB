@@ -45,8 +45,9 @@ const CONCURRENT_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool"];
 
 /// Host crates run under miri (`miri_runs`): the loom crates, plus `virtio-core`, whose split queue shares raw memory
 /// with a device (simulated by a second thread in its `tests/stress.rs`; no loom model), and `kv`, whose values are
-/// raw reference-counted allocations lent across cores. Each has a `tests/stress.rs`.
-const MIRI_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool", "virtio-core", "kv"];
+/// raw reference-counted allocations lent across cores, and `memtable`, whose skiplist lives in a raw-pointer arena.
+/// Each has a `tests/stress.rs`.
+const MIRI_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool", "virtio-core", "kv", "memtable"];
 
 /// `no_std` crates the kernel uses (or will): built for the kernel's target, so a `std` use fails CI before the kernel
 /// depends on them.
@@ -64,6 +65,7 @@ const NO_STD_CRATES: &[&str] = &[
     "steer",
     "nvme-core",
     "wal",
+    "memtable",
 ];
 
 /// The kernel's target triple.
@@ -1074,6 +1076,8 @@ mod tests {
         assert!(NO_STD_CRATES.contains(&"netcfg") && !MIRI_CRATES.contains(&"netcfg"));
         // `wal`'s only `unsafe` is the SSE4.2 CRC call (no memory, no sharing): not in the miri stage.
         assert!(NO_STD_CRATES.contains(&"wal") && !MIRI_CRATES.contains(&"wal"));
+        // `memtable` (roadmap 7.1): skiplist nodes and values in an arena reached through raw pointers.
+        assert!(NO_STD_CRATES.contains(&"memtable") && MIRI_CRATES.contains(&"memtable"));
     }
 
     #[test]

@@ -124,3 +124,5 @@ these issues are fixed before review instead of after it. Add an item when a rev
 - A fault-injection or randomized test counts where each fault actually landed (its phase), tells apart phases that
   print the same, anchors on the event itself rather than a log line printed earlier, and asserts that long runs
   covered every phase instead of only logging it.
+- A capacity error the caller handles by rotating (freeze, start a new instance) never fires for a request that can't
+  fit even an empty instance: that gets its own error, or the caller loops forever.

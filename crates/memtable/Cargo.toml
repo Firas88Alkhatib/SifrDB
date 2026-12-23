@@ -1,0 +1,15 @@
+[package]
+name = "memtable"
+description = "SifrDB's memtable: an ordered skiplist per core in a bump arena of chunks, with tombstones and LSNs"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+# The ignored benchmark (`tests/bench.rs`) compares with the hash table `crates/kv` uses (same version and features).
+hashbrown = { version = "0.17", default-features = false }

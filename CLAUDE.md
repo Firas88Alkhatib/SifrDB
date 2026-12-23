@@ -8,13 +8,13 @@ Phase 1 is a Redis-compatible key-value store; Phase 2 is relational SQL. Archit
 [docs/architecture.md](docs/architecture.md).
 Decisions: [docs/decisions/](docs/decisions/). Progress and next task: [docs/roadmap.md](docs/roadmap.md).
 
-Status: M0–M6 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA pools, polled
-virtio-net, smoltcp TCP echo, `crates/resp`, a Redis-compatible KV server on port 6379 with per-core stores and
-cross-core forwarding, checked with redis-cli in `cargo xtask e2e`, `cargo xtask bench` against a Redis guest,
-`--net tap`, multiqueue with a stack per core over tap, adaptive idle (ADR 0009), NVMe with a polled I/O
-queue pair and an LBA range per core); M6: `crates/wal` (record format, group commit, recovery), a durable WAL per core on
-NVMe (replies released once durable, recovery at boot, `--wal on|off`) and an E2E crash loop; next: roadmap 7.1
-(memtable). Per-task details: [docs/history.md](docs/history.md).
+Status: M0–M6 are done (boot, SMP, per-core reactor and ring mesh, PCIe, DMA pools, polled virtio-net, smoltcp TCP
+echo, `crates/resp`, a Redis-compatible KV server on port 6379 with per-core stores and cross-core forwarding, checked
+with redis-cli in `cargo xtask e2e`, `cargo xtask bench` against a Redis guest, `--net tap`, multiqueue with a stack
+per core over tap, adaptive idle (ADR 0009), NVMe with a polled I/O queue pair and an LBA range per core; M6:
+`crates/wal` (record format, group commit, recovery), a durable WAL per core on NVMe (replies released once durable,
+recovery at boot, `--wal on|off`) and an E2E crash loop); in M7, `crates/memtable` (7.1) is done; next: roadmap 7.1b
+(kernel heap per core). Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work
 
@@ -73,7 +73,8 @@ the brief); briefs to agents point to files instead of pasting them.
   `<address>/<prefix> <gateway>` parsing and checks) and `steer` (frame classification, the symmetric TCP/IPv4 flow
   hash and its owner core for multiqueue steering, the forwarded-frame queue) and `nvme` (package `nvme-core`: NVMe
   registers, controller enable/disable/shutdown sequences, commands, completions, ring indices, Identify parsing) and
-  `wal` (the write-ahead log: sector format with CRC32C and LSNs, group commit writer, torn-tail-aware recovery);
+  `wal` (the write-ahead log: sector format with CRC32C and LSNs, group commit writer, torn-tail-aware recovery) and
+  `memtable` (the per-core ordered skiplist of the LSM engine in a bump arena of chunks, tombstones and LSNs);
   loom models under `--cfg loom`). The kernel is a library
   (`kernel/src/lib.rs`, crate `sifrdb_kernel`: all modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
   (`kernel/src/main.rs`). Kernel tests: `#[test_case]` unit tests inside the module they test (run by the lib's test
@@ -153,7 +154,7 @@ exits 0. While iterating use `cargo xtask check` (seconds).
 
 ## Still open
 
-- Allocator details: whether to replace the pinned `buddy-slab-allocator` with per-core arenas (deferred to 7.1;
-  includes padding the PerCpuSlab locks).
+- Allocator details: whether to replace the pinned `buddy-slab-allocator` with per-core arenas (roadmap 7.1b;
+  includes padding the PerCpuSlab locks and values above ~8 MiB).
 - Exact on-disk layout inside a core's LBA range (WAL, SSTables, block size), decided in M6–M7 (the per-core equal
   1 MiB-aligned ranges are recorded in docs/history.md 5.2).

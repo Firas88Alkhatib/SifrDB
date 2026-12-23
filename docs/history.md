@@ -1121,3 +1121,40 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     loss that tears or drops unflushed writes is covered only by the kernel tests' torn batches (a host-side
     "drop unflushed writes" mode, e.g. a QEMU block filter, is a follow-up); the host cannot check that one
     multi-key DEL's keys on the same core went together; TCG not run.
+
+## M7 LSM engine
+
+### 7.1 Memtable
+
+- [x] **7.1 Memtable**: ordered skiplist per core, allocated from an arena. Tests: host unit, proptest against
+  `BTreeMap`.
+  - Author's decisions (2026-12-23): 7.1 is the host crate only; it goes into the kernel in 7.3 (with flush,
+    manifest and recovery). Replacing the kernel heap allocator is a separate task, roadmap 7.1b.
+  - Done: a new no_std crate `memtable` (`crates/memtable/src/lib.rs`; no dependencies). A skiplist per core,
+    single writer (no locks, no atomics), nodes in a bump arena of fixed chunks from an `unsafe trait ChunkSource`
+    (with `footprint`, so the cap counts the allocator's rounding; `Global` on the host, the kernel's own in 7.3);
+    entries over a quarter chunk in their own blocks; everything freed on drop. One entry per key: value or
+    tombstone, plus the newest LSN (a lower LSN on overwrite is a debug assertion). A value that fits its old slot is
+    overwritten in place; `garbage` counts overwritten bytes and unused slot tails. API: `insert`, `delete`, `get`
+    (`Lookup::{Value, Deleted}`), ordered `iter`, `range`/`seek`, `len`, `bytes_used`, `garbage`, `freeze` →
+    `Frozen` (read-only, for the flush). Errors: `Full` (freeze and start a new memtable), `NeverFits` (the write
+    exceeds the cap even alone: don't retry), `OutOfMemory`, `TooLarge`; a refused write changes nothing (also not
+    the height RNG). Lookups and iterators borrow the memtable, so safe code can't hold one across a write
+    (`compile_fail` doctests).
+  - Design deviations: heights p = 1/2, at most 24 levels (head 384 B, ~2 links per node); every link carries the
+    next key's first 8 bytes, so a search step that doesn't advance never touches the next node, and a lookup whose
+    level-0 prefix differs answers "absent" without opening it (1M-key gets 1.57 → 1.04 µs, ~10 B more per entry).
+  - Tests: 20 unit tests, 2 proptests against a `BTreeMap` model (generous and tight caps, chunk sizes 256/264/520/
+    4096, a power-of-two-rounding source; `NeverFits` and `Full` checked against a fresh memtable), a
+    freeze-at-every-`Full` stress test, 2 `compile_fail` doctests; miri under Stacked and Tree Borrows (in ci's miri
+    list). 4 mutation checks caught. One review (no blockers; the unsafe code checked sound), one fix round
+    (`NeverFits` instead of an endless `Full`, lookups without the extra node visit, RNG untouched on refusal).
+  - Measured (host, release, 16 B keys, 64 B values, random order; `cargo test -p memtable --release --test bench --
+    --ignored --nocapture`): 100k keys insert ~280–300 ns, get ~270–330 ns (BTreeMap ~250–315); 1M keys insert
+    0.9–1.0 µs, get 1.04–1.23 µs, with 50 % absent keys the same (BTreeMap 0.8–0.95 µs); hashbrown 13–29 ns per get.
+    145 B per entry for 80 B of data; iteration ~0.5 GB/s at 1M (BTreeMap 3.4 GB/s: nodes sit in insertion order).
+  - Notes for 7.3: GET should keep a hash index next to the memtable (hashbrown is ~35× faster for point lookups
+    than any ordered structure); values are overwritten in place, so they can't be lent across cores like
+    `crates/kv`'s refcounted values: GET copies into the reply, or overwrites stop being in place; an
+    InlineSkipList-style node layout (tower at negative offsets, header + key + value contiguous, as in RocksDB)
+    would put the level-0 step and the key compare on one cache line and speed up iteration.
