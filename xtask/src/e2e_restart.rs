@@ -10,14 +10,13 @@ use std::{
     collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr},
     path::Path,
-    sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 
 use crate::{
     Result,
     e2e::{self, Tagged, pseudo_random},
-    qemu::{self, NvmeDisk, QemuOptions, contains},
+    qemu::{self, PersistentImage, QemuOptions, contains},
     redis::{Check, cli, cli_stdin, connect, exchange, resp},
 };
 
@@ -49,22 +48,10 @@ pub struct RestartNumbers {
 /// The expected state: each key's value, or `None` for a key that must be absent.
 type Model = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
-/// This process's persistent image, deleted on drop.
-struct Image(u32);
-
-impl Drop for Image {
-    fn drop(&mut self) {
-        qemu::remove_persistent_nvme_image(self.0);
-    }
-}
-
 /// Runs the check (module docs) on `image` (the release kernel).
 pub fn run(image: &Path, boot_timeout: Duration, log: &Tagged) -> Result<RestartNumbers> {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    qemu::create_persistent_nvme_image(n)?;
-    let _image = Image(n);
-    let base = QemuOptions { disk: NvmeDisk::Persistent(n), ..QemuOptions::default() };
+    let disk = PersistentImage::create()?;
+    let base = QemuOptions { disk: disk.disk(), ..QemuOptions::default() };
     let lifetime = boot_timeout + BUDGET;
 
     let (first, _, port) = e2e::boot(image, base, boot_timeout, lifetime, log)?;

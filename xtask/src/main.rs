@@ -4,6 +4,7 @@ mod bench;
 mod changes;
 mod ci;
 mod e2e;
+mod e2e_crash;
 mod e2e_restart;
 mod e2e_tap;
 mod frames;
@@ -34,7 +35,9 @@ commands:
   e2e         build the release image, boot it with a host port forwarded to the guest's TCP echo server (port 7),
               and test it from the host: echoes small and 1 MiB, concurrent connections, a client that closes
               mid-stream, reconnects; logs round-trip times and throughput; restart keeps the data (writes, SIGKILL,
-              reboot on the same private NVMe image, every acknowledged write read back). With `--net tap`: the
+              reboot on the same private NVMe image, every acknowledged write read back); the crash loop (SIGKILL
+              while 4 clients write, boots killed during format or recovery, reboot, nothing acknowledged lost;
+              3 iterations, seed printed). With `--net tap`: the
               release image on the host tap with a queue pair per core: connections spread over the cores, flows
               that change queue
   bench       build the release image, boot it with the Redis server forwarded to a free host port, fill the keys and
@@ -61,6 +64,11 @@ options:
   --redis-baseline    bench: also run the matrix against Redis (Debian 12's redis-server) in a Linux guest of the
                       same VM shape, as the `redis` section; the first run downloads the Debian cloud image (~350 MB)
                       into target/bench/ and installs Redis in it (~2 min)
+  --crash-iterations <n>
+                      e2e: run only the crash loop, n iterations (1-10000; about 6 s each on KVM), on the release
+                      image
+  --seed <u64>        e2e: the crash loop's seed (printed by every run; with the same --crash-iterations it replays
+                      the same plan and commands)
   --no-x2apic         run, qemu-test: hide x2APIC from the guest CPU (the kernel then uses xAPIC MMIO)
   --full              ci: run loom and miri for every crate (default: only for the crates under crates/ with
                       uncommitted changes, or all when the toolchain, lockfile, workspace manifest or ci code changed)
@@ -101,6 +109,13 @@ pub struct BuildOptions {
     pub features: Option<String>,
 }
 
+/// `e2e`'s crash loop options.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct E2eCrash {
+    iterations: Option<usize>,
+    seed: Option<u64>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Build(BuildOptions),
@@ -108,7 +123,9 @@ enum Command {
     Test,
     QemuTest(BuildOptions, QemuOptions, Option<String>, Duration),
     Check(Option<String>, Duration),
-    E2e(Duration, Net),
+    /// The boot timeout, the network, the crash loop (`iterations`: only the loop, that many times; else the default
+    /// inside the full run).
+    E2e(Duration, Net, E2eCrash),
     Bench(bench::BenchOptions),
     Ci(Duration, bool),
     Help,
@@ -146,13 +163,20 @@ fn execute(command: Command) -> Result<ExitCode> {
             let workers = sched::vm_slots(sched::jobs()?, 0);
             Ok(exit_code(qemu_test::run(&opts, qemu_opts, filter.as_deref(), timeout, workers)?.passed()))
         }
-        Command::E2e(timeout, Net::Tap) => {
+        Command::E2e(timeout, Net::Tap, _) => {
             let n = e2e_tap::run(timeout, &output::Log::Terminal)?;
             println!("e2e (tap): ok: {}", e2e_tap::summary(&n));
             Ok(ExitCode::SUCCESS)
         }
-        Command::E2e(timeout, Net::User) => {
-            for (profile, n) in e2e::run(timeout, &output::Log::Terminal)? {
+        Command::E2e(timeout, Net::User, E2eCrash { iterations: Some(iterations), seed }) => {
+            let opts = e2e_crash::CrashOptions { iterations, seed };
+            let n = e2e_crash::run_standalone(timeout, opts, &output::Log::Terminal)?;
+            println!("e2e (crash): ok: {}", e2e_crash::summary(&n));
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::E2e(timeout, Net::User, E2eCrash { iterations: None, seed }) => {
+            let crash = e2e_crash::CrashOptions { seed, ..e2e_crash::CrashOptions::default() };
+            for (profile, n) in e2e::run(timeout, crash, &output::Log::Terminal)? {
                 println!("e2e ({}): ok: {}", e2e::profile_name(profile), e2e::summary(&n));
             }
             Ok(ExitCode::SUCCESS)
@@ -184,6 +208,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
     let mut strict = false;
     let mut save_baseline = false;
     let mut redis_baseline = false;
+    let mut crash = E2eCrash::default();
     let mut given = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -239,6 +264,23 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
                 let value = args.next().ok_or_else(|| format!("`--wal` needs `on` or `off`\n\n{USAGE}"))?;
                 qemu_opts.wal = Wal::parse(&value)?;
             }
+            "--crash-iterations" => {
+                let value = args.next().ok_or_else(|| format!("`--crash-iterations` needs a value\n\n{USAGE}"))?;
+                let max = e2e_crash::MAX_ITERATIONS;
+                crash.iterations = Some(
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=max).contains(n))
+                        .ok_or_else(|| format!("`--crash-iterations` needs a number 1-{max}, got `{value}`"))?,
+                );
+            }
+            "--seed" => {
+                let value = args.next().ok_or_else(|| format!("`--seed` needs a value\n\n{USAGE}"))?;
+                crash.seed = Some(
+                    value.parse().map_err(|_| format!("`--seed` needs an unsigned 64-bit number, got `{value}`"))?,
+                );
+            }
             "--filter" => {
                 let value = args.next().ok_or_else(|| format!("`--filter` needs a value\n\n{USAGE}"))?;
                 qemu_test::check_filter(&value)?;
@@ -272,7 +314,17 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
         ),
         "check" => (Command::Check(filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout", "--filter"]),
         "ci" => (Command::Ci(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT), full), &["--timeout", "--full"]),
-        "e2e" => (Command::E2e(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT), qemu_opts.net), &["--timeout", "--net"]),
+        "e2e" => {
+            if qemu_opts.net == Net::Tap && crash != E2eCrash::default() {
+                return Err("`--crash-iterations` and `--seed` are for the crash loop, which runs on the user network"
+                    .to_owned()
+                    .into());
+            }
+            (
+                Command::E2e(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT), qemu_opts.net, crash),
+                &["--timeout", "--net", "--crash-iterations", "--seed"],
+            )
+        }
         "bench" => (
             Command::Bench(bench::BenchOptions {
                 boot_timeout: timeout.unwrap_or(DEFAULT_TEST_TIMEOUT),
@@ -328,9 +380,10 @@ mod tests {
         assert_eq!(parse("ci").unwrap(), Command::Ci(DEFAULT_TEST_TIMEOUT, false));
         assert_eq!(parse("ci --full").unwrap(), Command::Ci(DEFAULT_TEST_TIMEOUT, true));
         assert!(parse("check --full").unwrap_err().contains("`--full` does not apply to `check`"));
-        assert_eq!(parse("e2e").unwrap(), Command::E2e(DEFAULT_TEST_TIMEOUT, Net::User));
-        assert_eq!(parse("e2e --timeout 30").unwrap(), Command::E2e(Duration::from_secs(30), Net::User));
-        assert_eq!(parse("e2e --net tap").unwrap(), Command::E2e(DEFAULT_TEST_TIMEOUT, Net::Tap));
+        let no_crash = E2eCrash::default();
+        assert_eq!(parse("e2e").unwrap(), Command::E2e(DEFAULT_TEST_TIMEOUT, Net::User, no_crash));
+        assert_eq!(parse("e2e --timeout 30").unwrap(), Command::E2e(Duration::from_secs(30), Net::User, no_crash));
+        assert_eq!(parse("e2e --net tap").unwrap(), Command::E2e(DEFAULT_TEST_TIMEOUT, Net::Tap, no_crash));
         assert!(parse("e2e --release").unwrap_err().contains("`--release` does not apply to `e2e`"));
         assert_eq!(parse("--help").unwrap(), Command::Help);
         let bench = bench::BenchOptions {
@@ -407,6 +460,22 @@ mod tests {
         assert!(parse("run --wal maybe").unwrap_err().contains("got `maybe`"));
         assert!(parse("bench --wal on").unwrap_err().contains("`--wal` does not apply to `bench`"));
         assert!(parse("e2e --wal off").unwrap_err().contains("`--wal` does not apply to `e2e`"));
+    }
+
+    #[test]
+    fn parses_the_crash_loop_options() {
+        let e2e = |iterations, seed| Command::E2e(DEFAULT_TEST_TIMEOUT, Net::User, E2eCrash { iterations, seed });
+        assert_eq!(parse("e2e --crash-iterations 40").unwrap(), e2e(Some(40), None));
+        assert_eq!(parse("e2e --seed 18446744073709551615").unwrap(), e2e(None, Some(u64::MAX)));
+        assert_eq!(parse("e2e --crash-iterations 1 --seed 7").unwrap(), e2e(Some(1), Some(7)));
+        assert!(parse("e2e --crash-iterations").unwrap_err().contains("needs a value"));
+        assert!(parse("e2e --crash-iterations 0").unwrap_err().contains("1-10000"));
+        assert!(parse("e2e --crash-iterations 10001").unwrap_err().contains("1-10000"));
+        assert!(parse("e2e --seed -1").unwrap_err().contains("unsigned 64-bit"));
+        assert!(parse("e2e --seed").unwrap_err().contains("needs a value"));
+        assert!(parse("e2e --net tap --seed 1").unwrap_err().contains("user network"));
+        assert!(parse("ci --seed 1").unwrap_err().contains("`--seed` does not apply to `ci`"));
+        assert!(parse("run --crash-iterations 2").unwrap_err().contains("does not apply to `run`"));
     }
 
     #[test]

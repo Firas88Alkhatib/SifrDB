@@ -121,3 +121,6 @@ these issues are fixed before review instead of after it. Add an item when a rev
   its steps must not leave a state that every later boot refuses.
 - A fan-out write's error reply does not hide that other cores applied their part: document per-core atomicity (and
   test it), or have every owner admit the write before any applies it.
+- A fault-injection or randomized test counts where each fault actually landed (its phase), tells apart phases that
+  print the same, anchors on the event itself rather than a log line printed earlier, and asserts that long runs
+  covered every phase instead of only logging it.

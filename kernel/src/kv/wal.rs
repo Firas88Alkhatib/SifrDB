@@ -1232,8 +1232,15 @@ pub(crate) fn start(mut slots: Vec<CoreBoot>) -> Result<(), &'static str> {
         .filter(|&c| !formats(&slots[c].plan))
         .chain((0..slots.len()).filter(|&c| formats(&slots[c].plan)))
         .collect();
+    let to_format = slots.iter().filter(|s| formats(&s.plan)).count();
+    let mut announced = false;
     for c in order {
         let slot = &mut slots[c];
+        if formats(&slot.plan) && !announced {
+            // Right before the first superblock write (xtask's crash loop kills boots after this line).
+            info!("kv: writing the superblocks of {to_format} cores");
+            announced = true;
+        }
         let r =
             crate::cpu::smp::call::run_on_with_timeout(c, start_here, slot as *mut CoreBoot as usize, RECOVERY_TIMEOUT);
         if let Err(e) = r {

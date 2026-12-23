@@ -698,6 +698,30 @@ pub fn remove_persistent_nvme_image(n: u32) {
     let _ = fs::remove_file(persistent_nvme_image(n));
 }
 
+/// A persistent NVMe image of this process under a number no other check of it uses (`e2e`'s restart check and crash
+/// loop run at once), created blank and deleted on drop.
+pub struct PersistentImage(u32);
+
+impl PersistentImage {
+    pub fn create() -> Result<PersistentImage> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        create_persistent_nvme_image(n)?;
+        Ok(PersistentImage(n))
+    }
+
+    /// The disk option that boots on this image.
+    pub fn disk(&self) -> NvmeDisk {
+        NvmeDisk::Persistent(self.0)
+    }
+}
+
+impl Drop for PersistentImage {
+    fn drop(&mut self) {
+        remove_persistent_nvme_image(self.0);
+    }
+}
+
 /// The NVMe controller's backing image, `target/nvme-test.img`: `NVME_IMAGE_SIZE` of zeros, created on first use.
 /// Concurrent runs stay safe: a missing or wrong-sized file is replaced by renaming a complete file of this process's
 /// own over it (atomic; every candidate is identical zeros, and a QEMU that already opened the old file keeps it), and
@@ -916,10 +940,40 @@ impl Service {
 
     /// `wait_for`, looking only at the output from byte `from` on (what came after an earlier `output()`).
     pub fn wait_for_from(&mut self, from: usize, marker: &str, timeout: Duration) -> Wait {
+        self.wait_polling(from, marker, &[], timeout, Duration::from_millis(20)).0
+    }
+
+    /// `wait_for`, looking every millisecond instead of every 20 (`e2e_crash` kills a boot a few ms after a line).
+    pub fn wait_for_closely(&mut self, marker: &str, timeout: Duration) -> Wait {
+        self.wait_polling(0, marker, &[], timeout, Duration::from_millis(1)).0
+    }
+
+    /// `wait_for`, also noting when each line of `watch` first appeared (looked for every 5 ms; `None`: never).
+    pub fn wait_watching(&mut self, marker: &str, watch: &[&str], timeout: Duration) -> (Wait, Vec<Option<Instant>>) {
+        self.wait_polling(0, marker, watch, timeout, Duration::from_millis(5))
+    }
+
+    fn wait_polling(
+        &mut self,
+        from: usize,
+        marker: &str,
+        watch: &[&str],
+        timeout: Duration,
+        poll: Duration,
+    ) -> (Wait, Vec<Option<Instant>>) {
         let deadline = Instant::now() + timeout;
+        let mut seen = vec![None; watch.len()];
         loop {
-            if contains(self.output().get(from..).unwrap_or_default(), marker.as_bytes()) {
-                return Wait::Found;
+            let output = self.output();
+            let output = output.get(from..).unwrap_or_default();
+            let now = Instant::now();
+            for (line, at) in watch.iter().zip(&mut seen) {
+                if at.is_none() && contains(output, line.as_bytes()) {
+                    *at = Some(now);
+                }
+            }
+            if contains(output, marker.as_bytes()) {
+                return (Wait::Found, seen);
             }
             match self.child.try_wait() {
                 Ok(Some(status)) => {
@@ -927,15 +981,15 @@ impl Service {
                     for reader in self.readers.drain(..) {
                         let _ = reader.join();
                     }
-                    return Wait::Exited(status.code());
+                    return (Wait::Exited(status.code()), seen);
                 }
                 Ok(None) => {}
-                Err(_) => return Wait::Exited(None),
+                Err(_) => return (Wait::Exited(None), seen),
             }
-            if Instant::now() >= deadline {
-                return Wait::TimedOut;
+            if now >= deadline {
+                return (Wait::TimedOut, seen);
             }
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(poll);
         }
     }
 

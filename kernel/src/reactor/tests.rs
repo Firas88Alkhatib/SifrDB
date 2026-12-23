@@ -2365,12 +2365,13 @@ fn two_device_slots_on_one_core_are_polled_and_armed_together() {
     STORAGE_MODE.store(3, Ordering::SeqCst);
     let before = halts(dev);
     let timed = spin_until(Duration::from_secs(5), || halts(dev) > before + 5);
-    STORAGE_MODE.store(0, Ordering::SeqCst);
-    // Taking the net device back leaves the storage device polled.
+    // Taking the net device back leaves the storage device polled. Its 2 ms deadline (still mode 3) keeps waking the
+    // core: a single call is no proof, since it may be answered after its pass's device poll, and with no deadline
+    // the core could sleep right after it.
     assert_eq!(run_on(dev, remove_device, 0), Ok(0), "removal refused");
     let polls = STORAGE_POLLS.load(Ordering::Relaxed);
-    assert_eq!(run_on(dev, |_| 0, 0), Ok(0));
-    let still_polled = STORAGE_POLLS.load(Ordering::Relaxed) > polls;
+    let still_polled = spin_until(Duration::from_secs(2), || STORAGE_POLLS.load(Ordering::Relaxed) > polls + 2);
+    STORAGE_MODE.store(0, Ordering::SeqCst);
     let removed = run_on(dev, |_| u64::from(take_device_poll(DeviceSlot::Storage).is_ok()), 0);
     assert_eq!(removed, Ok(1), "storage device lost");
     assert!(busy, "a busy storage device did not call the sleep off: {:?}", sleep_calloffs(dev));

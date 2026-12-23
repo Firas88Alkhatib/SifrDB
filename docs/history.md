@@ -1084,3 +1084,40 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     Flush when the controller has no volatile cache or to save a command; a durable bench against Redis `appendfsync
     always` after M7; the failed batch's DMA pages stay with the dead log until a restart; NVMe MSI-X while idle
     (a core waiting on its WAL batch spins with I/O in flight, from 5.2); 6.3 crash loop.
+
+### 6.3 Crash tests
+
+- [x] **6.3 Crash tests**: kill QEMU during writes, reboot, verify that nothing acknowledged was lost. Tests: E2E crash
+  loop.
+  - Done: `xtask/src/e2e_crash.rs` (module docs: loop, oracle, replay), run inside `cargo xtask e2e` (3 iterations,
+    random seed, in parallel with the other checks; ~21 s) and on its own with `--crash-iterations <n>` and
+    `--seed <u64>`. One private persistent NVMe image (`qemu::PersistentImage`, shared numbering with the restart
+    check, deleted on drop, stale ones swept), release image, WAL on. Each iteration: boot, 4 writer threads over raw
+    RESP (pipelines 1–24; SET of versioned values up to 1 MiB, INCRBY, APPEND, DEL, multi-key DEL; keys on every
+    core), SIGKILL at a random moment, reboot on the same image, verify, continue on top. Boot kills land before the
+    logs, mid-format (anchored on a new kernel line `kv: writing the superblocks of {n} cores`, retried until a kill
+    lands inside the format window), during recovery (n of 4 cores started) or after listening; when the busiest log
+    passes 1/8 (`ROTATE_AT`, const-asserted headroom) a fresh disk replaces it.
+  - Oracle: each key belongs to one writer; after a reboot its value must equal the last acknowledged state or that
+    state with a prefix of the unanswered ops applied in order (nothing older, nothing never sent, no torn or
+    reordered value); a reply counts as acknowledged only when read whole and matching, also when read after the
+    kill. After verification the model takes the observed state. `-ERR WAL full` / `-ERR WAL I/O error` fail the run.
+  - Coverage asserted, not only logged: runs of 20+ iterations kill the first boot mid-format, retry the last kill
+    until it lands in recovery, and fail without at least one recovery kill, one finished format and with any write
+    kill that had nothing in flight; the summary prints kills per phase.
+  - Tests: 21 host tests (each op's rules, prefixes, rejections; fake servers that lose an acknowledged SET, APPEND,
+    DEL or INCRBY, caught 20/20; a later op applied without the one before; WAL errors mid-pipeline; a reply cut by
+    the crash; a reply read after the crash flag; phase and retry tables). Reviewed by one `code-reviewer`; one fix
+    round (format-kill anchoring and phase counts, write timer after the first ack, a failed reboot keeps its serial
+    log).
+  - Runs: 162 iterations on 5 seeds before the fix round, then 30 iterations with seed 11 (6.2 s each): 2 kills in
+    recovery, 2 mid-format (both finished on the next boot), 3 before the logs, 2 after listening; 53 084 commands
+    acknowledged of 53 948 sent, 921 unanswered at the kills (532 of them applied); no acknowledged write lost.
+  - Also: the flaky `reactor::tests::two_device_slots_on_one_core_are_polled_and_armed_together` (failed 2 of 6
+    full runs on 6.2's commit) fixed: its last check read a poll count once after a cross-core call, which can be
+    answered after the pass's device poll, and the core could then sleep; it now keeps the storage deadline on and
+    waits up to 2 s for new polls.
+  - Limits and follow-ups: SIGKILL tests a process crash (QEMU's writes already handed to the host survive); a power
+    loss that tears or drops unflushed writes is covered only by the kernel tests' torn batches (a host-side
+    "drop unflushed writes" mode, e.g. a QEMU block filter, is a follow-up); the host cannot check that one
+    multi-key DEL's keys on the same core went together; TCG not run.

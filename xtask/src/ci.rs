@@ -641,7 +641,8 @@ fn e2e_stage(board: &Board, images: std::result::Result<Vec<(Profile, PathBuf)>,
     let mut brief = String::new();
     let result = guarded(|| {
         let images = images.map_err(|e| format!("no images: {e}"))?;
-        let runs = e2e::run_images(&images, timeout, &log).map_err(|e| e.to_string())?;
+        let runs = e2e::run_images(&images, timeout, crate::e2e_crash::CrashOptions::default(), &log)
+            .map_err(|e| e.to_string())?;
         // Confirms the checks ran on every image, not only that nothing failed.
         if runs.len() != e2e::PROFILES.len() || runs.iter().any(|(_, n)| n.connections == 0) {
             return Err("an image served no connection".to_owned());

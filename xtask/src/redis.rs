@@ -355,7 +355,7 @@ pub fn connect(addr: SocketAddr) -> Check<TcpStream> {
 /// guest has a fixed set of sockets and no listen backlog, so a connect that lands while the sockets of just-closed
 /// connections are still closing (their FIN handshake) is accepted by slirp on the host and then reset by the guest
 /// (as for the echo server, `e2e::open`). Rare (about 1 in 100 right after 16 closes); retried until a deadline.
-fn connect_served(addr: SocketAddr) -> Check<(TcpStream, u32)> {
+pub fn connect_served(addr: SocketAddr) -> Check<(TcpStream, u32)> {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut retries = 0;
     loop {
