@@ -76,13 +76,12 @@
 #[cfg(test)]
 extern crate std;
 
-mod crc;
 mod format;
 mod recover;
 pub mod superblock;
 mod writer;
 
-pub use crc::Crc32c;
+pub use crc32c::Crc32c;
 pub use format::{
     Config, ConfigError, MAGIC, MAX_SECTOR, MIN_SECTOR, Position, RECORD_HEADER_LEN, SECTOR_HEADER_LEN, VERSION,
 };

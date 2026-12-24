@@ -1,0 +1,10 @@
+[package]
+name = "crc32c"
+description = "SifrDB's CRC32C (Castagnoli): slicing-by-8 tables and the SSE4.2 crc32 instruction"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]

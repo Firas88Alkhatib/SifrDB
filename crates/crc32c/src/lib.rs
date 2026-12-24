@@ -4,6 +4,14 @@
 //! The crate cannot detect CPU features (no `std`, no CPUID access policy of its own), so the caller picks the
 //! implementation: [`Crc32c::SOFTWARE`] always works, [`Crc32c::sse42`] is `unsafe` and requires a CPUID check
 //! (CPUID.01H:ECX.SSE4_2\[bit 20\]). Both give identical results.
+//!
+//! Used by `crates/wal` (sector and record CRCs) and `crates/sstable` (block CRCs). `no_std`, no allocation; the only
+//! `unsafe` is the `crc32` instruction (no memory access).
+
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
 
 /// The reflected Castagnoli polynomial.
 const POLY: u32 = 0x82F6_3B78;

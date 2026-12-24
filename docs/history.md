@@ -1197,3 +1197,76 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     Redis in all 18 cases, SET c12 P16 5.01×.
   - Follow-ups: the 44 remote heads share cache lines (contention between classes); kv `tests/redo.rs` takes 164 s
     under miri (a coarser cap step under miri); `MAX_VALUE` may rise; real LLFree exhaustion is simulated only.
+
+### 7.2 SSTable
+
+- [ ] **7.2 SSTable**: data blocks, block index, bloom filter. Tests: host unit, fuzz the decoders.
+  - Author's decisions (2026-12-24): large values live in the table (a block of several pages), no value log; cargo-fuzz
+    is task 7.2b, 7.2 covers the decoders with proptests over random, structured and mutated bytes; two new crates:
+    `crates/crc32c` (`wal`'s `crc.rs` moved unchanged; `wal` re-exports `Crc32c`, the kernel is unchanged) and
+    `crates/sstable` (no_std + `alloc`, `forbid(unsafe_code)`; depends on `crc32c` and `shard` for `KeyHasher` as the
+    bloom hash). Tier medium. Kernel integration is 7.3.
+  - Format (full layout in `crates/sstable/src/lib.rs` and `footer.rs`; little-endian, magic `SIFRSST\x01`, version 1):
+    4 KiB pages; data blocks, then the index block, the filter, the footer page. Block = LevelDB-style entries
+    (`shared`, `unshared`, `tag` varints: tag 0 a tombstone, `len + 1` a value; key suffix; value), zero padding, then a
+    trailer at the block's end (restart array, count, entry end, CRC32C). Readers accept any block of whole pages;
+    packing is writer policy: a small entry (one that fits a page alone) joins the current block if its page count
+    holds, else it spills into one more page if the block's last page has more than 512 B free (`SPILL_SLACK`) and the
+    block is under 2 pages (`MAX_SMALL_PAGES`), else it starts the next block; an entry too big for a page alone gets a
+    block of `ceil((entry + 16) / 4096)` pages and no other entries. Restarts every 16 entries. Every CRC (blocks,
+    index, filter) is seeded with the table id and the block's first page, so a block read from the wrong place (another
+    table, a stale one at the same LBAs, another block of this table) fails its check instead of answering for the wrong
+    keys; the footer's CRC is unseeded (it names its table). The index is a block with one restart per entry (pure
+    binary search): shortened separator (`last <= s < next`; LevelDB's rule, plus cutting `next` when `last` is its
+    prefix), exactly the last key for the last block, and the handle (`page`, `pages`). Bloom: 512-bit blocks, block
+    from the hash's high half by multiply-shift, `k` probes of 9 bits from the low half (RocksDB `FastLocalBloom`, its
+    `k` per bits/key: 6 at 10), sized from `Options::expected_keys` once.
+  - Design deviations from the plan: the footer stores no keys, only their location (smallest = first key of block 0,
+    largest = the last separator): keys go up to the 8 MiB values, and the manifest (7.3) keeps both anyway. Empty
+    tables are refused (`BuildError::Empty`; no flush or compaction needs to write one). Spilling into a second page was
+    added in the review round (orchestrator's decision): whole entries per page wasted up to half of every page for
+    values of 1–4 KiB. `decode` functions check the CRC, then call the `parse` ones, which check only the structure:
+    those are the fuzz entry points for 7.2b.
+  - API: `Builder::new(Options)` (allocates the filter; `try_reserve` everywhere, so `OutOfMemory` is an error),
+    `add(sink, key, Lookup)`, `finish(&mut self, sink, min_lsn, max_lsn) -> Footer`; pages go to a `Sink` (whole pages,
+    in order; `Vec<u8>` is one) as each block fills. Every `add` error but a sink failure changes nothing; `finish`'s
+    `Empty`, `LsnRange` and an allocation failure before its first write change nothing (retry), any later error
+    poisons; after success every call is `Finished`. Readers: `Footer::decode`, `Index::decode` (validates every entry
+    once: count, order, handles tiling the data pages), `Filter::decode` (`may_contain`, `may_contain_hash`),
+    `Block::decode` (O(restarts)) with `get` (binary search, then a scan of one interval comparing keys incrementally:
+    no key buffer) and a cursor `BlockIter` (`seek`, `next`; its key buffer is reused), `Block::validate`. `Table` is
+    the in-memory whole-table helper (`open`, `get`, `iter`/`seek` across blocks, `smallest`, `largest`).
+  - Tests: 25 unit tests (the format pinned: `KeyHasher` known vectors, since the bloom filter is on disk, and the bytes
+    of a small table by CRC, with its first entries spelled out; varints; separators, also a proptest; single-entry and
+    refused empty table; empty key and value; tombstones; an exactly full page and one byte more; values of 4096 and
+    4097 bytes and larger, large keys; out-of-order, duplicate and too large keys refused before every entry of a
+    sequence that fills, spills and crosses a large block change no byte; `finish` errors then a retry; a two-page block
+    with entries across byte 4096 at restart intervals 1/4/16; sink failures at every write; pages stream out as blocks
+    fill; bloom without false negatives, the false-positive rate under 1.5 %, an overfilled filter; CRC seeded by table
+    and page, swapped blocks refused; footer checks; cursor seeks at restart intervals 1–1000 and across separators); 2
+    model proptests against `BTreeMap` (512 cases each: random options, shared prefixes, values around a page and to 14
+    KiB, keys to 9 KB, up to 1500 small entries; gets, absent neighbours, iteration, seeks with steps, block validation,
+    footer counts) and an SSE4.2-equals-software table; 6 corruption proptests (1024 cases): any single bit flip is
+    `Checksum` for every key of the hit block and right answers for all others (footer, index or filter: the table does
+    not open), forged mutations with resealed CRCs, random bytes, structured random blocks and footers never panic and
+    never loop; hand-encoded valid blocks the builder would not write (any restarts, `shared` below the common prefix)
+    answer every key, and on every block that validates `get` agrees with `seek`. A mutation of `Block::get`'s prefix
+    tracking is caught by the model and the hand-encoded tests.
+  - Measured (host, release, SSE4.2 CRC; `cargo test -p sstable --release --test bench -- --ignored --nocapture`), 1M
+    entries of 16 B keys and 64 B values: build 1.2–1.4 GB/s of entries (58–66 ns per entry), 72 MB table for 80 MB of
+    entries (17k blocks, index 109 pages, filter 306 pages); block decode 306 ns (the 4 KiB CRC is ~270 of it); get in a
+    decoded block (58 entries) 69 ns; bloom probe 8–13 ns, measured false positives 0.97 % at 10 bits/key (1.01 % in the
+    second table); index find 143 ns; whole-table get present 0.96 µs (cache misses on a cold 4 KiB block plus its CRC),
+    absent 17 ns; iteration 5.6 GB/s. 64 B values never spill (the last entry's slack is below 512 B), so these numbers
+    are the same before and after spilling.
+  - Space (data pages / entry bytes, 20k entries, `space` bench), whole entries per page → spill to 2 pages (→ 4 pages,
+    measured, not taken): 1 KiB values 1.31 → 1.13 (1.05); 2.1 KiB 1.89 → 1.26 (1.08); 4.1 KiB 1.94 (own 2-page blocks,
+    unchanged); 64 B 0.88 (unchanged). Cost at 1 KiB values: block decode 307 → 613 ns (1230 at 4 pages), whole-table
+    get 1.0 → 1.4 µs (2.3 µs at 4 pages). 2 pages taken: most of the gain, half the read cost of 4.
+  - Follow-ups: 7.3 (flush, manifest): write blocks to NVMe as the `Sink` hands them over, keep smallest/largest and the
+    footer in the manifest, check the footer's `table_id` against it; 7.4 (block cache): cache decoded blocks so a hit
+    skips the CRC (`Block::parse`), and consider an in-memory index of fixed-width key prefixes if the 143 ns binary
+    search matters; a 3-way interleaved CRC would cut the block decode (also noted in 6.1); 7.2b: fuzz targets over
+    `Footer::parse`, `Block::parse` + `get`/cursor, `Index::parse`, `Filter::parse` and `Table::open`; 7.3: let the
+    `Sink` lend page buffers (DMA pages) for the builder to fill in place, saving the copy; values just above a page
+    (4.1 KiB) still take 2 pages each (1.94×): a value-split or a shared tail page if real data has many.

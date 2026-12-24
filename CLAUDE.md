@@ -13,8 +13,9 @@ echo, `crates/resp`, a Redis-compatible KV server on port 6379 with per-core sto
 with redis-cli in `cargo xtask e2e`, `cargo xtask bench` against a Redis guest, `--net tap`, multiqueue with a stack
 per core over tap, adaptive idle (ADR 0009), NVMe with a polled I/O queue pair and an LBA range per core; M6:
 `crates/wal` (record format, group commit, recovery), a durable WAL per core on NVMe (replies released once durable,
-recovery at boot, `--wal on|off`) and an E2E crash loop); in M7, `crates/memtable` (7.1) and our own per-core kernel
-heap (`crates/heap`, 7.1b) are done; next: roadmap 7.2 (SSTable). Per-task details: [docs/history.md](docs/history.md).
+recovery at boot, `--wal on|off`) and an E2E crash loop); in M7, `crates/memtable` (7.1), our own per-core kernel
+heap (`crates/heap`, 7.1b) and the SSTable format (`crates/sstable`, 7.2) are done; next: roadmap 7.2b (fuzzing).
+Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work
 
@@ -75,7 +76,10 @@ the brief); briefs to agents point to files instead of pasting them.
   registers, controller enable/disable/shutdown sequences, commands, completions, ring indices, Identify parsing) and
   `wal` (the write-ahead log: sector format with CRC32C and LSNs, group commit writer, torn-tail-aware recovery) and
   `memtable` (the per-core ordered skiplist of the LSM engine in a bump arena of chunks, tombstones and LSNs) and
-  `heap` (the kernel heap: per-core size classes in 2 MiB chunks, lock-free remote frees, page-run large blocks);
+  `heap` (the kernel heap: per-core size classes in 2 MiB chunks, lock-free remote frees, page-run large blocks) and
+  `crc32c` (CRC32C, software and SSE4.2, shared by `wal` and `sstable`) and `sstable` (the LSM engine's table format:
+  4 KiB-page data blocks with prefix-compressed keys, a block index, a cache-line-blocked bloom filter, a footer; a
+  streaming builder and I/O-free decoders);
   loom models under `--cfg loom`). The kernel is a library
   (`kernel/src/lib.rs`, crate `sifrdb_kernel`: all modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
   (`kernel/src/main.rs`). Kernel tests: `#[test_case]` unit tests inside the module they test (run by the lib's test

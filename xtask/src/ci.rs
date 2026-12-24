@@ -67,6 +67,8 @@ const NO_STD_CRATES: &[&str] = &[
     "wal",
     "memtable",
     "heap",
+    "crc32c",
+    "sstable",
 ];
 
 /// The kernel's target triple.
@@ -1077,6 +1079,10 @@ mod tests {
         assert!(NO_STD_CRATES.contains(&"netcfg") && !MIRI_CRATES.contains(&"netcfg"));
         // `wal`'s only `unsafe` is the SSE4.2 CRC call (no memory, no sharing): not in the miri stage.
         assert!(NO_STD_CRATES.contains(&"wal") && !MIRI_CRATES.contains(&"wal"));
+        // `crc32c` (moved out of `wal` in roadmap 7.2): its only `unsafe` is the SSE4.2 instruction, as before.
+        assert!(NO_STD_CRATES.contains(&"crc32c") && !MIRI_CRATES.contains(&"crc32c"));
+        // `sstable` (roadmap 7.2) is `forbid(unsafe_code)`: pure decoders, no shared memory.
+        assert!(NO_STD_CRATES.contains(&"sstable") && !MIRI_CRATES.contains(&"sstable"));
         // `memtable` (roadmap 7.1): skiplist nodes and values in an arena reached through raw pointers.
         assert!(NO_STD_CRATES.contains(&"memtable") && MIRI_CRATES.contains(&"memtable"));
         // `heap` (roadmap 7.1b): the kernel heap, lock-free remote frees (loom) over raw chunk memory (miri).

@@ -51,6 +51,9 @@ fn r4(k: &[u8], i: usize) -> u64 {
 }
 
 /// The key hash of one boot: build it once from the boot's seed and share it (it is `Copy`, 8 bytes).
+///
+/// Also part of an on-disk format: `crates/sstable`'s bloom filters store their seed and probe with this hash, so a
+/// change to the function needs a new SSTable format version (pinned by `crates/sstable`'s known-vector tests).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyHasher {
     /// The seed, pre-mixed (wyhash's per-seed setup).

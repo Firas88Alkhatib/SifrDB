@@ -1,7 +1,7 @@
 //! The on-disk layout (see the crate docs for the table): sector header encode/check, record header, the log
 //! configuration and the position a writer resumes at.
 
-use crate::crc::Crc32c;
+use crate::Crc32c;
 
 /// Bytes of the sector header.
 pub const SECTOR_HEADER_LEN: usize = 32;

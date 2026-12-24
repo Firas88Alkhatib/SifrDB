@@ -262,6 +262,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
+name = "crc32c"
+version = "0.1.0"
+
+[[package]]
 name = "crypto-common"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1033,6 +1037,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sstable"
+version = "0.1.0"
+dependencies = [
+ "crc32c",
+ "proptest",
+ "shard",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1286,6 +1299,7 @@ checksum = "442887c63f2c839b346c192d047a7c87e73d0689c9157b00b53dcc27dd5ea793"
 name = "wal"
 version = "0.1.0"
 dependencies = [
+ "crc32c",
  "proptest",
 ]
 

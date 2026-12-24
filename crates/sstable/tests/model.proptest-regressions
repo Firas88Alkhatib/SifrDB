@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0faa616708923efa087f14ba4917f672a78b44ad843166c14d554061571cd8f1 # shrinks to opts = Options { table_id: 0, hash_seed: 0, expected_keys: 0, bits_per_key: 1, restart_interval: 1, crc: Crc32c { sse42: false } }, m = {[]: None}, probes = []
+cc 4b07e004ca268ad7fcc665626bb8aa2673effd1fa319ec739a9af20f01d8d5b1 # shrinks to opts = Options { table_id: 0, hash_seed: 0, expected_keys: 0, bits_per_key: 1, restart_interval: 1, crc: Crc32c { sse42: false } }, m = {[]: None}, probes = []

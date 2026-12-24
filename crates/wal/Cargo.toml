@@ -8,6 +8,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# CRC32C, shared with `crates/sstable` (moved out of this crate in roadmap 7.2).
+crc32c = { path = "../crc32c" }
 
 [dev-dependencies]
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }

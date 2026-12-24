@@ -131,3 +131,7 @@ these issues are fixed before review instead of after it. Add an item when a rev
   tables, refuse switches, atomic counters): gate it off for the measurement, or say in the notes that it's included.
 - A test waits for an event with a time bound and a condition, not a fixed number of passes or calls (faster code
   makes pass counts run out first), and each phase of a multi-core handoff publishes into its own slots.
+- An on-disk format doesn't depend on a hash or encoding that another crate owns for other purposes unless known-vector
+  tests pin it (and the owner's docs say it is now a format).
+- A consuming method (`finish(self)`) that can fail for a recoverable reason doesn't destroy the caller's state: take
+  `&mut self` or return `self` inside the error.

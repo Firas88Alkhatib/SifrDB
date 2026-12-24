@@ -1,0 +1,17 @@
+[package]
+name = "sstable"
+description = "SifrDB's SSTable: 4 KiB-page blocks, index, blocked bloom filter, footer; builder and decoders"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# Block, index and filter checksums (roadmap 7.2, shared with `crates/wal`).
+crc32c = { path = "../crc32c" }
+# `KeyHasher` (seeded wyhash) as the bloom filter's hash; its seed is stored in the footer.
+shard = { path = "../shard" }
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }

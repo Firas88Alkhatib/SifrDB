@@ -344,7 +344,7 @@ impl<B: SectorBuf> Writer<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crc::Crc32c;
+    use crate::Crc32c;
     use crate::format::check_sector;
 
     use std::vec;
