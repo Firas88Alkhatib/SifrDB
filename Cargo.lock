@@ -502,9 +502,11 @@ version = "0.1.0"
 dependencies = [
  "hashbrown",
  "heap",
+ "lsm",
  "proptest",
  "resp",
  "shard",
+ "wal",
 ]
 
 [[package]]

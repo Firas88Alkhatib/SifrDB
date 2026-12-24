@@ -516,7 +516,7 @@ pub(crate) struct WalLog<'a> {
 impl Log for WalLog<'_> {
     type Error = LogRefusal;
 
-    fn append(&mut self, parts: &[&[u8]]) -> Result<(), LogRefusal> {
+    fn append(&mut self, parts: &[&[u8]]) -> Result<u64, LogRefusal> {
         #[cfg(test)]
         let appended = if FULL[get_cpu_id()].load(Ordering::Relaxed) {
             Err(AppendError::LogFull)
@@ -531,7 +531,7 @@ impl Log for WalLog<'_> {
                 if let Some(w) = self.log.waker.take() {
                     w.wake();
                 }
-                Ok(())
+                Ok(lsn)
             }
             // No log reuse until roadmap 7.3b: room ending at the oldest sector is "full" too.
             Err(AppendError::NeedsFlush | AppendError::LogFull) => {
@@ -1119,7 +1119,7 @@ fn recover_core(d: &Disk, sb: Superblock, per_sector: u64, cfg: &Config) -> Resu
                 &copy
             }
         };
-        let replayed = with_store(|s| s.replay(data, |k| hasher.hash(k)));
+        let replayed = with_store(|m| m.replay(rec.lsn(), data, |k| hasher.hash(k), &mut kvstore::exec::NoTables));
         match replayed {
             Some(Ok(())) => {}
             Some(Err(error)) => failed = Some(StartError::Replay { lsn: rec.lsn(), error }),
@@ -1285,7 +1285,7 @@ pub(crate) fn start(mut slots: Vec<CoreBoot>) -> Result<(), &'static str> {
 #[cfg(test)]
 pub(crate) fn restart_here(format_seed: Option<u64>) -> Result<Recovered, StartError> {
     stop_here();
-    with_store(|s| s.flush()).ok_or(StartError::NoStore)?;
+    with_store(|m| m.active_mut().flush()).ok_or(StartError::NoStore)?;
     let plan = match format_seed {
         Some(seed) => Plan::Format { seed },
         None => {

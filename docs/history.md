@@ -1443,3 +1443,107 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     fits a half) as its trigger of last resort; level order in `Version`; cut bounds make overlap checks conservative;
     damage to the newest commit of a manifest half reads as a torn write (as the log's last batch): a durable end
     pointer would tell them apart; a table that outgrows its extent fails with `NoSpace` (no automatic retry).
+
+### 7.3b-i Store as memtable
+
+- [ ] **7.3b-i Store as memtable** (host, `crates/kv`). Tests: unit, proptest of ordering and of the merge against a
+  model.
+  - Author's decisions (2026-12-24): DBSIZE and KEYS exact, by a merge scan over memtables and tables (asynchronous
+    in the kernel); SET and MSET stay blind writes; 7.3b split into 7.3b-i (host logic) and 7.3b-ii (kernel). Tier
+    medium.
+  - Done: `crates/kv` now depends on `lsm` (no external crate added). Command execution moved from the kernel into
+    `kv::exec` (`Op`, `Args`, `execute` returning `Exec::{Done(Outcome), Read(i), Scan}`); the kernel's `execute`
+    calls it and maps outcomes to replies, behaviour unchanged (no tables in the kernel yet: `Read`/`Scan` cannot
+    happen there and map to an internal error).
+  - Memtables (`mem.rs`): the active `Store`, up to `MAX_FROZEN` = 4 frozen `Rc<Store>`s (read-only, oldest
+    first: `to_flush`, dropped by `flushed`; reads look newest first; loans of their values outlive them: they hold
+    the value, not the store), and whether tables may exist. Once anything lies below the active store, DEL writes a
+    tombstone (charged like an entry with no value) instead of removing the entry; `len()` counts live entries. Each
+    store keeps the LSN range of the records it holds (`Log::append` now returns the LSN). `freeze` refuses `Busy` at
+    `MAX_FROZEN`; its `Rc::new` is the crate's one infallible allocation (`Rc::try_new` is unstable). Each store has
+    the active store's cap (memory holds at most 5 caps of entries). `flush_order` collects a frozen store's entries
+    and sorts them with `lsm::StepSort` in bounded steps, then gives the `FlushPlan` and the sorted `(key, Lookup)`
+    input of `lsm::Flush`. `Entry` stays 32 bytes (hash, boxed key, value; a const assertion).
+  - Old values: every store write has an `_over` form taking the key's state below the active store
+    (`Older::{Absent, Frozen, Table}`) as a plain value; `None` with a miss is `WriteError::NeedsRead` and changes
+    nothing (GETSET checks for the miss before copying the value). `exec` passes `Absent` up front when nothing lies
+    below (no second lookup), otherwise looks in the frozen stores, then the caller's table result (`Known`), and
+    returns `Exec::Read(i)` when that is not known yet. Multi-key DEL/EXISTS ask per key (a key named twice is read
+    once) and apply all at once (one record). A closure argument to the store's writes made every hit slower
+    (monomorphized hit path: SET 270 ns against 165); a plain value fixed it. GET is answered before the general
+    dispatch, with one lookup.
+  - FLUSHALL is logged, then applied: `flush_all` cannot fail (it clears the active store and drops the frozen list;
+    scans and flushes hold their own clones), so a logged FLUSHALL is never left unapplied; its LSN goes into the
+    emptied active store's range.
+  - Redo: INCR/INCRBY already log their result as a SET (absolute); APPEND stays relative and `Memtables::replay`
+    resolves a base missing from the memtables through a `TableRead` (`lsm::Resolver` implements it); DEL with older
+    data replays as a tombstone, FLUSHALL drops the tables (`take_tables_dropped`). Replay may hold
+    `set_replay_stores(n)` caps of records (default 1: a log larger than one store still refuses the boot, as the
+    kernel test `wal_replay_over_the_memory_cap_refuses_instead_of_dropping` requires); 7.3b-ii sets
+    `1 + MAX_FROZEN`, since the log after a checkpoint may hold every frozen store's records too, and then freezes
+    and flushes the over-cap active store. Chosen over freezing during replay: replay runs before the flush machinery
+    and a freeze there would need flushes at boot.
+  - Sequencer (`seq.rs`): a bounded, preallocated slot array (`Sequencer::new(capacity)`); `admit` gives `Run` or
+    `Wait(ticket)` (`Full` is back-pressure: stop reading the connection), `hold` registers a `Run` command that
+    needs a read (`Full`: it must not run yet), `finish` frees the slot, `next_ready` the earliest waiting command no
+    earlier unfinished command on one of its keys blocks. Up to 4 key hashes inline; more keys, DBSIZE and FLUSHALL
+    wait for everything before them and block everything after (barrier). Guarantee: commands on a key run in
+    arrival order; others are not held up. The kernel's part (documented): submit in arrival order, reply in each
+    connection's order, run a command's store step only when it is `Run`/ready.
+  - Merge scan (`scan.rs`): `begin_scan(version, pattern)` freezes the active store if it has entries, then holds
+    every frozen store (`Rc`, immutable) and the caller's `lsm::Version` until the scan is dropped; it counts and
+    matches the stores synchronously (newest first, tombstones and shadowed copies skipped), then steps through the
+    tables like `lsm::Get` (`ScanStep::Read { lba, blocks }` fed with `feed`, `Yield` at the step budget), newest
+    table winning ties, a table key skipped when a held store has an entry for it. The scan sees the keyspace as it
+    was at `begin_scan`, whatever is written, frozen, flushed or cleared meanwhile, and overlapping scans are
+    independent. Chosen over epochs: the first design stamped every entry with a scan epoch (`Entry` 32 -> 40 bytes,
+    on every key) and pinned stores in `Memtables` while any scan was open; it undercounted when a scan began after
+    a store another scan pinned had been flushed (the store skipped in memory, its table keys skipped as "in memory
+    at the start"), and pins never drained while scans kept overlapping. The price of freezing: a scan over a
+    non-empty active store adds a frozen store (a small table to flush; more L0 tables until 7.4), and a scan is
+    refused `ScanError::Busy` while `MAX_FROZEN` stores wait for their flush (an empty active store needs no freeze).
+    `lsm::Version` gained `blocks`, `block_read` and `for_each_entry` (a block decoded with its CRC check). KEYS
+    uses `glob.rs`, a port of Redis's `stringmatchlen` (iterative with star backtracking, the same nesting limit of
+    1000 star groups, `[a-]`, `\` escapes, the empty-subject quirk; KEYS `*` skips matching).
+  - Tests (host): `tests/memtable.rs` (15: the memory-only path equals the old one; misses ask and change nothing
+    until answered, for every one-key command over a value, a tombstone and an absent key in a table; multi-key
+    commands, a repeated table key read once; tombstones charged and shadowing; a frozen store's reads and loans;
+    frozen stores stacked newest first, `Busy` at `MAX_FROZEN`; GETSET, INCR, SET NX/XX, APPEND, GET, EXISTS, DEL
+    over a tombstone in a frozen store; LSN ranges; FLUSHALL refused by the log changes nothing, applied puts its LSN
+    in the range; replay within and beyond its caps; the flush order sorted in steps of every budget and flushed
+    through `lsm`; a flushed store read from its table; FLUSHALL over tables; replayed APPEND with its base only in a
+    table through real `lsm::recover`/`replay`; replay without tables equals the plain store); `tests/seq.rs` (unit
+    tests incl. `hold` after `Run` queueing a later command and `hold` refused `Full`, a 512-case proptest against a
+    sequential model with reads completing in random order, back-pressure and barriers, and a fixed run that must see
+    commands overtake others); `tests/scan.rs` (a 96-case proptest of DBSIZE/KEYS over overlapping tables, a frozen
+    and an active store at every budget; writes, freezes, flushes and FLUSHALL between steps do not change a scan's
+    answer; two overlapping scans with a flush between their begins (the second's `Version` holds the table of the
+    store the first holds) and with a FLUSHALL between them (its LSN in the active store's range), both exact;
+    `Busy` and the empty-active case; many blocks and tables; a damaged block fails the scan; Redis glob cases and a
+    20k-case proptest against a recursive port of `stringmatchlen`). Under miri the table tests and proptests are
+    left out. Mutation checks, all caught: `next_ready` ignoring waiting commands; `conflicts` ignoring waiting
+    commands; ties won by the oldest table; table keys checked against the newest held store only; the memtable pass
+    counting shadowed copies (the epoch-era checks, `born <= epoch` and `flushed` not pinning, are gone with it).
+  - Measured (host, release; `cargo test -p kv --release --test bench -- --ignored --nocapture`, 100k keys, 16 B
+    keys, 64 B values, random order; the store's methods inlined into the loop against `exec::execute` behind
+    `#[inline(never)]`, the same store): GET 38-53 / 34-50 ns, SET 278-304 / 273-295, GETSET 279-315 / 291-315,
+    logged SET 301-338 / 311-352, without and with older data (writes that hit); ±10 % between runs. A copy of the
+    kernel's old `run` (a match over the store's methods behind `#[inline(never)]`) measured 160-250 ns per GET hit
+    after `Entry` shrank, against 21 ns for the same lookup inlined (tight code in the disassembly; not explained),
+    so it is no longer the baseline.
+  - Follow-ups for 7.3b-ii: map `Exec::Read` to an asynchronous `lsm::Get` and rerun the command with `Known`, and
+    `Exec::Scan` to a scan task (DBSIZE; retry on `Busy` after a flush), wire KEYS (not a command yet); the sequencer
+    per core with the kernel's obligations above; flush frozen stores oldest first, call `flushed` once the table is
+    in the current `Version` (a scan's `Version` must hold every flushed store's table); `set_replay_stores(1 +
+    MAX_FROZEN)` and a freeze after an over-cap replay; FLUSHALL with tables must remove them in the manifest before
+    the next flush and at replay (`take_tables_dropped`), and a frozen store being flushed during FLUSHALL must not
+    be committed; a memory budget across the active and frozen stores (each has the full cap today); the scan's
+    memtable pass is O(memtable) synchronous and reads one block at a time (pipeline reads); `flush_order` copies the
+    entry pointers (O(n) before the steps start); `next_ready` is O(capacity^2) (fine at small capacities); MGET is
+    not supported; the slow pre-existing miri test `replayed_append_to_a_lent_value_near_the_cap_charges_the_same`
+    (~60 s of kv's miri run).
+  - End to end (orchestrator): `cargo xtask bench --repeat 3` over user networking (the tap baseline's `sifr0` was
+    down), HEAD vs this change on the same setup: 17 of 18 cases within ±4 % rps, p99 equal or lower everywhere (PING
+    c8 −10.6 %, not a store path: noise). User networking caps the sensitivity; a tap run comes with 7.3b-ii.
+  - Orchestrator's decision on the replay cap: `set_replay_stores(n)` (default 1 cap, today's refusal); 7.3b-ii sets
+    `1 + MAX_FROZEN` so the unflushed frozen stores of a crash replay without refusing the boot.

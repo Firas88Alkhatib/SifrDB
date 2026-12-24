@@ -535,7 +535,7 @@ fn loans_of(c: usize, key: &[u8]) -> usize {
         // SAFETY: `arg` is the caller's `&[u8]`, alive until `run_on` returned.
         let key = unsafe { *(arg as *const &[u8]) };
         let h = crate::kv::hasher().hash(key);
-        crate::kv::with_store(|s| s.get(h, key).map_or(u64::MAX, |v| v.loans() as u64)).unwrap_or(u64::MAX)
+        crate::kv::with_store(|s| s.active().get(h, key).map_or(u64::MAX, |v| v.loans() as u64)).unwrap_or(u64::MAX)
     }
     run_on(c, on, &key as *const &[u8] as usize).expect("run_on") as usize
 }
@@ -576,7 +576,7 @@ fn holds_big(c: usize, key: &[u8], tag: u8) -> bool {
         let &(key, tag) = unsafe { &*(arg as *const (&[u8], u8)) };
         let h = crate::kv::hasher().hash(key);
         let same = crate::kv::with_store(|s| {
-            s.get(h, key).is_some_and(|v| {
+            s.active().get(h, key).is_some_and(|v| {
                 v.len() == half_batch() && v.as_slice().iter().enumerate().all(|(i, &b)| b == pattern(tag, i))
             })
         });

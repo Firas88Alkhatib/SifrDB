@@ -1,6 +1,6 @@
 [package]
 name = "kv"
-description = "SifrDB's per-core in-memory string store: hashbrown table keyed by a caller-supplied hash, refcounted values lent zero-copy, INCR/APPEND rules, memory cap"
+description = "SifrDB's per-core memtables: hashbrown store keyed by a caller-supplied hash, refcounted values lent zero-copy, command execution, tombstones and freeze, a per-key sequencer, merge scans"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -14,9 +14,14 @@ publish = false
 hashbrown = { version = "0.17", default-features = false }
 # The kernel heap's size classes (roadmap 7.1b): what an allocation really takes, for the memory cap (`heap_cost`).
 heap = { path = "../heap" }
+# The LSM engine's logic (roadmap 7.3b-i): the step sort of a frozen memtable, the flush plan it feeds, the table list
+# a merge scan reads (DBSIZE, KEYS), and the resolver of a replayed APPEND's base.
+lsm = { path = "../lsm" }
 # Redis `string2ll`, for INCR/DECR on stored values (one implementation with the parser's).
 resp = { path = "../resp" }
 
 [dev-dependencies]
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 shard = { path = "../shard" }
+# The memtable tests' range in memory (roadmap 7.3b-i): log writer, layout, positions.
+wal = { path = "../wal" }

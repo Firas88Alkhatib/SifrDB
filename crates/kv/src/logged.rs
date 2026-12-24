@@ -2,20 +2,25 @@
 //! (*stages* it: admitted by the cap, the new value and key allocated, the table slot reserved), then appends its redo
 //! record ([`redo`](crate::redo)) to the [`Log`], and only then applies it, which cannot fail. So a write that the log
 //! refuses (full) or that the store refuses (cap, heap) changes nothing, and every applied write has its record in the
-//! log, in the order the writes were applied. A write that changes nothing appends nothing.
+//! log, in the order the writes were applied. A write that changes nothing appends nothing. The store records the
+//! LSN of every record it applied ([`Store::lsn_range`]).
 //!
 //! The results are those of the unlogged commands (`Store::set` and the others); the unlogged ones stay for a server
-//! without a log (no staging cost).
+//! without a log (no staging cost). The `_over` forms take the key's older state for a key the store does not have
+//! (`Store::set_over` and the others, roadmap 7.3b-i).
 
 use alloc::{boxed::Box, vec::Vec};
 
-use crate::{Cond, Entry, KvError, Store, Value, admits, boxed_key, entry_cost, format_i64, heap_cost, redo, rehash};
+use crate::{
+    Cond, Entry, Found, KvError, Older, Prev, Store, Value, WriteError, admits, boxed_key, entry_cost, exec::KeyList,
+    format_i64, heap_cost, incr_result, no_older, redo, rehash, value_cost,
+};
 
 /// Where logged writes append their records.
 pub trait Log {
     type Error;
-    /// Appends one record: the concatenation of `parts`. On an error nothing was appended.
-    fn append(&mut self, parts: &[&[u8]]) -> Result<(), Self::Error>;
+    /// Appends one record: the concatenation of `parts`; its LSN. On an error nothing was appended.
+    fn append(&mut self, parts: &[&[u8]]) -> Result<u64, Self::Error>;
 }
 
 /// Why a logged write failed. Nothing changed in the store, and nothing was appended.
@@ -25,14 +30,40 @@ pub enum LoggedError<E> {
     Log(E),
 }
 
+impl<E> From<WriteError<E>> for LoggedError<E> {
+    fn from(e: WriteError<E>) -> Self {
+        match e {
+            WriteError::Kv(e) => LoggedError::Kv(e),
+            WriteError::Log(e) => LoggedError::Log(e),
+            WriteError::NeedsRead => {
+                debug_assert!(false, "kv: an older state was supplied, yet a read was asked for");
+                LoggedError::Kv(KvError::Oom)
+            }
+        }
+    }
+}
+
 /// A write that was admitted and allocated: [`Store::apply`] cannot fail. Valid only until the store changes.
 enum Staged<'a> {
-    /// A new key (the table has room reserved for it).
-    Insert { hash: u64, key: Box<[u8]>, value: Value, cost: usize },
-    /// An existing key's value replaced.
+    /// A new key (the table has room reserved for it); `None`: a tombstone.
+    Insert { hash: u64, key: Box<[u8]>, value: Option<Value>, cost: usize },
+    /// An existing key's value (or tombstone) replaced.
     Replace { hash: u64, key: &'a [u8], value: Value },
     /// An existing key's unique value appended to in place (it has the room).
     AppendInPlace { hash: u64, key: &'a [u8], data: &'a [u8] },
+}
+
+/// A key iterator as a [`KeyList`] (each lookup walks it from the start: for few keys).
+struct IterKeys<'k, I>(I, core::marker::PhantomData<&'k [u8]>);
+
+impl<'k, I: Iterator<Item = (u64, &'k [u8])> + Clone> KeyList for IterKeys<'k, I> {
+    fn count(&self) -> usize {
+        self.0.clone().count()
+    }
+
+    fn key(&self, i: usize) -> Option<(u64, &[u8])> {
+        self.0.clone().nth(i)
+    }
 }
 
 /// The SET record of `key` = `value`, in parts.
@@ -40,22 +71,42 @@ fn set_record<'a>(key: &'a [u8], len: &'a [u8; 4], value: &'a [u8]) -> [&'a [u8]
     [&[redo::SET], len, key, value]
 }
 
+/// Appends `parts` to `log`; the store notes the LSN.
+fn append<L: Log>(s: &mut Store, log: &mut L, parts: &[&[u8]]) -> Result<(), WriteError<L::Error>> {
+    let lsn = log.append(parts).map_err(WriteError::Log)?;
+    s.note_lsn(lsn);
+    Ok(())
+}
+
 impl Store {
-    /// Stages `key` = a copy of `data` (insert or replace).
+    /// Stages `key` = a copy of `data` (insert, or replace a value or a tombstone).
     fn stage_value<'a>(&mut self, hash: u64, key: &'a [u8], data: &[u8]) -> Result<Staged<'a>, KvError> {
-        let new_fp = Value::footprint_of(data.len());
-        if let Some(e) = self.find(hash, key) {
-            if !admits(self.used, self.cap, heap_cost(e.value.footprint()), heap_cost(new_fp)) {
-                return Err(KvError::Oom);
-            }
-            let value = Value::try_from_slice(data).map_err(|_| KvError::Oom)?;
-            return Ok(Staged::Replace { hash, key, value });
+        match self.stage_replace(hash, key, data)? {
+            Some(staged) => Ok(staged),
+            None => self.stage_insert(hash, key, Some(data)),
         }
-        let cost = entry_cost(key.len(), new_fp);
-        if !admits(self.used, self.cap, 0, cost) {
+    }
+
+    /// Stages a copy of `data` over `key`'s entry (a value or a tombstone); `None` if the key has none.
+    fn stage_replace<'a>(&mut self, hash: u64, key: &'a [u8], data: &[u8]) -> Result<Option<Staged<'a>>, KvError> {
+        let Some(e) = self.find(hash, key) else { return Ok(None) };
+        if !admits(self.used, self.cap, value_cost(&e.value), heap_cost(Value::footprint_of(data.len()))) {
             return Err(KvError::Oom);
         }
         let value = Value::try_from_slice(data).map_err(|_| KvError::Oom)?;
+        Ok(Some(Staged::Replace { hash, key, value }))
+    }
+
+    /// Stages a new entry for the absent `key`: a copy of `data`, or a tombstone.
+    fn stage_insert<'a>(&mut self, hash: u64, key: &[u8], data: Option<&[u8]>) -> Result<Staged<'a>, KvError> {
+        let cost = entry_cost(key.len(), data.map_or(0, |d| Value::footprint_of(d.len())));
+        if !admits(self.used, self.cap, 0, cost) {
+            return Err(KvError::Oom);
+        }
+        let value = match data {
+            Some(d) => Some(Value::try_from_slice(d).map_err(|_| KvError::Oom)?),
+            None => None,
+        };
         let boxed = boxed_key(key)?;
         self.table.try_reserve(1, rehash).map_err(|_| KvError::Oom)?;
         Ok(Staged::Insert { hash, key: boxed, value, cost })
@@ -65,6 +116,7 @@ impl Store {
     fn apply(&mut self, staged: Staged<'_>) -> Option<Value> {
         match staged {
             Staged::Insert { hash, key, value, cost } => {
+                self.dead += usize::from(value.is_none());
                 // Room was reserved when staged: no allocation here.
                 self.table.insert_unique(hash, Entry { hash, key, value }, rehash);
                 self.used += cost;
@@ -76,14 +128,17 @@ impl Store {
                     debug_assert!(false, "kv: a staged key vanished");
                     return None;
                 };
-                self.used = used - heap_cost(e.value.footprint()) + heap_cost(value.footprint());
-                Some(core::mem::replace(&mut e.value, value))
+                self.used = used - value_cost(&e.value) + heap_cost(value.footprint());
+                let old = e.value.replace(value);
+                self.dead -= usize::from(old.is_none());
+                old
             }
             Staged::AppendInPlace { hash, key, data } => {
                 let done = self
                     .table
                     .find_mut(hash, |e| e.hash == hash && *e.key == *key)
-                    .is_some_and(|e| e.value.append_in_place(data));
+                    .and_then(|e| e.value.as_mut())
+                    .is_some_and(|v| v.append_in_place(data));
                 debug_assert!(done, "kv: a staged in-place append no longer fits");
                 None
             }
@@ -99,12 +154,31 @@ impl Store {
         data: &[u8],
         cond: Cond,
     ) -> Result<bool, LoggedError<L::Error>> {
-        let exists = self.exists(hash, key);
-        if (cond == Cond::Nx && exists) || (cond == Cond::Xx && !exists) {
-            return Ok(false);
+        Ok(self.set_logged_over(log, hash, key, data, cond, no_older())?)
+    }
+
+    /// `set_logged` over `older` (`Store::set_over`).
+    pub(crate) fn set_logged_over<'o, L: Log>(
+        &mut self,
+        log: &mut L,
+        hash: u64,
+        key: &[u8],
+        data: &[u8],
+        cond: Cond,
+        older: Option<Older<'o>>,
+    ) -> Result<bool, WriteError<L::Error>> {
+        if cond != Cond::Always {
+            let exists = match self.lookup(hash, key) {
+                Found::Value(_) => true,
+                Found::Tombstone => false,
+                Found::Missing => older.ok_or(WriteError::NeedsRead)?.bytes().is_some(),
+            };
+            if (cond == Cond::Nx) == exists {
+                return Ok(false);
+            }
         }
-        let staged = self.stage_value(hash, key, data).map_err(LoggedError::Kv)?;
-        log.append(&set_record(key, &redo::key_len(key), data)).map_err(LoggedError::Log)?;
+        let staged = self.stage_value(hash, key, data)?;
+        append(self, log, &set_record(key, &redo::key_len(key), data))?;
         self.apply(staged);
         Ok(true)
     }
@@ -117,12 +191,38 @@ impl Store {
         key: &[u8],
         data: &[u8],
     ) -> Result<Option<Value>, LoggedError<L::Error>> {
-        let staged = self.stage_value(hash, key, data).map_err(LoggedError::Kv)?;
-        log.append(&set_record(key, &redo::key_len(key), data)).map_err(LoggedError::Log)?;
-        Ok(self.apply(staged))
+        match self.getset_logged_over(log, hash, key, data, no_older())? {
+            Prev::Own(v) => Ok(Some(v)),
+            _ => Ok(None),
+        }
     }
 
-    /// INCRBY through `log`: the new value. Logs `Set` of its decimal text.
+    /// `getset_logged` over `older` (`Store::getset_over`).
+    pub(crate) fn getset_logged_over<'o, L: Log>(
+        &mut self,
+        log: &mut L,
+        hash: u64,
+        key: &[u8],
+        data: &[u8],
+        older: Option<Older<'o>>,
+    ) -> Result<Prev<'o>, WriteError<L::Error>> {
+        // One lookup: a miss asks for the older state before anything is copied.
+        let (staged, below) = match self.stage_replace(hash, key, data)? {
+            Some(staged) => (staged, None),
+            None => {
+                let o = older.ok_or(WriteError::NeedsRead)?;
+                (self.stage_insert(hash, key, Some(data))?, Some(o))
+            }
+        };
+        append(self, log, &set_record(key, &redo::key_len(key), data))?;
+        Ok(match (self.apply(staged), below) {
+            (Some(old), _) => Prev::Own(old),
+            (None, Some(o)) => Prev::Older(o),
+            (None, None) => Prev::None,
+        })
+    }
+
+    /// INCRBY through `log`: the new value. Logs `Set` of its decimal text (an absolute record: replay needs no base).
     pub fn incr_by_logged<L: Log>(
         &mut self,
         log: &mut L,
@@ -130,17 +230,27 @@ impl Store {
         key: &[u8],
         delta: i64,
     ) -> Result<i64, LoggedError<L::Error>> {
-        let new = match self.get(hash, key) {
-            Some(v) => {
-                let current = resp::parse_i64(v.as_slice()).ok_or(LoggedError::Kv(KvError::NotInteger))?;
-                current.checked_add(delta).ok_or(LoggedError::Kv(KvError::Overflow))?
-            }
-            None => delta,
+        Ok(self.incr_logged_over(log, hash, key, delta, no_older())?)
+    }
+
+    /// `incr_by_logged` over `older` (`Store::incr_over`).
+    pub(crate) fn incr_logged_over<'o, L: Log>(
+        &mut self,
+        log: &mut L,
+        hash: u64,
+        key: &[u8],
+        delta: i64,
+        older: Option<Older<'o>>,
+    ) -> Result<i64, WriteError<L::Error>> {
+        let new = match self.lookup(hash, key) {
+            Found::Value(v) => incr_result(Some(v.as_slice()), delta)?,
+            Found::Tombstone => incr_result(None, delta)?,
+            Found::Missing => incr_result(older.ok_or(WriteError::NeedsRead)?.bytes(), delta)?,
         };
         let mut digits = [0u8; 20];
         let text = format_i64(new, &mut digits);
-        let staged = self.stage_value(hash, key, text).map_err(LoggedError::Kv)?;
-        log.append(&set_record(key, &redo::key_len(key), text)).map_err(LoggedError::Log)?;
+        let staged = self.stage_value(hash, key, text)?;
+        append(self, log, &set_record(key, &redo::key_len(key), text))?;
         self.apply(staged);
         Ok(new)
     }
@@ -153,38 +263,93 @@ impl Store {
         key: &[u8],
         data: &[u8],
     ) -> Result<usize, LoggedError<L::Error>> {
+        Ok(self.append_logged_over(log, hash, key, data, no_older())?)
+    }
+
+    /// `append_logged` over `older` (`Store::append_over`). The record stays relative (`Append` of `data`): replay
+    /// resolves the base again ([`Memtables::replay`](crate::Memtables::replay)).
+    pub(crate) fn append_logged_over<'o, L: Log>(
+        &mut self,
+        log: &mut L,
+        hash: u64,
+        key: &[u8],
+        data: &[u8],
+        older: Option<Older<'o>>,
+    ) -> Result<usize, WriteError<L::Error>> {
         let (staged, len) = match self.find(hash, key) {
-            Some(e) => {
-                let len = e.value.len().checked_add(data.len()).ok_or(LoggedError::Kv(KvError::Oom))?;
-                let old_fp = heap_cost(e.value.footprint());
-                let new_fp = heap_cost(
-                    e.value.footprint_after_append(data.len()).map_err(|_| KvError::Oom).map_err(LoggedError::Kv)?,
-                );
+            Some(Entry { value: Some(v), .. }) => {
+                let len = v.len().checked_add(data.len()).ok_or(KvError::Oom)?;
+                let old_fp = heap_cost(v.footprint());
+                let new_fp = heap_cost(v.footprint_after_append(data.len()).map_err(|_| KvError::Oom)?);
                 if !admits(self.used, self.cap, old_fp, new_fp) {
-                    return Err(LoggedError::Kv(KvError::Oom));
+                    return Err(KvError::Oom.into());
                 }
-                let in_place = e.value.loans() == 0 && e.value.capacity() - e.value.len() >= data.len();
-                if in_place {
+                if v.loans() == 0 && v.capacity() - v.len() >= data.len() {
                     (Staged::AppendInPlace { hash, key, data }, len)
                 } else {
-                    let value = e.value.try_concat(data).map_err(|_| LoggedError::Kv(KvError::Oom))?;
+                    let value = v.try_concat(data).map_err(|_| KvError::Oom)?;
                     (Staged::Replace { hash, key, value }, len)
                 }
             }
-            None => (self.stage_value(hash, key, data).map_err(LoggedError::Kv)?, data.len()),
+            Some(_) => (self.stage_value(hash, key, data)?, data.len()),
+            None => match older.ok_or(WriteError::NeedsRead)?.bytes() {
+                None => (self.stage_insert(hash, key, Some(data))?, data.len()),
+                Some(base) => {
+                    let value = Value::try_concat_slices(base, data).map_err(|_| KvError::Oom)?;
+                    let cost = entry_cost(key.len(), value.footprint());
+                    if !admits(self.used, self.cap, 0, cost) {
+                        return Err(KvError::Oom.into());
+                    }
+                    let boxed = boxed_key(key)?;
+                    self.table.try_reserve(1, rehash).map_err(|_| KvError::Oom)?;
+                    let len = value.len();
+                    (Staged::Insert { hash, key: boxed, value: Some(value), cost }, len)
+                }
+            },
         };
-        log.append(&[&[redo::APPEND], &redo::key_len(key), key, data]).map_err(LoggedError::Log)?;
+        append(self, log, &[&[redo::APPEND], &redo::key_len(key), key, data])?;
         self.apply(staged);
         Ok(len)
     }
 
     /// DEL of one key through `log`: whether it existed. Logs `Del` if it did.
     pub fn del_logged<L: Log>(&mut self, log: &mut L, hash: u64, key: &[u8]) -> Result<bool, L::Error> {
-        if !self.exists(hash, key) {
-            return Ok(false);
+        match self.del_logged_over(log, hash, key, no_older()) {
+            Ok(hit) => Ok(hit),
+            Err(WriteError::Log(e)) => Err(e),
+            // No tombstone is inserted without an older copy: neither the cap nor a read can refuse it.
+            Err(_) => Ok(false),
         }
-        log.append(&[&[redo::DEL], &redo::key_len(key), key])?;
-        Ok(self.del(hash, key))
+    }
+
+    /// `del_logged` over `older` (`Store::del_over`).
+    pub(crate) fn del_logged_over<'o, L: Log>(
+        &mut self,
+        log: &mut L,
+        hash: u64,
+        key: &[u8],
+        older: Option<Older<'o>>,
+    ) -> Result<bool, WriteError<L::Error>> {
+        let staged = match self.lookup(hash, key) {
+            Found::Value(_) => None,
+            Found::Tombstone => return Ok(false),
+            Found::Missing => {
+                if older.ok_or(WriteError::NeedsRead)?.bytes().is_none() {
+                    return Ok(false);
+                }
+                Some(self.stage_insert(hash, key, None)?)
+            }
+        };
+        append(self, log, &[&[redo::DEL], &redo::key_len(key), key])?;
+        match staged {
+            Some(s) => {
+                self.apply(s);
+            }
+            None => {
+                let _ = self.delete_entry(hash, key);
+            }
+        }
+        Ok(true)
     }
 
     /// DEL of several keys (`(hash, key)`; repeats count once, as Redis's) through `log`: how many existed. Logs one
@@ -195,35 +360,122 @@ impl Store {
         keys: impl Iterator<Item = (u64, &'k [u8])> + Clone,
         scratch: &mut Vec<u8>,
     ) -> Result<usize, LoggedError<L::Error>> {
-        scratch.clear();
-        let mut need = 1usize;
-        for (hash, key) in keys.clone() {
-            if self.exists(hash, key) {
-                need = need.saturating_add(redo::KEY_RECORD_OVERHEAD - 1 + key.len());
+        let r =
+            self.del_many_over(Some(log), &IterKeys(keys, core::marker::PhantomData), |_, _, _| Some(false), scratch);
+        Ok(r?)
+    }
+
+    /// DEL of the keys of `keys` this store owns (repeats count once), through `log` if any: how many existed. Logs
+    /// one `Del` record with the keys that exist (built in `scratch`). `below(i, hash, key)` tells whether a key the
+    /// store does not have exists below it (`None`: not known yet: [`WriteError::NeedsRead`], nothing changed). Keys
+    /// that exist only below get tombstones, staged (cap, key copies, table room) before anything is logged.
+    pub(crate) fn del_many_over<L: Log>(
+        &mut self,
+        log: Option<&mut L>,
+        keys: &dyn KeyList,
+        below: impl Fn(usize, u64, &[u8]) -> Option<bool>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<usize, WriteError<L::Error>> {
+        // Pass 1: what exists, and the tombstones to insert (an upper bound: a repeated key is counted per mention).
+        let (mut record, mut inserts, mut insert_cost) = (1usize, 0usize, 0usize);
+        for i in 0..keys.count() {
+            let Some((hash, key)) = keys.key(i) else { continue };
+            let exists = match self.lookup(hash, key) {
+                Found::Value(_) => true,
+                Found::Tombstone => false,
+                Found::Missing => {
+                    let below = below(i, hash, key).ok_or(WriteError::NeedsRead)?;
+                    if below {
+                        inserts += 1;
+                        insert_cost = insert_cost.saturating_add(entry_cost(key.len(), 0));
+                    }
+                    below
+                }
+            };
+            if exists {
+                record = record.saturating_add(redo::KEY_RECORD_OVERHEAD - 1 + key.len());
             }
         }
-        if need == 1 {
+        if record == 1 {
             return Ok(0);
         }
-        scratch.try_reserve(need).map_err(|_| LoggedError::Kv(KvError::Oom))?;
-        scratch.push(redo::DEL);
-        for (hash, key) in keys.clone() {
-            if self.exists(hash, key) {
-                scratch.extend_from_slice(&redo::key_len(key));
-                scratch.extend_from_slice(key);
+        let mut boxes: Vec<Box<[u8]>> = Vec::new();
+        if inserts > 0 {
+            if !admits(self.used, self.cap, 0, insert_cost) {
+                return Err(KvError::Oom.into());
+            }
+            boxes.try_reserve_exact(inserts).map_err(|_| KvError::Oom)?;
+            for i in 0..keys.count() {
+                let Some((hash, key)) = keys.key(i) else { continue };
+                if matches!(self.lookup(hash, key), Found::Missing) && below(i, hash, key) == Some(true) {
+                    boxes.push(boxed_key(key)?);
+                }
+            }
+            self.table.try_reserve(inserts, rehash).map_err(|_| KvError::Oom)?;
+        }
+        if let Some(log) = log {
+            scratch.clear();
+            scratch.try_reserve(record).map_err(|_| KvError::Oom)?;
+            scratch.push(redo::DEL);
+            for i in 0..keys.count() {
+                let Some((hash, key)) = keys.key(i) else { continue };
+                let exists = match self.lookup(hash, key) {
+                    Found::Value(_) => true,
+                    Found::Tombstone => false,
+                    Found::Missing => below(i, hash, key) == Some(true),
+                };
+                if exists {
+                    scratch.extend_from_slice(&redo::key_len(key));
+                    scratch.extend_from_slice(key);
+                }
+            }
+            append(self, log, &[scratch])?;
+        }
+        // Pass 2: apply, in order (a repeat finds the tombstone or the removal of its first mention).
+        let mut boxes = boxes.into_iter();
+        let mut n = 0;
+        for i in 0..keys.count() {
+            let Some((hash, key)) = keys.key(i) else { continue };
+            match self.delete_entry(hash, key) {
+                Some(hit) => n += usize::from(hit),
+                None if below(i, hash, key) == Some(true) => {
+                    // Boxes are in mention order; a repeated key's extra box (never used) is skipped.
+                    let Some(boxed) = boxes.by_ref().find(|b| **b == *key) else {
+                        debug_assert!(false, "kv: a staged tombstone is missing");
+                        continue;
+                    };
+                    // Room and charge were staged above: no allocation, no refusal.
+                    self.table.insert_unique(hash, Entry { hash, key: boxed, value: None }, rehash);
+                    self.used += entry_cost(key.len(), 0);
+                    self.dead += 1;
+                    n += 1;
+                }
+                None => {}
             }
         }
-        log.append(&[scratch]).map_err(LoggedError::Log)?;
-        Ok(keys.filter(|&(hash, key)| self.del(hash, key)).count())
+        Ok(n)
     }
 
     /// FLUSHALL through `log`. Logs `FlushAll` unless the store is empty.
     pub fn flush_logged<L: Log>(&mut self, log: &mut L) -> Result<(), L::Error> {
-        if self.is_empty() {
+        if self.entries() == 0 {
             return Ok(());
         }
-        log.append(&[&[redo::FLUSH_ALL]])?;
+        let lsn = log.append(&[&[redo::FLUSH_ALL]])?;
         self.flush();
+        self.note_lsn(lsn);
         Ok(())
+    }
+}
+
+/// No log: for [`exec::execute`](crate::exec::execute) on a server without durability (`None` for its log).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoLog;
+
+impl Log for NoLog {
+    type Error = core::convert::Infallible;
+
+    fn append(&mut self, _: &[&[u8]]) -> Result<u64, Self::Error> {
+        Ok(0)
     }
 }

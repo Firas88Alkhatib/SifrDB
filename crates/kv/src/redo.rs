@@ -5,8 +5,10 @@
 //! redo), so replay never re-evaluates a condition or parses an integer. APPEND logs an `Append` of the appended bytes
 //! (replay appends them to the value the earlier records left, which is the value the owner appended to: records
 //! replay in LSN order on the same core): logging the whole result would make repeated appends to a large value grow
-//! the log quadratically. A write that changes nothing (a refused NX/XX, a DEL of missing keys, a FLUSHALL of an empty
-//! store) logs nothing.
+//! the log quadratically. At recovery an `Append` whose key no replayed record wrote finds its base in the tables
+//! ([`TableRead`], ADR 0010); INCR's absolute `Set` needs no base, so the format did not change for roadmap 7.3b. A
+//! write that changes nothing (a refused NX/XX, a DEL of missing keys, a FLUSHALL of an empty store with nothing
+//! below it) logs nothing. With older data below the memtables a `Del` leaves tombstones.
 //!
 //! Layout (integers little-endian):
 //!
@@ -20,7 +22,12 @@
 //! [`decode`] checks every length against the record before anything is read: arbitrary bytes give an error, never a
 //! panic.
 
-use crate::{KvError, Store};
+use core::convert::Infallible;
+
+use crate::{
+    KvError, Store,
+    exec::{NoTables, TableState},
+};
 
 /// Record tags (the first byte).
 pub const SET: u8 = 1;
@@ -103,15 +110,45 @@ pub fn key_len(key: &[u8]) -> [u8; 4] {
 
 /// Why a record could not be replayed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReplayError {
+pub enum ReplayError<E = Infallible> {
     Decode(DecodeError),
     /// The store refused the write (its cap, or the heap): the log holds more than the store may.
     Kv(KvError),
+    /// A read of the tables (an APPEND's base) failed.
+    Tables(E),
+}
+
+/// Reads a key's newest state in the tables at recovery, for a relative record (APPEND) whose base no memtable has
+/// ([`Memtables::replay`](crate::Memtables::replay)): `lsm::replay`'s resolver, or [`NoTables`] when there are none.
+pub trait TableRead {
+    type Error;
+    fn get(&mut self, key: &[u8]) -> Result<TableState<'_>, Self::Error>;
+}
+
+impl TableRead for NoTables {
+    type Error = Infallible;
+
+    fn get(&mut self, _: &[u8]) -> Result<TableState<'_>, Infallible> {
+        Ok(TableState::Absent)
+    }
+}
+
+impl<D: lsm::ReadDisk> TableRead for lsm::Resolver<'_, '_, D> {
+    type Error = lsm::RecoverError<D::Error>;
+
+    fn get(&mut self, key: &[u8]) -> Result<TableState<'_>, Self::Error> {
+        Ok(match lsm::Resolver::get(self, key)? {
+            lsm::Resolved::Value(v) => TableState::Value(v),
+            lsm::Resolved::Deleted => TableState::Deleted,
+            lsm::Resolved::Absent => TableState::Absent,
+        })
+    }
 }
 
 impl Store {
-    /// Applies one redo record (`hash` gives a key's hash, the one the server routes with). On an error the store may
-    /// hold part of a `Del` record's deletions (each is a plain delete; the caller stops replaying anyway).
+    /// Applies one redo record to a store with nothing below it (`hash` gives a key's hash, the one the server routes
+    /// with). On an error the store may hold part of a `Del` record's deletions (each is a plain delete; the caller
+    /// stops replaying anyway). [`Memtables::replay`](crate::Memtables::replay) is the form with tables below.
     pub fn replay(&mut self, rec: &[u8], hash: impl Fn(&[u8]) -> u64) -> Result<(), ReplayError> {
         match decode(rec).map_err(ReplayError::Decode)? {
             Redo::Set { key, value } => {

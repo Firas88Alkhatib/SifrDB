@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 259f61a092a2a51c5b05dace0cbb6867c3e6b330fa77598bfc899393fd9ad311 # shrinks to tables = [{}], frozen = {}, active = {}, pat = [42], budget = 1, noise = 1
+cc f513103169deaa4daeacd403ee0d3d2ea00e6129e4ee3f530d7234cb13394dba # shrinks to tables = [{}], frozen = {}, active = {}, pat = [42], budget = 1
+cc 1ef3ecedb295213a9c946f85a4f844b662bb038e909ff87c9dee96cbd88e09d6 # shrinks to tables = [{[107, 48, 48]: None, [107, 48, 49]: None, [107, 48, 50]: None, [107, 48, 51]: None, [107, 49, 50]: Some([])}], frozen = {}, active = {}, pat = [42], budget = 1, noise = 4930503198142613208
+cc 446cb1b23dd5cbe603fd58cbc99bd05eb506b0e7fa12fba80b97f0d8f1d9cbd0 # shrinks to tables = [{[107, 49, 50]: None}, {[107, 49, 50]: Some([])}], frozen = {}, active = {}, pat = [42], budget = 1
+cc ef50fb3fb8a7497fa42775608496f68a014e4a1d410a6fa97f786056a646d730 # shrinks to tables = [{[107, 49, 53]: Some([])}, {[107, 49, 53]: None}], frozen = {}, active = {}, pat = [42], budget = 1, noise = 1
+cc 5b7b06bd0fd3961321e535472634195ae75bd5c0b693a09f8854cca35f6cd3cd # shrinks to tables = [{[107, 48, 48]: None, [107, 48, 49]: None, [107, 49, 52]: Some([])}], frozen = {[107, 49, 52]: None}, active = {}, pat = [42], budget = 1, noise = 7113039758645381398

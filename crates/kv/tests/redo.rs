@@ -28,14 +28,15 @@ struct Full;
 
 impl Log for MemLog {
     type Error = Full;
-    fn append(&mut self, parts: &[&[u8]]) -> Result<(), Full> {
+    fn append(&mut self, parts: &[&[u8]]) -> Result<u64, Full> {
         let n = self.attempts;
         self.attempts += 1;
         if self.refuse.contains(&n) {
             return Err(Full);
         }
         self.records.push(parts.concat());
-        Ok(())
+        // LSNs from 1, one per record.
+        Ok(self.records.len() as u64)
     }
 }
 

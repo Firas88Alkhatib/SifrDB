@@ -62,10 +62,11 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 - [x] **7.2 SSTable**: [notes](history.md#72-sstable) (cargo-fuzz targets in 7.2b)
 - [x] **7.2b Fuzzing**: [notes](history.md#72b-fuzzing)
 - [x] **7.3a `crates/lsm`**: [notes](history.md#73a-crateslsm) (layout, manifest, flush and recovery logic, host only)
-- [ ] **7.3b LSM in the kernel**: the hash store becomes the memtable (frozen and flushed by a task per core), the WAL
-  is reused after checkpoints (no more `-ERR WAL full` while the disk has room), a GET that misses memory reads the
-  tables from NVMe asynchronously, boot recovers from manifest + WAL. Tests: QEMU tests, the E2E crash loop with
-  flushes and a dataset larger than the memtable.
+- [x] **7.3b-i Store as memtable**: [notes](history.md#73b-i-store-as-memtable) (host logic in `crates/kv`)
+- [ ] **7.3b-ii LSM in the kernel**: the store becomes the memtable (frozen and flushed by a task per core), the WAL is
+  reused after checkpoints (no more `-ERR WAL full` while the disk has room), reads that miss memory go to the tables
+  on NVMe asynchronously, boot recovers from manifest + WAL. Tests: QEMU tests, the E2E crash loop with flushes and a
+  dataset larger than the memtable, bench.
 - [ ] **7.4 Compaction and block cache**: leveled compaction. Tests: proptest model check of the whole engine against
   `BTreeMap`, space amplification bounds.
 

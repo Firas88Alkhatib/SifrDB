@@ -456,7 +456,7 @@ struct Probe<'a> {
 fn loans_here(probe: usize) -> u64 {
     // SAFETY: `probe` points to a `Probe` on the caller's stack, which waits in `run_on` until this returns.
     let p = unsafe { &*(probe as *const Probe<'_>) };
-    with_store(|s| s.get(p.hash, p.key).map_or(u64::MAX, |v| v.loans() as u64)).unwrap_or(u64::MAX - 1)
+    with_store(|s| s.active().get(p.hash, p.key).map_or(u64::MAX, |v| v.loans() as u64)).unwrap_or(u64::MAX - 1)
 }
 
 fn loans_of(owner: usize, key: &[u8]) -> u64 {
@@ -1005,7 +1005,8 @@ fn fill_to_cap(_: usize) -> u64 {
     let small = vec![me as u8; 30_000];
     let big = vec![!(me as u8); 1 << 20];
     let key = |i: usize| format!("capfill:{me}:{i}");
-    with_store(|s| {
+    with_store(|m| {
+        let s = m.active_mut();
         let start = s.used();
         let mut stored = 0;
         loop {

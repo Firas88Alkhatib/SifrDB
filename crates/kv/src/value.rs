@@ -200,6 +200,20 @@ impl Value {
         Ok(fresh)
     }
 
+    /// A new value holding `a` followed by `b` (an APPEND whose base is not in the store: copied from a frozen store
+    /// or a table), with exactly their length as capacity (at least `MIN_CAP`).
+    pub fn try_concat_slices(a: &[u8], b: &[u8]) -> Result<Value, AllocError> {
+        let len = a.len().checked_add(b.len()).ok_or(AllocError)?;
+        let mut v = Value::with_capacity(len.max(MIN_CAP))?;
+        // SAFETY: the capacity holds `len` bytes; a fresh allocation does not overlap `a` or `b`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(a.as_ptr(), v.data_mut(), a.len());
+            core::ptr::copy_nonoverlapping(b.as_ptr(), v.data_mut().add(a.len()), b.len());
+            (*v.ptr.as_ptr()).len = len;
+        }
+        Ok(v)
+    }
+
     /// Replaces the contents with `data`, reusing the allocation when it is unique and large enough (copy-on-write
     /// otherwise). Used for INCR's decimal result.
     pub fn try_assign(&mut self, data: &[u8]) -> Result<(), AllocError> {

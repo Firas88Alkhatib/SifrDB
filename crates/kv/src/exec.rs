@@ -1,0 +1,435 @@
+//! Command execution on a core's [`Memtables`] (roadmap 7.3b-i; moved here from the kernel's `kv` module so it is
+//! host-testable): [`execute`] runs one [`Op`] through the log (if any) and gives its [`Outcome`], or says what it
+//! needs first.
+//!
+//! **Older values.** A command that needs a key's current value or existence (GET, GETSET, DEL for its count, EXISTS,
+//! INCR and family, APPEND, STRLEN, SET NX/XX, and per key multi-key DEL/EXISTS) and finds the key in no memtable,
+//! while older data may exist in the tables, cannot answer: [`execute`] returns [`Exec::Read`] with the index of the
+//! key, and nothing changed (not in the stores, not in the log). The caller reads the tables (`lsm::Get`) and runs it
+//! again with the result ([`Known`]); a multi-key command may ask for several keys, one at a time, before it applies
+//! anything (atomic per core). Plain SET is a blind write and never asks. DBSIZE with older data needs a merge scan
+//! ([`Exec::Scan`], [`scan`](crate::scan)).
+//!
+//! **The hit path.** A key found in the active store, or any key while nothing lies below, is answered at once with
+//! the same hash lookups as before and no allocation beyond the write's own; `known` is not consulted.
+//!
+//! The caller sequences commands on keys with a read pending ([`seq`](crate::seq)) and runs every command of a key in
+//! arrival order.
+
+use alloc::vec::Vec;
+
+use crate::{Cond, KvError, Log, Memtables, Older, Prev, Value, WriteError, logged::NoLog, redo};
+
+/// What a command does on its owner (the kernel's message flags, low byte: [`Op::code`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Op {
+    Get = 1,
+    Set,
+    SetNx,
+    SetXx,
+    GetSet,
+    Del,
+    Exists,
+    /// INCRBY by `n` (INCR, DECR, DECRBY too).
+    IncrBy,
+    Append,
+    Strlen,
+    /// DEL of the keys in a key list that this core owns.
+    DelMany,
+    ExistsMany,
+    DbSize,
+    FlushAll,
+}
+
+impl Op {
+    /// The op's code (`Op as u8`).
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_code(code: u8) -> Option<Op> {
+        Some(match code {
+            1 => Op::Get,
+            2 => Op::Set,
+            3 => Op::SetNx,
+            4 => Op::SetXx,
+            5 => Op::GetSet,
+            6 => Op::Del,
+            7 => Op::Exists,
+            8 => Op::IncrBy,
+            9 => Op::Append,
+            10 => Op::Strlen,
+            11 => Op::DelMany,
+            12 => Op::ExistsMany,
+            13 => Op::DbSize,
+            14 => Op::FlushAll,
+            _ => return None,
+        })
+    }
+
+    /// Whether the command takes a value (SET, GETSET, APPEND).
+    pub fn has_value(self) -> bool {
+        matches!(self, Op::Set | Op::SetNx | Op::SetXx | Op::GetSet | Op::Append)
+    }
+
+    /// Whether the command may write.
+    pub fn writes(self) -> bool {
+        !matches!(self, Op::Get | Op::Exists | Op::Strlen | Op::ExistsMany | Op::DbSize)
+    }
+}
+
+/// The keys of a multi-key command: `count` positions, of which `key(i)` gives `(hash, key)` for the ones this store
+/// owns (`None`: another core's).
+pub trait KeyList {
+    fn count(&self) -> usize;
+    fn key(&self, i: usize) -> Option<(u64, &[u8])>;
+}
+
+/// Every key of the list is this store's.
+impl KeyList for Vec<(u64, &[u8])> {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn key(&self, i: usize) -> Option<(u64, &[u8])> {
+        self.get(i).copied()
+    }
+}
+
+/// The arguments of one command.
+#[derive(Clone, Copy)]
+pub enum Args<'a> {
+    /// One key (with its hash), a value (SET, GETSET, APPEND) and a number (INCRBY's increment).
+    Key {
+        hash: u64,
+        key: &'a [u8],
+        value: &'a [u8],
+        n: i64,
+    },
+    /// Keys of several owners: this store takes the ones the list says are its own.
+    Keys(&'a dyn KeyList),
+    None,
+}
+
+/// A key's state in the tables, as a read (`lsm::Get`) found it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableState<'t> {
+    /// The value (bytes of the block read).
+    Value(&'t [u8]),
+    /// A tombstone.
+    Deleted,
+    /// No table has the key.
+    Absent,
+}
+
+/// The table states the caller has read for a command so far, by key index (0 for a one-key command).
+pub trait Known {
+    fn state(&self, i: usize) -> Option<TableState<'_>>;
+}
+
+/// Nothing read (and nothing to read: the first run of a command).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoTables;
+
+impl Known for NoTables {
+    fn state(&self, _: usize) -> Option<TableState<'_>> {
+        None
+    }
+}
+
+/// The table state of a one-key command.
+impl Known for TableState<'_> {
+    fn state(&self, i: usize) -> Option<TableState<'_>> {
+        (i == 0).then_some(*self)
+    }
+}
+
+/// Table states by key index.
+impl Known for Vec<Option<TableState<'_>>> {
+    fn state(&self, i: usize) -> Option<TableState<'_>> {
+        self.get(i).copied().flatten()
+    }
+}
+
+/// Why a command failed. Nothing changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error<E> {
+    Kv(KvError),
+    /// The log refused the record (full, I/O).
+    Log(E),
+}
+
+/// A command's result.
+#[derive(Debug)]
+pub enum Outcome<'s, E> {
+    Ok,
+    Nil,
+    Int(i64),
+    /// A value in a memtable (lend it, or copy it).
+    Value(&'s Value),
+    /// GETSET's old value, moved out of the active store (lend it with `into_loan`, or drop it).
+    Old(Value),
+    /// A value read from a table (the caller's block bytes).
+    Bytes(&'s [u8]),
+    Err(Error<E>),
+}
+
+/// What [`execute`] did.
+#[derive(Debug)]
+pub enum Exec<'s, E> {
+    Done(Outcome<'s, E>),
+    /// Key `i` (0 for a one-key command) must be read from the tables first ([`Known`]); nothing changed.
+    Read(usize),
+    /// DBSIZE with older data: a merge scan answers it ([`scan`](crate::scan)); nothing changed.
+    Scan,
+}
+
+impl<'s, E> Exec<'s, E> {
+    fn of<T>(r: Result<T, WriteError<E>>, f: impl FnOnce(T) -> Outcome<'s, E>) -> Self {
+        match r {
+            Ok(v) => Exec::Done(f(v)),
+            Err(WriteError::Kv(e)) => Exec::Done(Outcome::Err(Error::Kv(e))),
+            Err(WriteError::Log(e)) => Exec::Done(Outcome::Err(Error::Log(e))),
+            Err(WriteError::NeedsRead) => Exec::Read(0),
+        }
+    }
+}
+
+/// An unlogged write's error in the log's error type.
+fn widen<T, E>(r: Result<T, WriteError<core::convert::Infallible>>) -> Result<T, WriteError<E>> {
+    r.map_err(|e| match e {
+        WriteError::Kv(k) => WriteError::Kv(k),
+        WriteError::Log(i) => match i {},
+        WriteError::NeedsRead => WriteError::NeedsRead,
+    })
+}
+
+/// The reply to a value below the active store.
+fn older_value<'s, E>(o: Older<'s>) -> Outcome<'s, E> {
+    match o {
+        Older::Absent => Outcome::Nil,
+        Older::Frozen(v) => Outcome::Value(v),
+        Older::Table(b) => Outcome::Bytes(b),
+    }
+}
+
+/// Runs `op` on `mem` through `log` (`None`: no durability), with the table states read so far (`known`; module
+/// docs). `scratch` builds a multi-key DEL's record (reused; allocates only to grow).
+#[inline]
+pub fn execute<'s, L: Log>(
+    mem: &'s mut Memtables,
+    log: Option<&mut L>,
+    op: Op,
+    args: Args<'_>,
+    known: &'s dyn Known,
+    scratch: &mut Vec<u8>,
+) -> Exec<'s, L::Error> {
+    // GET first, whole: the most common command stays out of the general dispatch's stack frame, with one lookup.
+    if let (Op::Get, Args::Key { hash, key, .. }) = (op, &args) {
+        return match mem.active.lookup(*hash, key) {
+            crate::Found::Value(v) => Exec::Done(Outcome::Value(v)),
+            crate::Found::Tombstone => Exec::Done(Outcome::Nil),
+            crate::Found::Missing => match Memtables::below(&mem.frozen, mem.older, *hash, key) {
+                Some(o) => Exec::Done(older_value(o)),
+                None => match known.state(0) {
+                    Some(TableState::Value(b)) => Exec::Done(Outcome::Bytes(b)),
+                    Some(TableState::Deleted | TableState::Absent) => Exec::Done(Outcome::Nil),
+                    None => Exec::Read(0),
+                },
+            },
+        };
+    }
+    match (op, args) {
+        (Op::DbSize, _) => match mem.len_in_memory() {
+            Some(n) => Exec::Done(Outcome::Int(n as i64)),
+            None => Exec::Scan,
+        },
+        (Op::FlushAll, _) => {
+            // Logged first, then applied: `flush_all` cannot fail, so a logged FLUSHALL is never left unapplied.
+            // Its LSN goes to the emptied active store (the next flush's range covers it).
+            let lsn = match log {
+                Some(log) if mem.active.entries() > 0 || mem.older => match log.append(&[&[redo::FLUSH_ALL]]) {
+                    Ok(lsn) => Some(lsn),
+                    Err(e) => return Exec::Done(Outcome::Err(Error::Log(e))),
+                },
+                _ => None,
+            };
+            mem.flush_all();
+            if let Some(lsn) = lsn {
+                mem.active.note_lsn(lsn);
+            }
+            Exec::Done(Outcome::Ok)
+        }
+        (Op::DelMany | Op::ExistsMany, Args::Keys(keys)) => many(mem, log, op, keys, known, scratch),
+        (_, Args::Key { hash, key, value, n }) => one(mem, log, op, hash, key, value, n, known),
+        _ => Exec::Done(Outcome::Err(Error::Kv(KvError::Oom))),
+    }
+}
+
+/// A one-key command.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn one<'s, L: Log>(
+    mem: &'s mut Memtables,
+    log: Option<&mut L>,
+    op: Op,
+    hash: u64,
+    key: &[u8],
+    value: &[u8],
+    n: i64,
+    known: &'s dyn Known,
+) -> Exec<'s, L::Error> {
+    let Memtables { active, frozen, older, .. } = mem;
+    let older = *older;
+    let frozen = &*frozen;
+    // The key's state below the active store, asked for only on a miss there.
+    let below = || -> Option<Older<'s>> {
+        Memtables::below(frozen, older, hash, key).or_else(|| match known.state(0)? {
+            TableState::Value(b) => Some(Older::Table(b)),
+            TableState::Deleted | TableState::Absent => Some(Older::Absent),
+        })
+    };
+    // What a write over a miss gets at first: known absent when nothing lies below (no second lookup), else not
+    // known yet (`twice` asks `below` and runs it again).
+    let first = if older { None } else { Some(Older::Absent) };
+    let int = |v: usize| Outcome::Int(v as i64);
+    match op {
+        Op::Exists | Op::Strlen => {
+            let len = match active.lookup(hash, key) {
+                crate::Found::Value(v) => Some(v.len()),
+                crate::Found::Tombstone => None,
+                crate::Found::Missing => match below() {
+                    Some(o) => o.bytes().map(<[u8]>::len),
+                    None => return Exec::Read(0),
+                },
+            };
+            Exec::Done(if op == Op::Exists { int(usize::from(len.is_some())) } else { int(len.unwrap_or(0)) })
+        }
+        Op::Set | Op::SetNx | Op::SetXx => {
+            let cond = match op {
+                Op::SetNx => Cond::Nx,
+                Op::SetXx => Cond::Xx,
+                _ => Cond::Always,
+            };
+            let r = match log {
+                Some(log) => twice(first, below, |o| active.set_logged_over(log, hash, key, value, cond, o)),
+                None => twice(first, below, |o| widen(active.set_over(hash, key, value, cond, o))),
+            };
+            Exec::of(r, |set| if set { Outcome::Ok } else { Outcome::Nil })
+        }
+        Op::GetSet => {
+            let r = match log {
+                Some(log) => twice(first, below, |o| active.getset_logged_over(log, hash, key, value, o)),
+                None => twice(first, below, |o| widen(active.getset_over(hash, key, value, o))),
+            };
+            Exec::of(r, |prev| match prev {
+                Prev::Own(v) => Outcome::Old(v),
+                Prev::Older(o) => older_value(o),
+                Prev::None => Outcome::Nil,
+            })
+        }
+        Op::Del => {
+            let r = match log {
+                Some(log) => twice(first, below, |o| active.del_logged_over(log, hash, key, o)),
+                None => twice(first, below, |o| widen(active.del_over(hash, key, o))),
+            };
+            Exec::of(r, |hit| int(usize::from(hit)))
+        }
+        Op::IncrBy => {
+            let r = match log {
+                Some(log) => twice(first, below, |o| active.incr_logged_over(log, hash, key, n, o)),
+                None => twice(first, below, |o| widen(active.incr_over(hash, key, n, o))),
+            };
+            Exec::of(r, Outcome::Int)
+        }
+        Op::Append => {
+            let r = match log {
+                Some(log) => twice(first, below, |o| active.append_logged_over(log, hash, key, value, o)),
+                None => twice(first, below, |o| widen(active.append_over(hash, key, value, o))),
+            };
+            Exec::of(r, int)
+        }
+        // GET is answered in `execute`.
+        Op::Get | Op::DelMany | Op::ExistsMany | Op::DbSize | Op::FlushAll => {
+            Exec::Done(Outcome::Err(Error::Kv(KvError::Oom)))
+        }
+    }
+}
+
+/// Runs a write with the older state `first`; if it missed and `first` was not known, once more with `below`'s
+/// (or asks for a read). The store's methods take the older state as a plain value, so their hit path is one
+/// function for every caller (a closure argument made the hit path measurably slower).
+#[inline]
+fn twice<'o, T, E>(
+    first: Option<Older<'o>>,
+    below: impl FnOnce() -> Option<Older<'o>>,
+    mut write: impl FnMut(Option<Older<'o>>) -> Result<T, WriteError<E>>,
+) -> Result<T, WriteError<E>> {
+    match write(first) {
+        Err(WriteError::NeedsRead) if first.is_none() => match below() {
+            Some(o) => write(Some(o)),
+            None => Err(WriteError::NeedsRead),
+        },
+        r => r,
+    }
+}
+
+/// The first index before `i` that names `key`, if any.
+fn first_mention(keys: &dyn KeyList, i: usize, key: &[u8]) -> Option<usize> {
+    (0..i).find(|&j| keys.key(j).is_some_and(|(_, k)| k == key))
+}
+
+/// A multi-key DEL or EXISTS over the keys this store owns.
+fn many<'s, L: Log>(
+    mem: &'s mut Memtables,
+    log: Option<&mut L>,
+    op: Op,
+    keys: &dyn KeyList,
+    known: &'s dyn Known,
+    scratch: &mut Vec<u8>,
+) -> Exec<'s, L::Error> {
+    let Memtables { active, frozen, older, .. } = mem;
+    let older = *older;
+    let frozen = &*frozen;
+    // Whether key `i`, not in the active store, exists below it (`None`: read it first).
+    let below = |i: usize, hash: u64, key: &[u8]| -> Option<bool> {
+        match Memtables::below(frozen, older, hash, key) {
+            Some(o) => Some(o.bytes().is_some()),
+            // A key named twice is read once: a later mention takes the first one's state.
+            None => match known.state(i).or_else(|| first_mention(keys, i, key).and_then(|j| known.state(j)))? {
+                TableState::Value(_) => Some(true),
+                TableState::Deleted | TableState::Absent => Some(false),
+            },
+        }
+    };
+    if op == Op::ExistsMany {
+        // Every key first: a read asked for leaves nothing half done (reads are idempotent anyway).
+        let mut n = 0i64;
+        for i in 0..keys.count() {
+            let Some((hash, key)) = keys.key(i) else { continue };
+            let hit = match active.lookup(hash, key) {
+                crate::Found::Value(_) => true,
+                crate::Found::Tombstone => false,
+                crate::Found::Missing => match below(i, hash, key) {
+                    Some(b) => b,
+                    None => return Exec::Read(i),
+                },
+            };
+            n += i64::from(hit);
+        }
+        return Exec::Done(Outcome::Int(n));
+    }
+    // The first key whose state is not known: asked for before anything is applied.
+    for i in 0..keys.count() {
+        let Some((hash, key)) = keys.key(i) else { continue };
+        if matches!(active.lookup(hash, key), crate::Found::Missing) && below(i, hash, key).is_none() {
+            return Exec::Read(i);
+        }
+    }
+    let r = match log {
+        Some(log) => active.del_many_over(Some(log), keys, below, scratch),
+        None => widen(active.del_many_over::<NoLog>(None, keys, below, scratch)),
+    };
+    Exec::of(r, |n| Outcome::Int(n as i64))
+}

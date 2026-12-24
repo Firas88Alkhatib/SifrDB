@@ -15,7 +15,8 @@ per core over tap, adaptive idle (ADR 0009), NVMe with a polled I/O queue pair a
 `crates/wal` (record format, group commit, recovery), a durable WAL per core on NVMe (replies released once durable,
 recovery at boot, `--wal on|off`) and an E2E crash loop); in M7, `crates/memtable` (7.1), our own per-core kernel
 heap (`crates/heap`, 7.1b), the SSTable format (`crates/sstable`, 7.2), fuzzing (`fuzz/`, `cargo xtask fuzz`, 7.2b)
-and `crates/lsm` (layout, manifest, flush, recovery; host only, 7.3a) are done; next: roadmap 7.3b (LSM in the kernel).
+`crates/lsm` (layout, manifest, flush, recovery; host only, 7.3a) and the store as memtable (`crates/kv`: execution,
+freeze, sequencer, merge scan; 7.3b-i) are done; next: roadmap 7.3b-ii (LSM in the kernel).
 Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work

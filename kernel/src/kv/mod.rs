@@ -58,7 +58,11 @@ use core::{
     sync::atomic::{AtomicPtr, AtomicU64, Ordering},
 };
 
-use kvstore::{Cond, KvError, Loan, Store};
+use kvstore::{
+    KvError, Loan, Memtables,
+    exec::{self, NoTables},
+    logged::NoLog,
+};
 use shard::KeyHasher;
 use spin::Once;
 
@@ -87,11 +91,12 @@ pub fn hasher() -> KeyHasher {
     *HASHER.get().unwrap_or(&KeyHasher::new(0))
 }
 
-/// One core's store, used only by that core. `lent` refuses a nested borrow (a handler re-entering the server's own
-/// use of the store, which cannot happen today: the device poll and the mesh poll never nest).
+/// One core's memtables (`kvstore::Memtables`: the store; no tables exist yet, roadmap 7.3b-ii), used only by that
+/// core. `lent` refuses a nested borrow (a handler re-entering the server's own use of the store, which cannot happen
+/// today: the device poll and the mesh poll never nest).
 struct OwnedStore {
     lent: Cell<bool>,
-    store: UnsafeCell<Store>,
+    store: UnsafeCell<Memtables>,
 }
 
 /// Each core's store, written once by that core in `init`, then only read (by that core): no false sharing.
@@ -161,14 +166,14 @@ fn setup_store(cap: usize) -> u64 {
     if !slot.load(Ordering::Relaxed).is_null() {
         return 1;
     }
-    let store = Box::new(OwnedStore { lent: Cell::new(false), store: UnsafeCell::new(Store::new(cap)) });
+    let store = Box::new(OwnedStore { lent: Cell::new(false), store: UnsafeCell::new(Memtables::new(cap)) });
     slot.store(Box::into_raw(store), Ordering::Release);
     1
 }
 
-/// Runs `f` on this core's store; `None` before `init` (or on a core without one).
+/// Runs `f` on this core's memtables; `None` before `init` (or on a core without one).
 #[inline]
-fn with_store<R>(f: impl FnOnce(&mut Store) -> R) -> Option<R> {
+fn with_store<R>(f: impl FnOnce(&mut Memtables) -> R) -> Option<R> {
     let p = STORES.get(get_cpu_id())?.load(Ordering::Acquire);
     // SAFETY: a non-null pointer is this core's leaked `OwnedStore`, never freed; only this core uses it.
     let owned = unsafe { p.as_ref() }?;
@@ -183,7 +188,8 @@ fn with_store<R>(f: impl FnOnce(&mut Store) -> R) -> Option<R> {
 #[cfg(test)]
 pub(crate) fn set_memory_cap(cpu: usize, cap: usize) -> usize {
     fn set(cap: usize) -> u64 {
-        with_store(|s| {
+        with_store(|m| {
+            let s = m.active_mut();
             let old = s.cap();
             s.set_cap(cap);
             old as u64
@@ -193,48 +199,12 @@ pub(crate) fn set_memory_cap(cpu: usize, cap: usize) -> usize {
     if cpu == get_cpu_id() { set(cap) as usize } else { crate::run_on(cpu, set, cap).unwrap_or(0) as usize }
 }
 
-/// What a command does on its owner (the message's `flags`, low byte).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum Op {
-    Get = 1,
-    Set,
-    SetNx,
-    SetXx,
-    GetSet,
-    Del,
-    Exists,
-    /// INCRBY by `n` (INCR, DECR, DECRBY too).
-    IncrBy,
-    Append,
-    Strlen,
-    /// DEL of the keys in a `KeyRef` list that this core owns.
-    DelMany,
-    ExistsMany,
-    DbSize,
-    FlushAll,
-}
+/// What a command does on its owner (the message's `flags`, low byte: `Op::code`).
+pub(crate) use kvstore::exec::Op;
 
-impl Op {
-    fn from_flags(flags: u32) -> Option<Op> {
-        Some(match flags & 0xFF {
-            1 => Op::Get,
-            2 => Op::Set,
-            3 => Op::SetNx,
-            4 => Op::SetXx,
-            5 => Op::GetSet,
-            6 => Op::Del,
-            7 => Op::Exists,
-            8 => Op::IncrBy,
-            9 => Op::Append,
-            10 => Op::Strlen,
-            11 => Op::DelMany,
-            12 => Op::ExistsMany,
-            13 => Op::DbSize,
-            14 => Op::FlushAll,
-            _ => return None,
-        })
-    }
+/// The op of a request message's flags.
+fn op_from_flags(flags: u32) -> Option<Op> {
+    Op::from_code((flags & 0xFF) as u8)
 }
 
 /// One key of a multi-key command, lent to its owner (pointer and length into the requester's buffers).
@@ -352,13 +322,15 @@ impl Outcome {
     /// A value's reply: copied if small, else lent.
     fn value(v: &kvstore::Value) -> Outcome {
         let data = v.as_slice();
-        if data.len() <= SMALL {
-            let mut bytes = [0; SMALL];
-            bytes[..data.len()].copy_from_slice(data);
-            Outcome::Small { len: data.len() as u8, bytes }
-        } else {
-            Outcome::lent(v.lend(), data.len())
-        }
+        if data.len() <= SMALL { Outcome::small(data) } else { Outcome::lent(v.lend(), data.len()) }
+    }
+
+    /// At most `SMALL` bytes, copied.
+    fn small(data: &[u8]) -> Outcome {
+        let len = data.len().min(SMALL);
+        let mut bytes = [0; SMALL];
+        bytes[..len].copy_from_slice(&data[..len]);
+        Outcome::Small { len: len as u8, bytes }
     }
 
     fn lent(loan: Loan, len: usize) -> Outcome {
@@ -435,17 +407,94 @@ pub(crate) fn execute(op: Op, args: Args<'_>) -> Result<Outcome, Busy> {
         let bound = record_bound(op, &args, me);
         let room = if bound == 0 { Ok(()) } else { wal::reserve(bound) };
         match room {
-            Ok(()) => with_store(|s| wal::with_log(|log, scratch| run_logged(s, log, scratch, op, args, me))).flatten(),
+            Ok(()) => with_store(|m| {
+                wal::with_log(|log, scratch| {
+                    with_args(args, me, |a| outcome(exec::execute(m, Some(log), op, a, &NoTables, scratch)))
+                })
+            })
+            .flatten(),
             Err(wal::Room::Busy) => return Err(Busy),
             Err(wal::Room::Fail(f)) => Some(Outcome::Err(f)),
         }
     } else {
-        with_store(|s| run(s, op, args, me))
+        // Without a log no record is built: an empty scratch that never allocates.
+        with_store(|m| {
+            with_args(args, me, |a| {
+                outcome(exec::execute::<NoLog>(m, None, op, a, &NoTables, &mut alloc::vec::Vec::new()))
+            })
+        })
     };
     if let Some(c) = EXECUTED.get(me) {
         c.0.store(c.0.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
     Ok(out.unwrap_or(Outcome::Err(Fail::Internal)))
+}
+
+/// The keys of a multi-key command that core `me` owns (of `cores`), lent by the requester.
+struct OwnedKeys<'a> {
+    keys: &'a [KeyRef],
+    cores: usize,
+    me: usize,
+}
+
+impl exec::KeyList for OwnedKeys<'_> {
+    fn count(&self) -> usize {
+        self.keys.len()
+    }
+
+    fn key(&self, i: usize) -> Option<(u64, &[u8])> {
+        let k = self.keys.get(i)?;
+        // SAFETY: every key is in memory its lender owns and does not touch until this request's answer (module
+        // docs), or in the caller's own bytes for a local command.
+        (shard::owner(k.hash, self.cores) == self.me).then(|| (k.hash, unsafe { slice::from_raw_parts(k.ptr, k.len) }))
+    }
+}
+
+/// `f` with the arguments as `kvstore::exec` takes them.
+#[inline]
+fn with_args<R>(args: Args<'_>, me: usize, f: impl FnOnce(exec::Args<'_>) -> R) -> R {
+    match args {
+        Args::Key { hash, key, value, n } => f(exec::Args::Key { hash, key, value, n }),
+        Args::Keys { keys, cores } => f(exec::Args::Keys(&OwnedKeys { keys, cores, me })),
+        Args::None => f(exec::Args::None),
+    }
+}
+
+/// A command's result as it travels back (copied if small, else lent). A table read or a merge scan cannot be asked
+/// for: no tables exist yet (roadmap 7.3b-ii).
+#[inline]
+fn outcome<E: Into<Fail>>(e: exec::Exec<'_, E>) -> Outcome {
+    let o = match e {
+        exec::Exec::Done(o) => o,
+        exec::Exec::Read(_) | exec::Exec::Scan => return Outcome::Err(Fail::Internal),
+    };
+    match o {
+        exec::Outcome::Ok => Outcome::Ok,
+        exec::Outcome::Nil => Outcome::Nil,
+        exec::Outcome::Int(v) => Outcome::Int(v),
+        exec::Outcome::Value(v) => Outcome::value(v),
+        exec::Outcome::Old(old) if old.len() <= SMALL => Outcome::value(&old),
+        exec::Outcome::Old(old) => {
+            let len = old.len();
+            Outcome::lent(old.into_loan(), len)
+        }
+        exec::Outcome::Bytes(b) if b.len() <= SMALL => Outcome::small(b),
+        exec::Outcome::Bytes(b) => match kvstore::Value::try_from_slice(b) {
+            Ok(v) => {
+                let len = v.len();
+                Outcome::lent(v.into_loan(), len)
+            }
+            Err(_) => Outcome::Err(Fail::Oom),
+        },
+        exec::Outcome::Err(exec::Error::Kv(e)) => Outcome::Err(e.into()),
+        exec::Outcome::Err(exec::Error::Log(e)) => Outcome::Err(e.into()),
+    }
+}
+
+impl From<core::convert::Infallible> for Fail {
+    fn from(i: core::convert::Infallible) -> Fail {
+        match i {}
+    }
 }
 
 /// The longest redo record `op` can log on core `me` (0: it logs nothing): `kvstore::redo`'s layouts.
@@ -473,120 +522,6 @@ pub(crate) fn del_many_bound(keys: &[KeyRef], cores: usize, me: usize) -> usize 
     if n == 0 { 0 } else { 1 + bytes }
 }
 
-/// `run` through the log `log` (module docs, "Durability"): the same results, every change logged before it is
-/// applied.
-fn run_logged(
-    s: &mut Store,
-    log: &mut wal::WalLog<'_>,
-    scratch: &mut alloc::vec::Vec<u8>,
-    op: Op,
-    args: Args<'_>,
-    me: usize,
-) -> Outcome {
-    use kvstore::LoggedError;
-    let fail = |e: LoggedError<wal::LogRefusal>| match e {
-        LoggedError::Kv(e) => Outcome::Err(e.into()),
-        LoggedError::Log(r) => Outcome::Err(r.into()),
-    };
-    let int = |v: usize| Outcome::Int(v as i64);
-    match (op, args) {
-        (Op::FlushAll, _) => s.flush_logged(log).map_or_else(|r| Outcome::Err(r.into()), |()| Outcome::Ok),
-        (Op::DelMany, Args::Keys { keys, cores }) => {
-            let mine = keys.iter().filter(|k| shard::owner(k.hash, cores) == me).map(|k| {
-                // SAFETY: as in `run`: every key is in memory its lender owns and does not touch until this request's
-                // answer, or in the caller's own bytes for a local command.
-                (k.hash, unsafe { slice::from_raw_parts(k.ptr, k.len) })
-            });
-            s.del_many_logged(log, mine, scratch).map_or_else(fail, int)
-        }
-        (Op::Set | Op::SetNx | Op::SetXx, Args::Key { hash, key, value, .. }) => {
-            let cond = match op {
-                Op::SetNx => Cond::Nx,
-                Op::SetXx => Cond::Xx,
-                _ => Cond::Always,
-            };
-            match s.set_logged(log, hash, key, value, cond) {
-                Ok(true) => Outcome::Ok,
-                Ok(false) => Outcome::Nil,
-                Err(e) => fail(e),
-            }
-        }
-        (Op::GetSet, Args::Key { hash, key, value, .. }) => match s.getset_logged(log, hash, key, value) {
-            Ok(None) => Outcome::Nil,
-            Ok(Some(old)) if old.len() <= SMALL => Outcome::value(&old),
-            Ok(Some(old)) => {
-                let len = old.len();
-                Outcome::lent(old.into_loan(), len)
-            }
-            Err(e) => fail(e),
-        },
-        (Op::Del, Args::Key { hash, key, .. }) => {
-            s.del_logged(log, hash, key).map_or_else(|r| Outcome::Err(r.into()), |hit| int(usize::from(hit)))
-        }
-        (Op::IncrBy, Args::Key { hash, key, n, .. }) => {
-            s.incr_by_logged(log, hash, key, n).map_or_else(fail, Outcome::Int)
-        }
-        (Op::Append, Args::Key { hash, key, value, .. }) => {
-            s.append_logged(log, hash, key, value).map_or_else(fail, int)
-        }
-        // Reads log nothing.
-        _ => run(s, op, args, me),
-    }
-}
-
-fn run(s: &mut Store, op: Op, args: Args<'_>, me: usize) -> Outcome {
-    let int = |v: usize| Outcome::Int(v as i64);
-    match (op, args) {
-        (Op::DbSize, _) => int(s.len()),
-        (Op::FlushAll, _) => {
-            s.flush();
-            Outcome::Ok
-        }
-        (Op::DelMany | Op::ExistsMany, Args::Keys { keys, cores }) => {
-            let mut n = 0;
-            for k in keys.iter().filter(|k| shard::owner(k.hash, cores) == me) {
-                // SAFETY: every key is in memory its lender owns and does not touch until this request's answer
-                // (module docs), or in the caller's own bytes for a local command.
-                let key = unsafe { slice::from_raw_parts(k.ptr, k.len) };
-                let hit = if op == Op::DelMany { s.del(k.hash, key) } else { s.exists(k.hash, key) };
-                n += usize::from(hit);
-            }
-            int(n)
-        }
-        (_, Args::Key { hash, key, value, n }) => match op {
-            Op::Get => s.get(hash, key).map_or(Outcome::Nil, Outcome::value),
-            Op::Set | Op::SetNx | Op::SetXx => {
-                let cond = match op {
-                    Op::SetNx => Cond::Nx,
-                    Op::SetXx => Cond::Xx,
-                    _ => Cond::Always,
-                };
-                match s.set(hash, key, value, cond) {
-                    Ok(true) => Outcome::Ok,
-                    Ok(false) => Outcome::Nil,
-                    Err(e) => Outcome::Err(e.into()),
-                }
-            }
-            Op::GetSet => match s.getset(hash, key, value) {
-                Ok(None) => Outcome::Nil,
-                Ok(Some(old)) if old.len() <= SMALL => Outcome::value(&old),
-                Ok(Some(old)) => {
-                    let len = old.len();
-                    Outcome::lent(old.into_loan(), len)
-                }
-                Err(e) => Outcome::Err(e.into()),
-            },
-            Op::Del => int(usize::from(s.del(hash, key))),
-            Op::Exists => int(usize::from(s.exists(hash, key))),
-            Op::IncrBy => s.incr_by(hash, key, n).map_or_else(|e| Outcome::Err(e.into()), Outcome::Int),
-            Op::Append => s.append(hash, key, value).map_or_else(|e| Outcome::Err(e.into()), int),
-            Op::Strlen => int(s.strlen(hash, key)),
-            _ => Outcome::Err(Fail::Internal),
-        },
-        _ => Outcome::Err(Fail::Internal),
-    }
-}
-
 /// Keys of at most this many bytes travel inside the request message itself (5 payload words).
 pub const INLINE_KEY: usize = 40;
 
@@ -606,13 +541,6 @@ pub(crate) enum KeyArg<'a> {
     Lent { ptr: *const u8, len: usize },
 }
 
-impl Op {
-    /// Whether the command takes a value (SET, GETSET, APPEND): the message's value record.
-    fn has_value(self) -> bool {
-        matches!(self, Op::Set | Op::SetNx | Op::SetXx | Op::GetSet | Op::Append)
-    }
-}
-
 /// Flags bits holding an inline key's length plus one (0: the key is lent). Clear of the reactor's bits (28..32).
 const INLINE_SHIFT: u32 = 8;
 
@@ -621,7 +549,7 @@ const INLINE_SHIFT: u32 = 8;
 /// key: `[hash, key ptr, key len, value record, n, 0]`. `value`: null for none.
 pub(crate) fn key_message(op: Op, hash: u64, key: KeyArg<'_>, value: *const Lent, n: i64) -> Message {
     let mut m = Message::new(crate::reactor::kinds::KV, 0);
-    m.flags = op as u32;
+    m.flags = u32::from(op.code());
     let word5 = if op.has_value() { value as u64 } else { n as u64 };
     match key {
         KeyArg::Inline(k) => {
@@ -643,7 +571,7 @@ pub(crate) fn key_message(op: Op, hash: u64, key: KeyArg<'_>, value: *const Lent
 /// The request message of a multi-key command: `keys` (`n` entries, each key lent) in owned memory.
 pub(crate) fn keys_message(op: Op, keys: *const KeyRef, n: usize, cores: usize) -> Message {
     let mut m = Message::new(crate::reactor::kinds::KV, 0);
-    m.flags = op as u32;
+    m.flags = u32::from(op.code());
     m.payload = [keys as u64, n as u64, cores as u64, 0, 0, 0];
     m
 }
@@ -651,7 +579,7 @@ pub(crate) fn keys_message(op: Op, keys: *const KeyRef, n: usize, cores: usize) 
 /// The request message of a command without arguments (DBSIZE, FLUSHALL).
 pub(crate) fn bare_message(op: Op) -> Message {
     let mut m = Message::new(crate::reactor::kinds::KV, 0);
-    m.flags = op as u32;
+    m.flags = u32::from(op.code());
     m
 }
 
@@ -676,7 +604,7 @@ pub(crate) fn reply_message(outcome: Outcome) -> Message {
 /// Decodes a `KV` request and runs it here (`execute`).
 pub(crate) fn run_request(m: &Message) -> Result<Outcome, Busy> {
     let p = &m.payload;
-    match Op::from_flags(m.flags) {
+    match op_from_flags(m.flags) {
         None => Ok(Outcome::Err(Fail::Internal)),
         Some(op @ (Op::DelMany | Op::ExistsMany)) => {
             // SAFETY: the key list (`p[0]`, `p[1]` entries) and every key in it are memory the requester owns and

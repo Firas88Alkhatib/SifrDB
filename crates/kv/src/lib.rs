@@ -1,7 +1,8 @@
-//! SifrDB's per-core in-memory string store (roadmap 4.5, ADR 0005): one [`Store`] per core, touched only by that
-//! core. The table is a `hashbrown::HashTable` keyed by a hash the caller supplies (the one `crates/shard` computed
-//! once to route the key), so a key is hashed once per request. Values are [`Value`]s: reference counted by their
-//! owner, lent zero-copy to readers ([`Loan`]) and copied on write while lent.
+//! SifrDB's per-core in-memory string store (roadmap 4.5, ADR 0005), the memtable of the core's LSM engine (roadmap
+//! 7.3b, ADR 0010): one [`Store`] per core, touched only by that core. The table is a `hashbrown::HashTable` keyed by
+//! a hash the caller supplies (the one `crates/shard` computed once to route the key), so a key is hashed once per
+//! request. Values are [`Value`]s: reference counted by their owner, lent zero-copy to readers ([`Loan`]) and copied
+//! on write while lent.
 //!
 //! **Memory.** Every entry is charged [`entry_cost`]: its key, its value's allocation (each rounded as the kernel heap
 //! rounds it, [`heap_cost`]) and a fixed overhead for the table slot and the headers. A write that would grow the store
@@ -10,23 +11,36 @@
 //! value, a refused NX) is never refused. A value still lent when it leaves the table stops being charged at once; its
 //! bytes are freed when the last loan returns.
 //!
+//! **As a memtable** ([`Memtables`], roadmap 7.3b-i). Once older data may live below the store (SSTables, or a frozen
+//! store being flushed), a delete cannot just drop the key: it leaves a *tombstone* (an entry without a value, charged
+//! as an entry with an empty value) that shadows the older copies, and a command that needs a key's old value finds
+//! out that the store does not know it ([`exec`]). The store records the LSN range of the log records it holds.
+//!
 //! `no_std` + `alloc`. Allocation is fallible everywhere (`try_reserve`, checked layouts): an out-of-memory heap gives
-//! an error, never a panic.
+//! an error, never a panic (the one exception: [`Memtables::freeze`]'s small `Rc`).
 
 #![no_std]
 
 extern crate alloc;
 
+pub mod exec;
 pub mod fifo;
+pub mod glob;
 pub mod logged;
+pub mod mem;
 pub mod redo;
+pub mod scan;
+pub mod seq;
 pub mod value;
 
 use alloc::boxed::Box;
+use core::convert::Infallible;
 
+pub use exec::{Exec, Outcome};
 pub use fifo::Fifo;
 use hashbrown::HashTable;
 pub use logged::{Log, LoggedError};
+pub use mem::{FlushOrder, Memtables};
 pub use value::{AllocError, Loan, Value};
 
 /// Why a command failed on the store. Nothing changed in the store.
@@ -50,10 +64,11 @@ pub enum Cond {
     Xx,
 }
 
-struct Entry {
-    hash: u64,
-    key: Box<[u8]>,
-    value: Value,
+pub(crate) struct Entry {
+    pub(crate) hash: u64,
+    pub(crate) key: Box<[u8]>,
+    /// `None`: a tombstone.
+    pub(crate) value: Option<Value>,
 }
 
 /// Fixed bytes charged per entry besides its key and value bytes: the table slot (entry and control byte) and the
@@ -70,12 +85,96 @@ pub fn heap_cost(n: usize) -> usize {
 }
 
 const _: () = assert!(value::ALIGN <= heap::MIN_ALIGN && align_of::<Entry>() <= heap::MIN_ALIGN);
+// An entry is half a cache line (hash, boxed key, value): growing it costs every key's memory and the table's locality.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Entry>() == 32);
 
 /// What an entry with a `key_len`-byte key and `value_footprint` heap bytes of value costs ([`heap_cost`] of each
-/// allocation, plus [`ENTRY_OVERHEAD`]).
+/// allocation, plus [`ENTRY_OVERHEAD`]). A tombstone costs `entry_cost(key_len, 0)`.
 #[inline]
 pub fn entry_cost(key_len: usize, value_footprint: usize) -> usize {
     ENTRY_OVERHEAD.saturating_add(heap_cost(key_len)).saturating_add(heap_cost(value_footprint))
+}
+
+/// Charged heap bytes of an entry's value (0 for a tombstone).
+#[inline]
+fn value_cost(v: &Option<Value>) -> usize {
+    v.as_ref().map_or(0, |v| heap_cost(v.footprint()))
+}
+
+/// A key's state in one store.
+#[derive(Clone, Copy, Debug)]
+pub enum Found<'a> {
+    Value(&'a Value),
+    /// A tombstone: deleted here, which shadows older copies.
+    Tombstone,
+    /// The store does not have the key (older layers may).
+    Missing,
+}
+
+/// A key's state below the store a write goes to: in a frozen store, or in the tables (a read the caller did).
+#[derive(Clone, Copy, Debug)]
+pub enum Older<'o> {
+    /// Absent, or deleted.
+    Absent,
+    Frozen(&'o Value),
+    Table(&'o [u8]),
+}
+
+impl<'o> Older<'o> {
+    #[inline]
+    pub fn bytes(&self) -> Option<&'o [u8]> {
+        match *self {
+            Older::Absent => None,
+            Older::Frozen(v) => Some(v.as_slice()),
+            Older::Table(b) => Some(b),
+        }
+    }
+}
+
+/// A write's previous value, as GETSET replies it.
+#[derive(Debug)]
+pub enum Prev<'o> {
+    /// The value was in this store (moved out: lend it or drop it).
+    Own(Value),
+    /// The key was not in this store: its older state.
+    Older(Older<'o>),
+    /// A tombstone in this store.
+    None,
+}
+
+/// Why a write that may need a key's older state failed. Nothing changed (in the store, or in the log).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteError<E> {
+    Kv(KvError),
+    Log(E),
+    /// The key is not in this store, and its older state is not known yet: read the tables, then run it again.
+    NeedsRead,
+}
+
+impl<E> From<KvError> for WriteError<E> {
+    fn from(e: KvError) -> Self {
+        WriteError::Kv(e)
+    }
+}
+
+/// An older state that is known to be absent (a store with nothing below it).
+#[inline]
+pub(crate) fn no_older<'o>() -> Option<Older<'o>> {
+    Some(Older::Absent)
+}
+
+/// A `WriteError` of an unlogged write whose older state was supplied: only the store's own errors are possible.
+#[inline]
+pub(crate) fn kv_only(e: WriteError<Infallible>) -> KvError {
+    match e {
+        WriteError::Kv(e) => e,
+        WriteError::Log(i) => match i {},
+        WriteError::NeedsRead => {
+            debug_assert!(false, "kv: an older state was supplied, yet a read was asked for");
+            KvError::Oom
+        }
+    }
 }
 
 /// One core's keys and values (module docs).
@@ -83,6 +182,12 @@ pub struct Store {
     table: HashTable<Entry>,
     used: usize,
     cap: usize,
+    /// Tombstones in the table.
+    dead: usize,
+    /// Deletes leave tombstones (older data may exist below this store).
+    tombstones: bool,
+    /// The lowest and highest LSN of the log records applied to this store.
+    lsns: Option<(u64, u64)>,
 }
 
 /// Whether an entry going from `old` to `new` charged bytes is allowed in a store using `used` of `cap` (module
@@ -123,13 +228,23 @@ pub fn format_i64(v: i64, buf: &mut [u8; 20]) -> &[u8] {
     &buf[i..]
 }
 
+/// INCRBY's new value over a base (`None`: the key is absent, 0).
+#[inline]
+fn incr_result(base: Option<&[u8]>, delta: i64) -> Result<i64, KvError> {
+    let current = match base {
+        Some(b) => resp::parse_i64(b).ok_or(KvError::NotInteger)?,
+        None => 0,
+    };
+    current.checked_add(delta).ok_or(KvError::Overflow)
+}
+
 impl Store {
     /// An empty store that may use up to `cap` bytes (as charged by [`entry_cost`]). Allocates nothing yet.
     pub fn new(cap: usize) -> Store {
-        Store { table: HashTable::new(), used: 0, cap }
+        Store { table: HashTable::new(), used: 0, cap, dead: 0, tombstones: false, lsns: None }
     }
 
-    /// Bytes charged now.
+    /// Bytes charged now (tombstones included).
     pub fn used(&self) -> usize {
         self.used
     }
@@ -143,13 +258,47 @@ impl Store {
         self.cap = cap;
     }
 
-    /// Keys stored.
+    /// Keys stored with a value (tombstones are not keys).
     pub fn len(&self) -> usize {
-        self.table.len()
+        self.table.len() - self.dead
     }
 
     pub fn is_empty(&self) -> bool {
-        self.table.is_empty()
+        self.len() == 0
+    }
+
+    /// Entries, tombstones included.
+    pub fn entries(&self) -> usize {
+        self.table.len()
+    }
+
+    /// Tombstones stored.
+    pub fn tombstones(&self) -> usize {
+        self.dead
+    }
+
+    /// Whether deletes leave tombstones.
+    pub fn keeps_tombstones(&self) -> bool {
+        self.tombstones
+    }
+
+    /// Makes deletes leave tombstones (`true`) or drop the key (`false`; tombstones already stored stay).
+    pub fn set_tombstones(&mut self, on: bool) {
+        self.tombstones = on;
+    }
+
+    /// The lowest and highest LSN of the log records applied to the store (`None`: none, or no log).
+    pub fn lsn_range(&self) -> Option<(u64, u64)> {
+        self.lsns
+    }
+
+    /// Records that the log record `lsn` was applied to the store (LSNs only grow).
+    #[inline]
+    pub fn note_lsn(&mut self, lsn: u64) {
+        self.lsns = Some(match self.lsns {
+            None => (lsn, lsn),
+            Some((lo, hi)) => (lo.min(lsn), hi.max(lsn)),
+        });
     }
 
     #[inline]
@@ -157,14 +306,24 @@ impl Store {
         self.table.find(hash, |e| e.hash == hash && *e.key == *key)
     }
 
+    /// The key's state here.
+    #[inline]
+    pub fn lookup(&self, hash: u64, key: &[u8]) -> Found<'_> {
+        match self.find(hash, key) {
+            Some(Entry { value: Some(v), .. }) => Found::Value(v),
+            Some(_) => Found::Tombstone,
+            None => Found::Missing,
+        }
+    }
+
     /// The value of `key` (`hash` is its key hash).
     #[inline]
     pub fn get(&self, hash: u64, key: &[u8]) -> Option<&Value> {
-        self.find(hash, key).map(|e| &e.value)
+        self.find(hash, key).and_then(|e| e.value.as_ref())
     }
 
     pub fn exists(&self, hash: u64, key: &[u8]) -> bool {
-        self.find(hash, key).is_some()
+        self.get(hash, key).is_some()
     }
 
     /// STRLEN: the value's length, 0 if absent.
@@ -173,129 +332,273 @@ impl Store {
     }
 
     /// Inserts a new entry (the key is absent); charges it.
-    fn insert_new(&mut self, hash: u64, key: &[u8], value: Value) -> Result<(), KvError> {
-        let cost = entry_cost(key.len(), value.footprint());
+    fn insert_new(&mut self, hash: u64, key: &[u8], value: Option<Value>) -> Result<(), KvError> {
+        let cost = entry_cost(key.len(), value.as_ref().map_or(0, Value::footprint));
         if !admits(self.used, self.cap, 0, cost) {
             return Err(KvError::Oom);
         }
         let key = boxed_key(key)?;
         self.table.try_reserve(1, rehash).map_err(|_| KvError::Oom)?;
+        let dead = value.is_none();
         // Room was reserved: no allocation here.
         self.table.insert_unique(hash, Entry { hash, key, value }, rehash);
         self.used += cost;
+        self.dead += usize::from(dead);
         Ok(())
+    }
+
+    /// A new value holding `data`, or the cap's or the heap's refusal, for an entry whose value is now `old` (one
+    /// hash lookup: the caller holds the entry).
+    #[inline]
+    fn new_value(used: usize, cap: usize, old: &Option<Value>, data: &[u8]) -> Result<Value, KvError> {
+        if !admits(used, cap, value_cost(old), heap_cost(Value::footprint_of(data.len()))) {
+            return Err(KvError::Oom);
+        }
+        Value::try_from_slice(data).map_err(|_| KvError::Oom)
     }
 
     /// SET with `cond`: whether it was set (`false`: NX found the key, or XX did not).
     pub fn set(&mut self, hash: u64, key: &[u8], data: &[u8], cond: Cond) -> Result<bool, KvError> {
+        self.set_over(hash, key, data, cond, no_older()).map_err(kv_only)
+    }
+
+    /// SET with `cond` over `older` (the key's state below this store, asked for only when the key is not here and
+    /// `cond` needs to know whether it exists; `None`: not known yet).
+    pub(crate) fn set_over<'o>(
+        &mut self,
+        hash: u64,
+        key: &[u8],
+        data: &[u8],
+        cond: Cond,
+        older: Option<Older<'o>>,
+    ) -> Result<bool, WriteError<Infallible>> {
+        let (used, cap) = (self.used, self.cap);
         match self.table.find_mut(hash, |e| e.hash == hash && *e.key == *key) {
-            Some(_) if cond == Cond::Nx => Ok(false),
-            None if cond == Cond::Xx => Ok(false),
-            Some(_) => {
-                self.replace(hash, key, data)?;
+            Some(e) => {
+                let live = e.value.is_some();
+                if (cond == Cond::Nx && live) || (cond == Cond::Xx && !live) {
+                    return Ok(false);
+                }
+                let value = Self::new_value(used, cap, &e.value, data)?;
+                self.used = used - value_cost(&e.value) + heap_cost(value.footprint());
+                self.dead -= usize::from(!live);
+                e.value = Some(value);
                 Ok(true)
             }
             None => {
+                if cond != Cond::Always {
+                    let exists = older.ok_or(WriteError::NeedsRead)?.bytes().is_some();
+                    if (cond == Cond::Nx) == exists {
+                        return Ok(false);
+                    }
+                }
                 let value = Value::try_from_slice(data).map_err(|_| KvError::Oom)?;
-                self.insert_new(hash, key, value)?;
+                self.insert_new(hash, key, Some(value))?;
                 Ok(true)
             }
         }
-    }
-
-    /// Replaces an existing key's value with a copy of `data`; returns the old value.
-    fn replace(&mut self, hash: u64, key: &[u8], data: &[u8]) -> Result<Value, KvError> {
-        let (cap, used) = (self.cap, self.used);
-        let entry = self.table.find_mut(hash, |e| e.hash == hash && *e.key == *key).ok_or(KvError::Oom)?;
-        let old_fp = heap_cost(entry.value.footprint());
-        let new_fp = heap_cost(Value::footprint_of(data.len()));
-        if !admits(used, cap, old_fp, new_fp) {
-            return Err(KvError::Oom);
-        }
-        let value = Value::try_from_slice(data).map_err(|_| KvError::Oom)?;
-        self.used = used - old_fp + heap_cost(value.footprint());
-        Ok(core::mem::replace(&mut entry.value, value))
     }
 
     /// GETSET: sets `key` to `data` and returns the old value (moved out: lend it or drop it).
     pub fn getset(&mut self, hash: u64, key: &[u8], data: &[u8]) -> Result<Option<Value>, KvError> {
-        if self.exists(hash, key) {
-            self.replace(hash, key, data).map(Some)
-        } else {
-            let value = Value::try_from_slice(data).map_err(|_| KvError::Oom)?;
-            self.insert_new(hash, key, value)?;
-            Ok(None)
+        match self.getset_over(hash, key, data, no_older()).map_err(kv_only)? {
+            Prev::Own(v) => Ok(Some(v)),
+            _ => Ok(None),
         }
+    }
+
+    /// GETSET over `older` (asked for when the key is not here: the reply is its older value).
+    pub(crate) fn getset_over<'o>(
+        &mut self,
+        hash: u64,
+        key: &[u8],
+        data: &[u8],
+        older: Option<Older<'o>>,
+    ) -> Result<Prev<'o>, WriteError<Infallible>> {
+        let (used, cap) = (self.used, self.cap);
+        if let Some(e) = self.table.find_mut(hash, |e| e.hash == hash && *e.key == *key) {
+            let value = Self::new_value(used, cap, &e.value, data)?;
+            self.used = used - value_cost(&e.value) + heap_cost(value.footprint());
+            return Ok(match e.value.replace(value) {
+                Some(old) => Prev::Own(old),
+                None => {
+                    self.dead -= 1;
+                    Prev::None
+                }
+            });
+        }
+        let prev = older.ok_or(WriteError::NeedsRead)?;
+        let value = Value::try_from_slice(data).map_err(|_| KvError::Oom)?;
+        self.insert_new(hash, key, Some(value))?;
+        Ok(Prev::Older(prev))
+    }
+
+    /// Deletes `key`: a tombstone, or no entry when the store keeps none. `Some(existed)`, `None` if the store has no
+    /// entry for it (one hash lookup).
+    fn delete_entry(&mut self, hash: u64, key: &[u8]) -> Option<bool> {
+        let Ok(mut occupied) = self.table.find_entry(hash, |e| e.hash == hash && *e.key == *key) else { return None };
+        let e = occupied.get_mut();
+        if e.value.is_none() {
+            return Some(false);
+        }
+        if self.tombstones {
+            self.used -= value_cost(&e.value);
+            e.value = None;
+            self.dead += 1;
+        } else {
+            let (e, _) = occupied.remove();
+            self.used -= entry_cost(e.key.len(), e.value.as_ref().map_or(0, Value::footprint));
+        }
+        Some(true)
     }
 
     /// DEL of one key: whether it existed.
     pub fn del(&mut self, hash: u64, key: &[u8]) -> bool {
-        match self.table.find_entry(hash, |e| e.hash == hash && *e.key == *key) {
-            Ok(occupied) => {
-                let (e, _) = occupied.remove();
-                self.used -= entry_cost(e.key.len(), e.value.footprint());
-                true
-            }
-            Err(_) => false,
+        self.delete_entry(hash, key).unwrap_or(false)
+    }
+
+    /// DEL over `older` (asked for when the key is not here: an older copy gets a tombstone, which may be refused by
+    /// the cap).
+    pub(crate) fn del_over<'o>(
+        &mut self,
+        hash: u64,
+        key: &[u8],
+        older: Option<Older<'o>>,
+    ) -> Result<bool, WriteError<Infallible>> {
+        if let Some(existed) = self.delete_entry(hash, key) {
+            return Ok(existed);
         }
+        if older.ok_or(WriteError::NeedsRead)?.bytes().is_none() {
+            return Ok(false);
+        }
+        self.insert_new(hash, key, None)?;
+        Ok(true)
     }
 
     /// INCRBY `delta` (INCR, DECR and DECRBY are this with 1, -1 and the negation): the new value. A missing key
     /// counts as 0.
     pub fn incr_by(&mut self, hash: u64, key: &[u8], delta: i64) -> Result<i64, KvError> {
+        self.incr_over(hash, key, delta, no_older()).map_err(kv_only)
+    }
+
+    /// INCRBY over `older` (asked for when the key is not here: its base).
+    pub(crate) fn incr_over<'o>(
+        &mut self,
+        hash: u64,
+        key: &[u8],
+        delta: i64,
+        older: Option<Older<'o>>,
+    ) -> Result<i64, WriteError<Infallible>> {
         let mut digits = [0u8; 20];
         let (cap, used) = (self.cap, self.used);
-        if let Some(entry) = self.table.find_mut(hash, |e| e.hash == hash && *e.key == *key) {
-            let current = resp::parse_i64(entry.value.as_slice()).ok_or(KvError::NotInteger)?;
-            let new = current.checked_add(delta).ok_or(KvError::Overflow)?;
+        if let Some(e) = self.table.find_mut(hash, |e| e.hash == hash && *e.key == *key) {
+            let new = incr_result(e.value.as_ref().map(Value::as_slice), delta)?;
             let text = format_i64(new, &mut digits);
-            let old_fp = heap_cost(entry.value.footprint());
-            if !admits(used, cap, old_fp, heap_cost(entry.value.footprint_after_assign(text.len()))) {
-                return Err(KvError::Oom);
+            match &mut e.value {
+                Some(v) => {
+                    let old_fp = heap_cost(v.footprint());
+                    if !admits(used, cap, old_fp, heap_cost(v.footprint_after_assign(text.len()))) {
+                        return Err(KvError::Oom.into());
+                    }
+                    v.try_assign(text).map_err(|_| KvError::Oom)?;
+                    self.used = used - old_fp + heap_cost(v.footprint());
+                }
+                None => {
+                    let value = Self::new_value(used, cap, &None, text)?;
+                    self.used = used + heap_cost(value.footprint());
+                    e.value = Some(value);
+                    self.dead -= 1;
+                }
             }
-            entry.value.try_assign(text).map_err(|_| KvError::Oom)?;
-            self.used = used - old_fp + heap_cost(entry.value.footprint());
             return Ok(new);
         }
-        let text = format_i64(delta, &mut digits);
+        let new = incr_result(older.ok_or(WriteError::NeedsRead)?.bytes(), delta)?;
+        let text = format_i64(new, &mut digits);
         let value = Value::try_from_slice(text).map_err(|_| KvError::Oom)?;
-        self.insert_new(hash, key, value)?;
-        Ok(delta)
+        self.insert_new(hash, key, Some(value))?;
+        Ok(new)
     }
 
     /// APPEND: the new length. A missing key is created.
     pub fn append(&mut self, hash: u64, key: &[u8], data: &[u8]) -> Result<usize, KvError> {
+        self.append_over(hash, key, data, no_older()).map_err(kv_only)
+    }
+
+    /// APPEND over `older` (asked for when the key is not here: its base, copied in front of `data`).
+    pub(crate) fn append_over<'o>(
+        &mut self,
+        hash: u64,
+        key: &[u8],
+        data: &[u8],
+        older: Option<Older<'o>>,
+    ) -> Result<usize, WriteError<Infallible>> {
         let (cap, used) = (self.cap, self.used);
-        if let Some(entry) = self.table.find_mut(hash, |e| e.hash == hash && *e.key == *key) {
-            let old_fp = heap_cost(entry.value.footprint());
-            let new_fp = heap_cost(entry.value.footprint_after_append(data.len()).map_err(|_| KvError::Oom)?);
-            if !admits(used, cap, old_fp, new_fp) {
-                return Err(KvError::Oom);
+        if let Some(e) = self.table.find_mut(hash, |e| e.hash == hash && *e.key == *key) {
+            match &mut e.value {
+                Some(v) => {
+                    let old_fp = heap_cost(v.footprint());
+                    let new_fp = heap_cost(v.footprint_after_append(data.len()).map_err(|_| KvError::Oom)?);
+                    if !admits(used, cap, old_fp, new_fp) {
+                        return Err(KvError::Oom.into());
+                    }
+                    v.try_append(data).map_err(|_| KvError::Oom)?;
+                    self.used = used - old_fp + heap_cost(v.footprint());
+                    return Ok(v.len());
+                }
+                None => {
+                    let value = Self::new_value(used, cap, &None, data)?;
+                    self.used = used + heap_cost(value.footprint());
+                    let len = value.len();
+                    e.value = Some(value);
+                    self.dead -= 1;
+                    return Ok(len);
+                }
             }
-            entry.value.try_append(data).map_err(|_| KvError::Oom)?;
-            self.used = used - old_fp + heap_cost(entry.value.footprint());
-            return Ok(entry.value.len());
         }
-        let value = Value::try_from_slice(data).map_err(|_| KvError::Oom)?;
+        let value = match older.ok_or(WriteError::NeedsRead)?.bytes() {
+            Some(base) => Value::try_concat_slices(base, data),
+            None => Value::try_from_slice(data),
+        }
+        .map_err(|_| KvError::Oom)?;
         let len = value.len();
-        self.insert_new(hash, key, value)?;
+        self.insert_new(hash, key, Some(value))?;
         Ok(len)
+    }
+
+    /// Makes `key` a tombstone whatever its state here (replay of a `Del` record over older data).
+    pub(crate) fn put_tombstone(&mut self, hash: u64, key: &[u8]) -> Result<(), KvError> {
+        match self.lookup(hash, key) {
+            Found::Value(_) => {
+                let keep = core::mem::replace(&mut self.tombstones, true);
+                let _ = self.delete_entry(hash, key);
+                self.tombstones = keep;
+                Ok(())
+            }
+            Found::Tombstone => Ok(()),
+            Found::Missing => self.insert_new(hash, key, None),
+        }
     }
 
     /// FLUSHALL: removes every key (lent values live on until their loans return). Frees the table.
     pub fn flush(&mut self) {
         self.table = HashTable::new();
         self.used = 0;
+        self.dead = 0;
     }
 
-    /// Every key and its value, in no particular order.
+    /// Every key and its value, in no particular order (tombstones left out).
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &Value)> {
-        self.table.iter().map(|e| (&*e.key, &e.value))
+        self.table.iter().filter_map(|e| Some((&*e.key, e.value.as_ref()?)))
+    }
+
+    /// Every entry: its key and value (`None`: a tombstone), in no particular order.
+    pub fn iter_all(&self) -> impl Iterator<Item = (&[u8], Option<&Value>)> {
+        self.table.iter().map(|e| (&*e.key, e.value.as_ref()))
     }
 
     /// Recomputes the charge from the entries (tests: must equal [`used`](Self::used)).
     pub fn charged(&self) -> usize {
-        self.table.iter().map(|e| entry_cost(e.key.len(), e.value.footprint())).sum()
+        self.table.iter().map(|e| entry_cost(e.key.len(), e.value.as_ref().map_or(0, Value::footprint))).sum()
     }
 }
 

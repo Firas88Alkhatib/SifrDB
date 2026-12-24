@@ -138,3 +138,7 @@ these issues are fixed before review instead of after it. Add an item when a rev
 - A recovery fallback that accepts an older state ("torn, use the previous one") is checked against an independent
   durable witness (e.g. the log has lapped the old checkpoint) before it is accepted; else it is a silent rollback.
   Counters derived from unverified bytes (claimed generations) use checked arithmetic.
+- State kept for open readers (pins, epochs, snapshots) is matched to each reader's start, not to "any reader open":
+  else a later reader sees what was kept for an earlier one, and nothing drains while readers overlap.
+- A log-then-apply write does every fallible step (reservations, allocations) before the append, including the steps
+  of other stores it touches; the apply after the append cannot fail.

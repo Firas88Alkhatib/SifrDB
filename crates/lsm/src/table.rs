@@ -166,6 +166,45 @@ impl Version {
         Some(Version { tables, ..*self })
     }
 
+    /// Data blocks of table `t` (in read order), 0 if there is no such table. With [`block_read`](Self::block_read)
+    /// and [`for_each_entry`](Self::for_each_entry), a full scan of a table (`crates/kv`'s merge scan: DBSIZE, KEYS).
+    pub fn blocks(&self, t: usize) -> usize {
+        self.tables.get(t).map_or(0, |t| t.index.handles.len())
+    }
+
+    /// Where block `b` of table `t` lies: `(lba, blocks)` as in [`GetStep::Read`].
+    pub fn block_read(&self, t: usize, b: usize) -> Option<(u64, u64)> {
+        let table = self.tables.get(t)?;
+        let h = table.index.handles.get(b)?;
+        let page = table.meta.extent.page + u64::from(h.page);
+        Some((self.area + page * self.bpp, u64::from(h.pages) * self.bpp))
+    }
+
+    /// Decodes block `b` of table `t` from `bytes` (what [`block_read`](Self::block_read) named; CRC checked) and
+    /// calls `f` with every entry, in key order.
+    pub fn for_each_entry(
+        &self,
+        t: usize,
+        b: usize,
+        bytes: &[u8],
+        mut f: impl FnMut(&[u8], Lookup<'_>),
+    ) -> Result<(), GetError> {
+        let table = self.tables.get(t).ok_or(GetError::State)?;
+        let handle = *table.index.handles.get(b).ok_or(GetError::State)?;
+        let id = table.meta.id;
+        let block = Block::decode(self.crc, id, handle, bytes).map_err(|err| match err {
+            sstable::Error::Length => GetError::State,
+            err => GetError::Corrupt { table: id, err },
+        })?;
+        let mut it = block.iter();
+        it.seek_to_first().map_err(|err| GetError::Corrupt { table: id, err })?;
+        while let Some(v) = it.value() {
+            f(it.key(), v);
+            it.next().map_err(|err| GetError::Corrupt { table: id, err })?;
+        }
+        Ok(())
+    }
+
     /// The same tables without those `drop` names.
     pub(crate) fn without(&self, drop: &[u64]) -> Option<Version> {
         let mut tables = Vec::new();

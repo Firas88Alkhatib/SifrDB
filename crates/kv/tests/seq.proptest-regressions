@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1d09dacbdf08812dd2740048e90ddd2a0b56d8240d3ab9039032979d4ac616a5 # shrinks to base = {}, cmds = [Strlen(0), Del(0), Set(0, [48]), Del(1), Exists(1), Del(0), Get(0), Get(0), ExistsMany([1, 2]), Incr(0, 1), Set(2, [48]), Get(0), Get(0), Get(0)], slots = 4, choices = [0, 0, 0, 4824, 0, 0, 31702, 73, 12703, 22, 79, 244, 2491]
