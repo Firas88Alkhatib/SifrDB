@@ -10,8 +10,9 @@
 //!
 //! # Layout and boot
 //!
-//! Each core's range starts with a 1 MiB header area whose first page is the core's superblock; the rest is that
-//! core's log (`wal::superblock` has the table). At boot ([`prepare`], [`start`], from `kv::init` before anything is
+//! Each core's range starts with a 1 MiB header area whose first page is the core's superblock; the log lies where
+//! `wal::superblock::layout` puts it (a quarter of the range up to 2 GiB, after the manifest; ADR 0010; manifest and
+//! table area unused until roadmap 7.3b). At boot ([`prepare`], [`start`], from `kv::init` before anything is
 //! served) every core reads its superblock and `wal::superblock::decide` picks: all blank, format (the boot CPU picks
 //! the key-hash seed from RDRAND; each core writes and flushes its superblock with a fresh log id); all valid for this
 //! geometry with one seed, recover (the seed comes from the disk, so keys route to the same owner as before the
@@ -532,7 +533,8 @@ impl Log for WalLog<'_> {
                 }
                 Ok(())
             }
-            Err(AppendError::LogFull) => {
+            // No log reuse until roadmap 7.3b: room ending at the oldest sector is "full" too.
+            Err(AppendError::NeedsFlush | AppendError::LogFull) => {
                 self.log.stats.full += 1;
                 if !core::mem::replace(&mut self.log.full_logged, true) {
                     warn!("kv: CPU {}: the WAL is full; writes are refused until checkpoints exist (M7)", get_cpu_id());
@@ -700,7 +702,7 @@ impl CoreWal {
             Ok(Some(s)) => s,
             Ok(None) => return Ok(None),
             Err(wal::SealError::Busy) => return Ok(None),
-            Err(wal::SealError::LogFull) => return Err("no room for the padding after a torn batch"),
+            Err(wal::SealError::NeedsFlush) => return Err("no room for the padding after a torn batch"),
         };
         self.pad_pending = false;
         self.in_flight = true;

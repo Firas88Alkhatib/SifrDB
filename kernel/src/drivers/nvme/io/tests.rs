@@ -916,7 +916,19 @@ fn nvme_one_core_interleaved_reads_and_writes_see_completed_writes() {
                         }
                     }
                     other => {
-                        crate::s_println!("nvme test: read {other:?} outside rounds {lo}..={hi} (ok {ok})");
+                        // The head words and how many of the 64 words match the head's round tell a torn read
+                        // (two rounds mixed) from a foreign page (another task's stamp) or an unwritten one.
+                        let b = p[0].as_ref().unwrap().as_bytes();
+                        let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+                        let head = w(0);
+                        let (round, at) = (head >> 32, head & 0xFFFF_FFFF);
+                        let same = (1..64).filter(|&i| w(i) == word(0, round, HOT, i as u64)).count();
+                        crate::s_println!(
+                            "nvme test: read {other:?} outside rounds {lo}..={hi} (ok {ok}); head round {round} lba \
+                             {at}, {same} of 63 words of that round, word 1 {:#x}, word 63 {:#x}",
+                            w(1),
+                            w(63)
+                        );
                         HOT_BAD.fetch_add(1, Ordering::Relaxed);
                     }
                 }

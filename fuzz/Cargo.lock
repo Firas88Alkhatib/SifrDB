@@ -74,6 +74,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lsm"
+version = "0.1.0"
+dependencies = [
+ "crc32c",
+ "sstable",
+ "wal",
+]
+
+[[package]]
 name = "netcfg"
 version = "0.1.0"
 
@@ -107,6 +116,7 @@ version = "0.0.0"
 dependencies = [
  "crc32c",
  "libfuzzer-sys",
+ "lsm",
  "netcfg",
  "nvme-core",
  "resp",

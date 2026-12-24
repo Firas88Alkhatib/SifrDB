@@ -62,6 +62,42 @@ fn seed_wal(region: u64) -> Vec<u8> {
     disk
 }
 
+/// Seeds of `lsm_manifest`: one encoded table edit (mode 0); a half of two batches of valid edits (mode 1).
+fn seed_manifest() -> Vec<Vec<u8>> {
+    use lsm::{Bound, Checkpoint, Edit, Extent, TableEdit, encode};
+    let enc = |e: Edit<'_>| {
+        let mut v = Vec::new();
+        encode(&e, &mut v);
+        v
+    };
+    let table = Edit::AddTable(TableEdit {
+        id: 1,
+        level: 0,
+        extent: Extent { page: 0, pages: 4 },
+        entries: 2,
+        tombstones: 1,
+        min_lsn: 1,
+        max_lsn: 2,
+        footer_crc: 0x1234_5678,
+        smallest: Bound::of(b"apple"),
+        largest: Bound::of(b"pear"),
+    });
+    let mut single = vec![0u8];
+    single.extend_from_slice(&enc(table));
+    // Mode 1, half 0, generation 2; a batch of the generation and two edits, then a batch of one.
+    let mut half = vec![1u8, 0, 2, 2];
+    for e in [Edit::NextTableId(5), Edit::Checkpoint(Checkpoint::GENESIS)] {
+        let b = enc(e);
+        half.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        half.extend_from_slice(&b);
+    }
+    half.push(0);
+    let b = enc(Edit::RemoveTable(3));
+    half.extend_from_slice(&(b.len() as u16).to_le_bytes());
+    half.extend_from_slice(&b);
+    vec![single, half]
+}
+
 /// The seed corpus, per target.
 fn seeds() -> Vec<(&'static str, Vec<Vec<u8>>)> {
     let table = seed_table();
@@ -139,6 +175,7 @@ fn seeds() -> Vec<(&'static str, Vec<Vec<u8>>)> {
                 [&[3u8, 9, 2][..], &[1; 16], &[0], &big].concat(),
             ],
         ),
+        ("lsm_manifest", seed_manifest()),
         ("netcfg_parse", vec![b"10.0.3.2/24 10.0.3.1".to_vec(), b" 192.168.1.1/31\t192.168.1.0\n".to_vec()]),
         ("nvme_identify", vec![with(&[], &identify)]),
         ("steer_classify", vec![tcp, arp]),

@@ -58,7 +58,11 @@ pub enum AppendError {
     TooLarge { len: usize, max: usize },
     /// The active batch has no room left: seal it (after the in-flight batch completes), then retry.
     BatchFull,
-    /// The region has no room left before the oldest sector recovery needs: retry after [`Writer::release`].
+    /// The region has no room left before the oldest sector recovery still needs (the checkpoint): back-pressure, not
+    /// a failure. Flush the memtable, make a checkpoint past the oldest sector durable, [`Writer::release`] up to it,
+    /// then retry.
+    NeedsFlush,
+    /// The LSNs are used up (`u64::MAX`; out of reach from any start [`Config::start_ok`] accepts): permanent.
     LogFull,
 }
 
@@ -67,9 +71,9 @@ pub enum AppendError {
 pub enum SealError {
     /// A batch is still in flight: retry after [`Writer::complete`].
     Busy,
-    /// The padding a resumed log needs does not fit before the oldest sector recovery needs: retry after
-    /// [`Writer::release`].
-    LogFull,
+    /// The padding a resumed log needs does not fit before the oldest sector recovery needs: back-pressure as
+    /// [`AppendError::NeedsFlush`]; retry after [`Writer::release`].
+    NeedsFlush,
 }
 
 /// A caller bug: [`Writer::complete`] without a batch in flight, or a bad [`Writer::release`].
@@ -207,6 +211,24 @@ impl<B: SectorBuf> Writer<B> {
         (self.oldest + self.cfg.region_sectors()).saturating_sub(self.at.seq)
     }
 
+    /// The oldest sector recovery still needs (the last [`release`](Self::release), or the resume point's start).
+    pub fn oldest_seq(&self) -> u64 {
+        self.oldest
+    }
+
+    /// Slots of the region holding sectors recovery still needs: sealed batches from the oldest needed sector up to
+    /// the active batch (the in-flight one included). `used_sectors() + free_sectors() == region_sectors` always.
+    pub fn used_sectors(&self) -> u64 {
+        self.at.seq - self.oldest
+    }
+
+    /// Slots the active batch and later ones may still take before [`AppendError::NeedsFlush`]: the active batch's
+    /// records take `pending_bytes().div_ceil(sector_size - SECTOR_HEADER_LEN)` of them once sealed. A caller starts
+    /// a flush well before this reaches 0 (e.g. below a third of the region), so writes never wait for one.
+    pub fn free_sectors(&self) -> u64 {
+        self.room()
+    }
+
     /// Appends one record whose data is `data`; returns its LSN.
     pub fn append(&mut self, data: &[u8]) -> Result<u64, AppendError> {
         self.append_parts(&[data])
@@ -230,7 +252,7 @@ impl<B: SectorBuf> Writer<B> {
         // LSNs end at `u64::MAX` (out of reach from a start `Config::start_ok` accepts); then the log is full.
         let Some(next_lsn) = lsn.checked_add(1) else { return Err(AppendError::LogFull) };
         if end.div_ceil(cap) as u64 > self.room() {
-            return Err(AppendError::LogFull);
+            return Err(AppendError::NeedsFlush);
         }
         let header = record_header(self.cfg.crc(), lsn, parts);
         self.put(&header);
@@ -272,7 +294,7 @@ impl<B: SectorBuf> Writer<B> {
             return Ok(None);
         }
         if sectors > self.room() {
-            return Err(SealError::LogFull);
+            return Err(SealError::NeedsFlush);
         }
         let sectors = sectors as u32;
         let cfg = &self.cfg;
@@ -414,9 +436,9 @@ mod tests {
         let first = w.seal().unwrap().unwrap();
         w.complete().unwrap();
         // Two slots left before the oldest (seq 0) would be overwritten.
-        assert_eq!(w.append(&[0; 3 * 480]), Err(AppendError::LogFull));
+        assert_eq!(w.append(&[0; 3 * 480]), Err(AppendError::NeedsFlush));
         w.append(&[0; 2 * 480 - 16]).unwrap();
-        assert_eq!(w.append(b""), Err(AppendError::LogFull));
+        assert_eq!(w.append(b""), Err(AppendError::NeedsFlush));
         let s = w.seal().unwrap().unwrap();
         assert_eq!(s.runs(), &[Run { slot: 4, first: 0, sectors: 2 }]);
         w.complete().unwrap();
@@ -448,6 +470,65 @@ mod tests {
         assert_eq!(s.runs(), &[Run { slot: 4, first: 0, sectors: 2 }, Run { slot: 0, first: 2, sectors: 2 }]);
     }
 
+    /// A circular log written through checkpoints for many laps of its region: `NeedsFlush` exactly when the next
+    /// record's sectors pass the oldest needed one, never `LogFull`, and `used + free == region` after every call.
+    #[test]
+    fn wraps_many_laps_through_checkpoints_with_exact_accounting() {
+        let region = 37;
+        let mut w = writer(512, region, 4);
+        let check = |w: &Writer<Vec<u8>>| {
+            assert_eq!(w.used_sectors() + w.free_sectors(), region);
+            assert!(w.oldest_seq() <= w.durable_position().seq);
+        };
+        let (mut needs_flush, mut lsn) = (0, 1);
+        let mut released = Position::GENESIS;
+        // Checkpoints lag behind: after each batch, release to the end of the batch 12 batches ago.
+        let mut ends: Vec<Position> = Vec::new();
+        for i in 0..20_000usize {
+            let len = (i * 7919) % 1200;
+            let need = (w.pending_bytes() + 16 + len).div_ceil(480) as u64;
+            match w.append(&vec![i as u8; len]) {
+                Ok(l) => {
+                    assert_eq!(l, lsn);
+                    lsn += 1;
+                }
+                Err(AppendError::NeedsFlush) => {
+                    assert!(need > w.free_sectors(), "refused with room: {need} <= {}", w.free_sectors());
+                    needs_flush += 1;
+                    // Flush what is pending, then checkpoint at the durable end.
+                    if let Some(_s) = w.seal().unwrap() {
+                        w.complete().unwrap();
+                    }
+                    released = w.durable_position();
+                    w.release(released).unwrap();
+                    assert_eq!(w.used_sectors(), 0);
+                    check(&w);
+                    continue;
+                }
+                Err(AppendError::BatchFull) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+            check(&w);
+            if (i % 3 == 0 || w.pending_bytes() > 3 * 480)
+                && let Some(s) = w.seal().unwrap()
+            {
+                check(&w);
+                w.complete().unwrap();
+                ends.push(s.end);
+                if ends.len() > 12 {
+                    let p = ends[ends.len() - 13];
+                    if p.seq >= released.seq {
+                        w.release(p).unwrap();
+                        released = p;
+                    }
+                }
+            }
+            check(&w);
+        }
+        assert!(w.durable_position().seq > 50 * region, "only {} sectors written", w.durable_position().seq);
+        assert!(needs_flush > 0);
+    }
+
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "is not a batch boundary")]
@@ -459,7 +540,7 @@ mod tests {
         let _ = w.release(Position { chain: end.chain ^ 1, ..end });
     }
 
-    /// Padding a resumed log needs more slots than are left: `LogFull`, with the pending records and the padding
+    /// Padding a resumed log needs more slots than are left: `NeedsFlush`, with the pending records and the padding
     /// kept; after a release the same seal succeeds.
     #[test]
     fn seal_log_full_when_padding_exceeds_room() {
@@ -469,9 +550,9 @@ mod tests {
         let at = Position { seq: 6, next_lsn: 10, chain: 0 };
         let mut w = Writer::new(cfg, [b(), b()], Resume { at, oldest_seq: 0, pad_through: Some(9) }).unwrap();
         w.append(b"kept").unwrap();
-        assert_eq!(w.seal(), Err(SealError::LogFull));
+        assert_eq!(w.seal(), Err(SealError::NeedsFlush));
         assert_eq!((w.pending_records(), w.next_lsn()), (1, 11));
-        assert_eq!(w.seal(), Err(SealError::LogFull), "nothing changed");
+        assert_eq!(w.seal(), Err(SealError::NeedsFlush), "nothing changed");
         // A checkpoint at seq 2 (a batch boundary of the earlier life of the log) frees the room.
         w.release(Position { seq: 2, next_lsn: 5, chain: 0 }).unwrap();
         let s = w.seal().unwrap().unwrap();

@@ -1326,3 +1326,120 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
   - Follow-ups: a `wal_recover` mode that also fixes record CRCs would reach the
     record checks more often; coverage reports (`cargo fuzz coverage`) not wired; decide whether `superblock::decode`
     should refuse nonzero padding.
+
+### 7.3a `crates/lsm`
+
+- [ ] **7.3a `crates/lsm`: layout, manifest, flush and recovery logic** (host). Tests: recovery after a crash at each
+  step, proptest against a model, fuzzed manifest decoder.
+  - Author's decisions (2026-12-24): a true LSM (memory holds only recent writes; flushed data lives in SSTables and a
+    GET that misses memory reads them; the dataset may exceed RAM); the memtable is `crates/kv`'s hash store, sorted
+    when frozen (`crates/memtable` stays for ordered scans); 7.3 split into 7.3a (this host crate) and 7.3b (kernel);
+    a new ADR, [0010](decisions/0010-lsm-data-model-and-range-layout.md), refining 0002. Tier medium.
+  - Done: a new no_std crate `lsm` (`forbid(unsafe_code)`, `alloc`; depends on `wal`, `sstable`, `crc32c`; no
+    external crates). Everything that writes is a step machine handing out `Io::Write { lba, bytes }` / `Io::Flush`;
+    reads hand out `GetStep::Read { lba, blocks }` and are fed the bytes; recovery reads synchronously (boot).
+    `edit.rs`: the manifest edits and their pure decoder, the state they build; `manifest.rs`: the two halves;
+    `extents.rs`: best-fit extents, coalesced, fragmentation counters; `flush.rs`; `table.rs`: open tables, the
+    `Version` a read holds, `Get`; `recover.rs`; `sort.rs`: `StepSort`; `engine.rs`.
+  - Layout (ADR 0010; `wal::superblock::layout`, superblock version 2 with the manifest and table regions at bytes
+    80..112, version 1 refused, nonzero padding now refused too, which closes 7.2b's open question): header 1 MiB,
+    manifest `clamp(R/1024, 1, 64)` MiB, log `clamp(R/4, 4 MiB, 2 GiB)`, tables the rest; at 256 MiB: 1 + 1 + 64 +
+    190 MiB. The kernel follows it unchanged except for its log now being 64 MiB (it reads `wal_start`/`wal_blocks`);
+    xtask's `LOG_SECTORS` follows (`ROTATE_AT` is now 8 MiB of log).
+  - Manifest: two halves, each a log in the WAL's sector format written by `wal::Writer` and read by `wal::recover`
+    (torn batches dropped whole, later-batch damage refused: no new torn-write code), records = edits (generation, add
+    table, remove table, checkpoint, next table id); a commit is one batch; a commit that does not fit is applied to
+    the state and written as a snapshot of a new generation (above any a half's first page claimed at recovery, so a
+    retried snapshot never shares a log id with a torn one's leftovers) into the other half. Half log ids derive from
+    the superblock's log id and the generation, which recovery reads from the first record before checking it with the
+    id it gives (a claim above `MAX_GENERATION` = 2^62 - 1 is no half; a snapshot that would pass it is `Full`).
+    Recovery keeps the valid half of the highest generation; a damaged half claiming the valid one's generation or a
+    newer one refuses the boot, as does an empty one claiming the same (a torn snapshot reads as empty, its log id is
+    new, and claims a higher generation; a stale half is older). Damage to a half's first page can hide its claim, so
+    the chosen half is checked against the log (`wal::sector_seq`): a later lap's sector in its checkpoint's slot, or
+    in the slot where replay ends, means a newer half was lost and recovery refuses (`RecoverError::Stale`) instead
+    of silently rolling back. A commit's edits are checked by applying them to the state and reverting them (no copy
+    of the state; overlap checks are one range query on an index of extents by first page), and applied once
+    durable.
+  - Flush: `begin_flush(FlushPlan)` allocates an extent of an upper bound (3x the entry bytes plus index, filter and
+    footer; the largest free run if it holds the lower bound), `add` per sorted entry (refused with `Pending` while
+    pages are staged: one block at a time), `finish` gives the extent's tail back, takes the largest key from the
+    staged index and opens the table from its staged index and filter, then: table writes, Flush, the commit (next table id, add table, checkpoint), Flush, `FlushDone`
+    with the checkpoint the log may `release` to. An empty memtable commits only the checkpoint. `abandon` before the
+    commit is staged frees the extent; after, the engine is poisoned (the commit may be on disk) until a restart.
+    A `Flush` dropped without its end or `abandon` trips a debug assertion.
+  - Log reuse in `crates/wal`: `AppendError::LogFull` split into `NeedsFlush` (no room before the checkpoint:
+    back-pressure) and `LogFull` (LSNs used up); `SealError::LogFull` is now `NeedsFlush`; `used_sectors`,
+    `free_sectors`, `oldest_seq`. The kernel maps both append errors to its `-ERR WAL full` until 7.3b (2 lines).
+    A checkpoint is a log `Position` plus the last LSN the tables hold: replay starts at the position and skips
+    records up to that LSN.
+  - Recovery in two calls: `recover` (manifest, tables, extents: the `Engine` and the checkpoint) and `replay` (the
+    log from the checkpoint; each record goes to a callback with a `Resolver` whose `get` reads the tables, so a
+    record relative to a base that lives only in a table can resolve it; the callback's first error stops replay).
+  - Reads: per table (L0 newest first) the manifest's key bounds, the bloom filter (kept in memory), the index (copied
+    into a flat in-memory array at open: binary search with no decoding), then one block. `Engine::table_memory`
+    counts indexes and filters. A removed table's extent is reused only once the removal is durable and no `Get`
+    holds a `Version` with it (`reclaim`).
+  - Design deviations: the layout lives in `wal::superblock` (which `lsm` depends on), not in `lsm`; manifest key
+    bounds are cut to 256 bytes (`Bound`: a cut lower bound stays below every key, a cut upper bound covers keys that
+    start with it), so an edit is at most 580 bytes and a 64 MiB manifest holds ~55k tables; the checkpoint carries an
+    LSN as well as a position.
+  - Simulated disk (`crates/lsm/tests/common`): 512-byte blocks with a volatile write cache; a power cut at any write
+    or flush (the failing write may land); crash modes lose all, keep all, a random subset of writes, all but a torn
+    last write, or a random subset of every write's sectors. This covers 6.3's "power-loss simulation" follow-up on
+    the host (the kernel's E2E still kills QEMU, which keeps handed-over writes).
+  - Tests (host): unit tests (edit encodings, every prefix and an extra byte refused, every field check, state rules,
+    snapshots rebuild the state; extents best fit, coalescing, double frees; the step sort at every size and budget,
+    stable, comparisons per step bounded); superblock layouts at 10 MiB to 64 TiB and both block sizes, parts tiling
+    the range; the log wrapping 50+ laps through lagging checkpoints with exact accounting; crash sweeps (a cut at
+    every write and flush, recovered under all 5 modes, then writes, a flush and a clean restart on top) of a flush
+    (10 cut points), an empty flush, a manifest compaction into a blank half and over each older generation, a
+    multi-page snapshot with cut bounds, a torn multi-page snapshot followed by the next one (24 seeds: its generation
+    is above the torn one's claim), a log wrap through back-pressure flushes (15), a removal; recovery refuses a
+    lost newest half once the log ran past the older checkpoint (damage to its payload or to its claim) and keeps the
+    older half before that; refuses a half claiming the valid generation (damaged or empty); claims of `u64::MAX`
+    (ignored) and `MAX_GENERATION` (the next snapshot refused `Full`, nothing changed); replayed appends whose base is
+    only in a table (a value, a tombstone); a checkpoint inside a group-commit batch (3 records skipped, 2 replayed);
+    a proptest that a finished table fits `page_bounds`'s upper bound (256 cases: values of 2049-2100 B and 4097 B,
+    1-byte keys, 6000 tiny entries and tombstones, 300 B keys); a proptest against a `BTreeMap` (96 cases of up to 300
+    ops: puts to 9 KB, deletes, appends, group-commit batches of 2-8 records that must land all or nothing, keys over
+    256 B sharing their first 256 bytes, gets, flushes, power cuts, restarts, step-sorted flushes) and a fixed 3000-op
+    run (172 flushes, 161 recoveries, up to 159 overlapping tables); the extents checked
+    against the tables after every op (no overlap, no leak); decoder proptests (round trip, any byte changed, inserted
+    or removed decodes canonically or not at all, random bytes); every bit flip and random page damage in a manifest
+    region recovers to a committed state or is refused (826 refused, 337 an older commit, 1097 unchanged); recovery
+    refuses a damaged footer, index or filter page and another table's footer; flush errors change nothing; abandon
+    paths; `NoSpace`; reads' filter counters; a 256 MiB superblock layout end to end. Fuzz target `lsm_manifest`
+    (one record canonical; a half of fuzzed records with valid CRCs recovered, state consistent), 30 s: 238k runs,
+    no crash. 9 mutation checks caught (lowest generation wins; tables read oldest first; extent tail not given back; a
+    retried snapshot reusing the torn one's generation; no log check of the chosen half; `<` for `<=` in the
+    generation refusal; claims above `MAX_GENERATION` accepted; the resolver finding nothing; `page_bounds` with 1x
+    the entry bytes instead of 3x; 2x is not caught: no shape tried fills a block less than half).
+  - Measured (host, release, SSE4.2; `cargo test -p lsm --release --test bench -- --ignored --nocapture`): flush of
+    16 B keys and 64 B values ~1.05 GB/s of entries (76 ns per entry, 100k and 1M), 1 KiB values 5.9 GB/s; step sort
+    79 ns per key at 100k, 169 ns at 1M (std `sort_by` 29 / 57), budget 256 per step: p99 2.6 / 5.5 us; `Get` of a key
+    in the oldest of N overlapping tables, pages in memory (a 4 KiB copy per read included): 490 ns at 1 table, 597 at
+    4, 846 at 16 (~25 ns per extra table: one filter probe). Recovery of a full 64 MiB manifest (8192 one-page
+    commits, 8192 tables opened, pages in memory): 75 ms, 9.2 us per table; a one-entry flush with its commit costs
+    14.6 us at 100 tables and 25.6 us at 8192 (the copy of the `Version`'s list, now an insert at its place instead
+    of a re-sort, which cost 114 us there).
+  - Flake seen during this task's `ci` (not caused by it: no driver change): `nvme_one_core_interleaved_reads_and_
+    writes_see_completed_writes` once read a block of 512 B that matched no round (`None`) under heavy overlap (783 reads
+    saw a write in flight, against 96–318 in calm runs); 0 failures in 34 reruns (24 of them 4 VMs at once). Either
+    QEMU's host I/O tears a read that overlaps a write (page cache copy; NVMe promises one-LBA atomicity) or a page
+    reached the wrong command. The failure message now prints the head round, LBA and how many words match it, so
+    the next occurrence tells them apart; follow-up for the next NVMe task.
+  - Follow-ups for 7.3b: tombstones, an LSN range and freeze in `crates/kv`; seal the log's active batch at a freeze
+    so the checkpoint is the batch boundary after the frozen LSN; the memtable cap at most a third of the log and a
+    flush started well before `free_sectors` runs out, with `NeedsFlush` parking writes (not `-ERR WAL full`);
+    relative redo records (APPEND, INCRBY) replayed after a checkpoint must resolve their base through `replay`'s
+    `Resolver` (memtable first) or be logged as absolute results; the plan (not decided yet): INCR/INCRBY log the
+    resulting integer, APPEND resolves its base at replay; the frozen memtable answers reads until `FlushDone`;
+    asynchronous `Get` on the NVMe queue; boot recovery through `lsm::recover` and `lsm::replay`, a `Stale`
+    refusal reported clearly; a finished-format check that the
+    manifest is blank; one block staged at a time in a flush (pipelining, and DMA pages lent to the builder from
+    7.2's follow-up); the manifest's batch buffer keeps the last commit's size (a snapshot can be MiBs).
+  - Follow-ups for 7.4: compaction as a combined add/remove commit with `CommitError::Full` (the snapshot no longer
+    fits a half) as its trigger of last resort; level order in `Version`; cut bounds make overlap checks conservative;
+    damage to the newest commit of a manifest half reads as a torn write (as the log's last batch): a durable end
+    pointer would tell them apart; a table that outgrows its extent fails with `NoSpace` (no automatic retry).

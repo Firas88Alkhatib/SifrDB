@@ -14,8 +14,8 @@ with redis-cli in `cargo xtask e2e`, `cargo xtask bench` against a Redis guest, 
 per core over tap, adaptive idle (ADR 0009), NVMe with a polled I/O queue pair and an LBA range per core; M6:
 `crates/wal` (record format, group commit, recovery), a durable WAL per core on NVMe (replies released once durable,
 recovery at boot, `--wal on|off`) and an E2E crash loop); in M7, `crates/memtable` (7.1), our own per-core kernel
-heap (`crates/heap`, 7.1b), the SSTable format (`crates/sstable`, 7.2) and fuzzing (`fuzz/`, `cargo xtask fuzz`, 7.2b)
-are done; next: roadmap 7.3.
+heap (`crates/heap`, 7.1b), the SSTable format (`crates/sstable`, 7.2), fuzzing (`fuzz/`, `cargo xtask fuzz`, 7.2b)
+and `crates/lsm` (layout, manifest, flush, recovery; host only, 7.3a) are done; next: roadmap 7.3b (LSM in the kernel).
 Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work
@@ -80,7 +80,9 @@ the brief); briefs to agents point to files instead of pasting them.
   `heap` (the kernel heap: per-core size classes in 2 MiB chunks, lock-free remote frees, page-run large blocks) and
   `crc32c` (CRC32C, software and SSE4.2, shared by `wal` and `sstable`) and `sstable` (the LSM engine's table format:
   4 KiB-page data blocks with prefix-compressed keys, a block index, a cache-line-blocked bloom filter, a footer; a
-  streaming builder and I/O-free decoders);
+  streaming builder and I/O-free decoders) and `lsm` (the LSM engine's logic without I/O: the manifest in two halves,
+  the extent allocator of the table area, flush, point reads and recovery as step machines, a bounded-step sort; the
+  range layout itself is `wal::superblock::layout`);
   loom models under `--cfg loom`). The kernel is a library
   (`kernel/src/lib.rs`, crate `sifrdb_kernel`: all modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
   (`kernel/src/main.rs`). Kernel tests: `#[test_case]` unit tests inside the module they test (run by the lib's test
@@ -158,9 +160,9 @@ exits 0. While iterating use `cargo xtask check` (seconds).
 
 0001 Redis KV first, SQL later · 0002 per-core WAL + LSM · 0003 NVMe + virtio-net, polled · 0004 smoltcp per core ·
 0005 Seastar-style shared-nothing · 0006 host + QEMU + E2E + fuzz tests · 0007 beat Redis on the same VM shape ·
-0008 cargo xtask, local only · 0009 device interrupts only while a core is idle.
+0008 cargo xtask, local only · 0009 device interrupts only while a core is idle · 0010 LSM data model (memory holds
+only recent writes) and the layout of a core's range.
 
 ## Still open
 
-- Exact on-disk layout inside a core's LBA range (WAL, SSTables, block size), decided in M6–M7 (the per-core equal
-  1 MiB-aligned ranges are recorded in docs/history.md 5.2).
+- Nothing recorded. (The on-disk layout of a core's range was decided in ADR 0010.)

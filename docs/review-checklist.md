@@ -135,3 +135,6 @@ these issues are fixed before review instead of after it. Add an item when a rev
   tests pin it (and the owner's docs say it is now a format).
 - A consuming method (`finish(self)`) that can fail for a recoverable reason doesn't destroy the caller's state: take
   `&mut self` or return `self` inside the error.
+- A recovery fallback that accepts an older state ("torn, use the previous one") is checked against an independent
+  durable witness (e.g. the log has lapped the old checkpoint) before it is accepted; else it is a silent rollback.
+  Counters derived from unverified bytes (claimed generations) use checked arithmetic.

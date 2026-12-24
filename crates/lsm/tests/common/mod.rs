@@ -1,0 +1,728 @@
+//! Test support: a simulated disk with a volatile write cache and crash modes, and a small database (`Db`) that drives
+//! the engine the way the kernel will (7.3b): a log writer, a memtable, flushes, reads, crash and recovery.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+
+use lsm::{
+    Checkpoint, Config, Engine, FlushDone, FlushPlan, Found, GetStep, Io, Lookup, ReadDisk, RecoverError, Resolved,
+    StepSort,
+};
+use wal::{
+    AppendError, Crc32c, Resume, SealError, Writer,
+    superblock::{Layout, Region},
+};
+
+pub const BLOCK: usize = 512;
+pub const PAGE: usize = 4096;
+const BPP: u64 = (PAGE / BLOCK) as u64;
+
+/// The disk was cut off (the fault injected with [`SimDisk::fail_at`]): every later call fails too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dead;
+
+/// What survives a crash of the volatile write cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrashMode {
+    /// Only what was flushed.
+    LoseAll,
+    /// Every write the device accepted (the failing one included).
+    KeepAll,
+    /// Each unflushed write kept or lost as a whole, at random.
+    Subset(u64),
+    /// Every unflushed write but the last kept; the last torn: a random subset of its 512-byte sectors.
+    TornLast(u64),
+    /// Each 512-byte sector of each unflushed write kept or lost at random (a device that reorders sectors).
+    Sectors(u64),
+}
+
+impl CrashMode {
+    pub fn all(seed: u64) -> [CrashMode; 5] {
+        [
+            CrashMode::LoseAll,
+            CrashMode::KeepAll,
+            CrashMode::Subset(seed),
+            CrashMode::TornLast(seed),
+            CrashMode::Sectors(seed),
+        ]
+    }
+}
+
+/// splitmix64.
+pub struct Rng(pub u64);
+
+impl Rng {
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+}
+
+/// An in-memory disk of 512-byte blocks with a volatile write cache: writes are visible to reads at once but durable
+/// only after a flush; [`crash`](Self::crash) keeps what a power loss would.
+pub struct SimDisk {
+    durable: Vec<u8>,
+    view: Vec<u8>,
+    /// Writes since the last flush, in order.
+    cache: Vec<(usize, Vec<u8>)>,
+    /// Calls to `write` and `flush` so far.
+    events: u64,
+    fail_at: Option<u64>,
+    dead: bool,
+    pub writes: u64,
+    pub flushes: u64,
+    pub reads: u64,
+}
+
+impl SimDisk {
+    pub fn new(bytes: usize) -> Self {
+        Self::from_image(vec![0; bytes])
+    }
+
+    pub fn from_image(image: Vec<u8>) -> Self {
+        SimDisk {
+            view: image.clone(),
+            durable: image,
+            cache: Vec::new(),
+            events: 0,
+            fail_at: None,
+            dead: false,
+            writes: 0,
+            flushes: 0,
+            reads: 0,
+        }
+    }
+
+    /// Writes and flushes so far.
+    pub fn events(&self) -> u64 {
+        self.events
+    }
+
+    /// The `n`th write or flush from now on (1: the next) is where the power goes: a write is accepted into the cache
+    /// (it may land) and fails, a flush fails without flushing; then every call fails.
+    pub fn fail_in(&mut self, n: u64) {
+        self.fail_at = Some(self.events + n);
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.dead
+    }
+
+    fn event(&mut self) -> Result<(), Dead> {
+        if self.dead {
+            return Err(Dead);
+        }
+        self.events += 1;
+        if self.fail_at == Some(self.events) {
+            self.dead = true;
+        }
+        Ok(())
+    }
+
+    pub fn write(&mut self, lba: u64, bytes: &[u8]) -> Result<(), Dead> {
+        assert_eq!(bytes.len() % BLOCK, 0, "whole blocks");
+        self.event()?;
+        let at = lba as usize * BLOCK;
+        assert!(at + bytes.len() <= self.view.len(), "write past the disk: {lba} + {}", bytes.len());
+        self.view[at..at + bytes.len()].copy_from_slice(bytes);
+        self.cache.push((at, bytes.to_vec()));
+        self.writes += 1;
+        if self.dead { Err(Dead) } else { Ok(()) }
+    }
+
+    pub fn flush(&mut self) -> Result<(), Dead> {
+        self.event()?;
+        if self.dead {
+            return Err(Dead);
+        }
+        self.durable.copy_from_slice(&self.view);
+        self.cache.clear();
+        self.flushes += 1;
+        Ok(())
+    }
+
+    /// The disk after a power loss now: the durable image plus what `mode` keeps of the cached writes, in order.
+    pub fn crash(&self, mode: CrashMode) -> SimDisk {
+        let mut img = self.durable.clone();
+        let n = self.cache.len();
+        let seed = match mode {
+            CrashMode::Subset(s) | CrashMode::TornLast(s) | CrashMode::Sectors(s) => s,
+            _ => 0,
+        };
+        let mut rng = Rng(seed ^ (n as u64) << 32 ^ self.events);
+        for (i, (at, bytes)) in self.cache.iter().enumerate() {
+            let sectors: Vec<bool> = match mode {
+                CrashMode::LoseAll => vec![false; bytes.len() / BLOCK],
+                CrashMode::KeepAll => vec![true; bytes.len() / BLOCK],
+                CrashMode::Subset(_) => vec![rng.below(2) == 0; bytes.len() / BLOCK],
+                CrashMode::TornLast(_) if i + 1 < n => vec![true; bytes.len() / BLOCK],
+                CrashMode::TornLast(_) | CrashMode::Sectors(_) => {
+                    (0..bytes.len() / BLOCK).map(|_| rng.below(2) == 0).collect()
+                }
+            };
+            for (s, keep) in sectors.into_iter().enumerate() {
+                if keep {
+                    img[at + s * BLOCK..at + (s + 1) * BLOCK].copy_from_slice(&bytes[s * BLOCK..(s + 1) * BLOCK]);
+                }
+            }
+        }
+        SimDisk::from_image(img)
+    }
+
+    /// The bytes now visible (tests that inspect the disk).
+    pub fn view(&self) -> &[u8] {
+        &self.view
+    }
+
+    pub fn view_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.view
+    }
+}
+
+impl ReadDisk for SimDisk {
+    type Error = Dead;
+
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Dead> {
+        if self.dead {
+            return Err(Dead);
+        }
+        let at = lba as usize * BLOCK;
+        buf.copy_from_slice(&self.view[at..at + buf.len()]);
+        self.reads += 1;
+        Ok(())
+    }
+}
+
+/// A small layout: page 0 the header, then the manifest, the log, the table area.
+pub fn layout(manifest_pages: u64, wal_sectors: u64, table_pages: u64) -> Layout {
+    let r = |start: u64, pages: u64| Region { start: start * BPP, blocks: pages * BPP };
+    Layout {
+        block_size: BLOCK as u32,
+        manifest: r(1, manifest_pages),
+        wal: r(1 + manifest_pages, wal_sectors),
+        tables: r(1 + manifest_pages + wal_sectors, table_pages),
+    }
+}
+
+pub fn disk_bytes(l: &Layout) -> usize {
+    l.tables.end() as usize * BLOCK
+}
+
+pub fn config(l: Layout) -> Config {
+    Config {
+        layout: l,
+        log_id: 0x51F2_0001,
+        crc: Crc32c::SOFTWARE,
+        hash_seed: 0xC0FFEE,
+        bits_per_key: 10,
+        restart_interval: 4,
+    }
+}
+
+/// Batch sectors of the test log.
+pub const WAL_BATCH: u32 = 4;
+
+/// One write of the test database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op<'a> {
+    Put(&'a [u8]),
+    Delete,
+    /// Appends to the key's value (an absent or deleted key counts as empty): a record relative to its base, like
+    /// Redis's APPEND, logged as the suffix only.
+    Append(&'a [u8]),
+}
+
+impl<'a> Op<'a> {
+    pub fn of(value: Option<&'a [u8]>) -> Self {
+        value.map_or(Op::Delete, Op::Put)
+    }
+}
+
+/// A log record of the test database: `[op][key len u16][key][value]`, op 0 a put, 1 a delete, 2 an append.
+pub fn record(key: &[u8], op: Op<'_>) -> Vec<u8> {
+    let (tag, bytes): (u8, &[u8]) = match op {
+        Op::Put(v) => (0, v),
+        Op::Delete => (1, b""),
+        Op::Append(s) => (2, s),
+    };
+    let mut r = vec![tag];
+    r.extend_from_slice(&(key.len() as u16).to_le_bytes());
+    r.extend_from_slice(key);
+    r.extend_from_slice(bytes);
+    r
+}
+
+pub fn parse_record(r: &[u8]) -> (&[u8], Op<'_>) {
+    let klen = u16::from_le_bytes([r[1], r[2]]) as usize;
+    let (key, rest) = (&r[3..3 + klen], &r[3 + klen..]);
+    let op = match r[0] {
+        0 => Op::Put(rest),
+        1 => Op::Delete,
+        _ => Op::Append(rest),
+    };
+    (key, op)
+}
+
+/// `base` with `op` applied.
+pub fn apply(base: Option<Vec<u8>>, op: Op<'_>) -> Option<Vec<u8>> {
+    match op {
+        Op::Put(v) => Some(v.to_vec()),
+        Op::Delete => None,
+        Op::Append(s) => {
+            let mut v = base.unwrap_or_default();
+            v.extend_from_slice(s);
+            Some(v)
+        }
+    }
+}
+
+/// The memtable: key to value or tombstone.
+pub type Mem = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
+/// Counters of what a run did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Counts {
+    pub flushes: u64,
+    pub needs_flush: u64,
+    pub wraps: u64,
+    pub tables: u64,
+}
+
+/// The database: engine, log writer, memtable, over a [`SimDisk`].
+pub struct Db {
+    pub disk: SimDisk,
+    pub engine: Engine,
+    pub wal: Writer<Vec<u8>>,
+    pub mem: Mem,
+    /// LSN of the memtable's first record (0: empty).
+    pub mem_min: u64,
+    pub counts: Counts,
+    /// Use the step sort at each flush (instead of the BTreeMap's order).
+    pub step_sort: bool,
+    /// The last recovery's records replayed and skipped.
+    pub replayed: u64,
+    pub skipped: u64,
+    /// The last `write_batch`'s ops appended so far, and the counts at which it sealed a batch.
+    pub appended: usize,
+    pub sealed: Vec<usize>,
+}
+
+fn wal_writer(cfg: &Config, resume: Resume) -> Writer<Vec<u8>> {
+    let wcfg = wal::Config::new(4096, cfg.layout.wal_sectors(), WAL_BATCH, cfg.log_id, cfg.crc).unwrap();
+    let b = || vec![0u8; wcfg.batch_bytes()];
+    Writer::new(wcfg, [b(), b()], resume).unwrap()
+}
+
+impl Db {
+    /// A freshly formatted disk.
+    pub fn format(cfg: Config) -> Db {
+        let disk = SimDisk::new(disk_bytes(&cfg.layout));
+        Db {
+            disk,
+            engine: Engine::format(cfg).unwrap(),
+            wal: wal_writer(&cfg, Resume::FRESH),
+            mem: Mem::new(),
+            mem_min: 0,
+            counts: Counts::default(),
+            step_sort: false,
+            replayed: 0,
+            skipped: 0,
+            appended: 0,
+            sealed: Vec::new(),
+        }
+    }
+
+    /// Recovers the database from `disk`.
+    pub fn recover(cfg: Config, mut disk: SimDisk) -> Result<Db, RecoverError<Dead>> {
+        let mut mem = Mem::new();
+        let mut mem_min = 0;
+        let r = lsm::recover(cfg, WAL_BATCH, &mut disk)?;
+        let rep = lsm::replay(&r, &mut disk, |tables, rec| {
+            let mut buf = vec![0; rec.len()];
+            rec.copy_to(&mut buf);
+            let (k, op) = parse_record(&buf);
+            if mem_min == 0 {
+                mem_min = rec.lsn();
+            }
+            // A relative record's base: the memtable, else the tables.
+            let base = match (op, mem.get(k)) {
+                (Op::Append(_), Some(v)) => v.clone(),
+                (Op::Append(_), None) => match tables.get(k)? {
+                    Resolved::Value(v) => Some(v.to_vec()),
+                    Resolved::Deleted | Resolved::Absent => None,
+                },
+                _ => None,
+            };
+            mem.insert(k.to_vec(), apply(base, op));
+            Ok(())
+        })?;
+        let wal = wal_writer(&cfg, rep.wal.resume());
+        Ok(Db {
+            disk,
+            engine: r.engine,
+            wal,
+            mem,
+            mem_min,
+            counts: Counts::default(),
+            step_sort: false,
+            replayed: rep.replayed,
+            skipped: rep.skipped,
+            appended: 0,
+            sealed: Vec::new(),
+        })
+    }
+
+    /// Writes one record and waits until it is durable (one batch per write): the write is acknowledged on `Ok`.
+    pub fn write(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), Dead> {
+        self.write_batch(&[(key, Op::of(value))])
+    }
+
+    /// Writes `ops` as one group-commit batch (several when they do not fit one, or the log asks for a flush in
+    /// between) and waits until it is durable: acknowledged on `Ok`. The memtable takes a batch's entries once it is durable.
+    pub fn write_batch(&mut self, ops: &[(&[u8], Op<'_>)]) -> Result<(), Dead> {
+        let mut staged: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        let mut first = None;
+        self.appended = 0;
+        self.sealed.clear();
+        for (key, op) in ops {
+            let rec = record(key, *op);
+            loop {
+                match self.wal.append(&rec) {
+                    Ok(lsn) => {
+                        first.get_or_insert(lsn);
+                        self.appended += 1;
+                        break;
+                    }
+                    Err(AppendError::NeedsFlush) => {
+                        self.counts.needs_flush += 1;
+                        self.commit_batch(&mut staged, &mut first)?;
+                        self.flush()?;
+                    }
+                    Err(AppendError::BatchFull) => self.commit_batch(&mut staged, &mut first)?,
+                    Err(e) => panic!("append: {e:?}"),
+                }
+            }
+            let base = match staged.iter().rev().find(|e| e.0 == *key) {
+                Some(e) => e.1.clone(),
+                None => self.get(key),
+            };
+            staged.push((key.to_vec(), apply(base, *op)));
+        }
+        self.commit_batch(&mut staged, &mut first)
+    }
+
+    /// Seals the records appended so far as one batch, writes it durably, then puts `staged` into the memtable.
+    fn commit_batch(
+        &mut self,
+        staged: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        first: &mut Option<u64>,
+    ) -> Result<(), Dead> {
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let sealed = loop {
+            match self.wal.seal() {
+                Ok(Some(s)) => break s,
+                Err(SealError::NeedsFlush) => {
+                    self.counts.needs_flush += 1;
+                    self.flush()?;
+                }
+                other => panic!("seal: {other:?}"),
+            }
+        };
+        self.sealed.push(self.appended);
+        if sealed.runs().len() > 1 {
+            self.counts.wraps += 1;
+        }
+        let l = self.engine.config().layout;
+        let per = u64::from(wal::superblock::WAL_SECTOR) / BLOCK as u64;
+        let (_, buf) = self.wal.in_flight().unwrap();
+        for run in sealed.runs() {
+            let bytes = &buf[run.first as usize * 4096..(run.first + run.sectors) as usize * 4096];
+            self.disk.write(l.wal.start + run.slot * per, bytes)?;
+        }
+        self.disk.flush()?;
+        self.wal.complete().unwrap();
+        if self.mem_min == 0 {
+            self.mem_min = first.take().unwrap();
+        }
+        *first = None;
+        for (k, v) in staged.drain(..) {
+            self.mem.insert(k, v);
+        }
+        Ok(())
+    }
+
+    /// Freezes the memtable and flushes it into a table; the log releases its space up to the checkpoint.
+    pub fn flush(&mut self) -> Result<FlushDone, Dead> {
+        let frozen = std::mem::take(&mut self.mem);
+        let min = std::mem::replace(&mut self.mem_min, 0);
+        let entries: Vec<(&Vec<u8>, &Option<Vec<u8>>)> = if self.step_sort {
+            // The kernel's path: the frozen hash store's entries in any order, sorted in bounded steps.
+            let mut items: Vec<(&Vec<u8>, &Option<Vec<u8>>)> = frozen.iter().collect();
+            items.reverse();
+            let n = items.len();
+            for i in 0..n / 2 {
+                items.swap(i, (i * 7) % n.max(1));
+            }
+            let mut s = StepSort::new(items).unwrap();
+            while !s.step(64, |a, b| a.0.cmp(b.0)) {}
+            s.into_vec()
+        } else {
+            frozen.iter().collect()
+        };
+        let checkpoint = Checkpoint { position: self.wal.durable_position(), lsn: self.wal.durable_lsn() };
+        let plan = FlushPlan {
+            entries: entries.len() as u64,
+            key_bytes: entries.iter().map(|e| e.0.len() as u64).sum(),
+            value_bytes: entries.iter().map(|e| e.1.as_ref().map_or(0, |v| v.len() as u64)).sum(),
+            min_lsn: if min == 0 { checkpoint.lsn } else { min },
+            max_lsn: checkpoint.lsn,
+            checkpoint,
+        };
+        let r = self.flush_entries(plan, &entries);
+        if r.is_err() {
+            // Not flushed: the frozen memtable is still the data (a crash follows in these tests).
+            self.mem = frozen;
+            self.mem_min = min;
+        }
+        r
+    }
+
+    pub fn flush_entries(
+        &mut self,
+        plan: FlushPlan,
+        entries: &[(&Vec<u8>, &Option<Vec<u8>>)],
+    ) -> Result<FlushDone, Dead> {
+        let mut f = self.engine.begin_flush(plan).expect("begin_flush");
+        let r = (|| {
+            for (k, v) in entries {
+                let value = v.as_deref().map_or(Lookup::Deleted, Lookup::Value);
+                f.add(k, value).expect("add");
+                while let Some(io) = f.io(&self.engine) {
+                    match io {
+                        Io::Write { lba, bytes } => self.disk.write(lba, bytes)?,
+                        Io::Flush => unreachable!("a flush while building"),
+                    }
+                    assert_eq!(f.io_done(&mut self.engine).unwrap(), None);
+                }
+            }
+            f.finish(&mut self.engine).expect("finish");
+            loop {
+                match f.io(&self.engine).expect("an I/O before the end") {
+                    Io::Write { lba, bytes } => self.disk.write(lba, bytes)?,
+                    Io::Flush => self.disk.flush()?,
+                }
+                if let Some(done) = f.io_done(&mut self.engine).expect("io_done") {
+                    return Ok(done);
+                }
+            }
+        })();
+        match r {
+            Ok(done) => {
+                self.wal.release(done.checkpoint.position).unwrap();
+                self.counts.flushes += 1;
+                self.counts.tables += u64::from(done.table.is_some());
+                Ok(done)
+            }
+            Err(e) => {
+                f.abandon(&mut self.engine);
+                Err(e)
+            }
+        }
+    }
+
+    /// Removes the tables `ids` from the manifest (and so their data).
+    pub fn remove(&mut self, ids: &[u64]) -> Result<(), Dead> {
+        let mut c = self.engine.begin_remove(ids).expect("begin_remove");
+        loop {
+            match c.io(&self.engine).expect("an I/O") {
+                Io::Write { lba, bytes } => {
+                    if let Err(e) = self.disk.write(lba, bytes) {
+                        c.abandon(&mut self.engine);
+                        return Err(e);
+                    }
+                }
+                Io::Flush => {
+                    if let Err(e) = self.disk.flush() {
+                        c.abandon(&mut self.engine);
+                        return Err(e);
+                    }
+                }
+            }
+            if c.io_done(&mut self.engine) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The tables' answer for `key` (no memtable).
+    pub fn get_tables(&mut self, key: &[u8]) -> Option<Option<Vec<u8>>> {
+        let mut g = self.engine.get(key);
+        let mut buf = Vec::new();
+        loop {
+            match g.step() {
+                GetStep::Absent => return None,
+                GetStep::Read { lba, blocks } => {
+                    buf.resize(blocks as usize * BLOCK, 0);
+                    self.disk.read(lba, &mut buf).unwrap();
+                    match g.feed(&buf).expect("feed") {
+                        Some(Found::Value(v)) => return Some(Some(v.to_vec())),
+                        Some(Found::Deleted) => return Some(None),
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// The value of `key`: memtable, then tables.
+    pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        if let Some(v) = self.mem.get(key) {
+            return v.clone();
+        }
+        self.get_tables(key).flatten()
+    }
+
+    /// The allocator agrees with the live tables: no two overlap, and live pages plus free pages are the area.
+    pub fn check_extents(&self) {
+        let v = self.engine.version();
+        let mut ext: Vec<_> = v.tables().iter().map(|t| t.extent()).collect();
+        ext.sort();
+        for w in ext.windows(2) {
+            assert!(w[0].end() <= w[1].page, "live extents overlap: {:?}", w);
+        }
+        let e = self.engine.extents();
+        let live: u64 = ext.iter().map(|x| x.pages).sum();
+        assert_eq!(live + e.free_pages(), e.total(), "pages leaked or doubly used");
+        for f in e.free_runs() {
+            assert!(ext.iter().all(|x| !x.overlaps(&f)), "free run {f:?} overlaps a live table");
+        }
+        assert_eq!(v.tables().len(), self.engine.manifest().state().tables().len());
+    }
+}
+
+/// An owned [`Op`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnedOp {
+    Put(Vec<u8>),
+    Delete,
+    Append(Vec<u8>),
+}
+
+impl OwnedOp {
+    pub fn of(op: Op<'_>) -> Self {
+        match op {
+            Op::Put(v) => OwnedOp::Put(v.to_vec()),
+            Op::Delete => OwnedOp::Delete,
+            Op::Append(s) => OwnedOp::Append(s.to_vec()),
+        }
+    }
+
+    pub fn as_op(&self) -> Op<'_> {
+        match self {
+            OwnedOp::Put(v) => Op::Put(v),
+            OwnedOp::Delete => Op::Delete,
+            OwnedOp::Append(s) => Op::Append(s),
+        }
+    }
+}
+
+/// The acknowledged state, and the writes in flight at a crash.
+#[derive(Clone, Debug, Default)]
+pub struct Model {
+    pub acked: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The ops of the write in flight, in order.
+    pub pending: Vec<(Vec<u8>, OwnedOp)>,
+    /// Prefixes of `pending` (op counts) that may be durable: the ends of the batches the write sealed.
+    pub sealed: Vec<usize>,
+    /// Every key ever written.
+    pub keys: std::collections::BTreeSet<Vec<u8>>,
+}
+
+impl Model {
+    /// Writes through `db`, keeping the model.
+    pub fn write(&mut self, db: &mut Db, key: &[u8], value: Option<&[u8]>) -> Result<(), Dead> {
+        self.write_batch(db, &[(key, Op::of(value))])
+    }
+
+    /// Writes `ops` as one group commit through `db`, keeping the model.
+    pub fn write_batch(&mut self, db: &mut Db, ops: &[(&[u8], Op<'_>)]) -> Result<(), Dead> {
+        self.pending = ops.iter().map(|(k, op)| (k.to_vec(), OwnedOp::of(*op))).collect();
+        for (k, _) in ops {
+            self.keys.insert(k.to_vec());
+        }
+        let r = db.write_batch(ops);
+        self.sealed = db.sealed.clone();
+        r?;
+        let pending = std::mem::take(&mut self.pending);
+        self.acked = Self::with(&self.acked, &pending);
+        Ok(())
+    }
+
+    fn with(acked: &BTreeMap<Vec<u8>, Vec<u8>>, ops: &[(Vec<u8>, OwnedOp)]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let mut m = acked.clone();
+        for (k, op) in ops {
+            match apply(m.get(k).cloned(), op.as_op()) {
+                Some(v) => m.insert(k.clone(), v),
+                None => m.remove(k),
+            };
+        }
+        m
+    }
+
+    /// After a recovery: every key reads as acknowledged, or the write in flight landed up to the end of one of its
+    /// batches (all of a batch's records or none). The model then takes what landed.
+    pub fn verify(&mut self, db: &mut Db) {
+        let got: BTreeMap<Vec<u8>, Vec<u8>> =
+            self.keys.clone().into_iter().filter_map(|k| db.get(&k).map(|v| (k, v))).collect();
+        let pending = std::mem::take(&mut self.pending);
+        let mut ends = vec![0];
+        ends.extend(self.sealed.iter().copied().filter(|&n| n <= pending.len()));
+        for n in ends {
+            let want = Self::with(&self.acked, &pending[..n]);
+            if got == want {
+                self.acked = want;
+                return;
+            }
+        }
+        let diff: Vec<String> = self
+            .keys
+            .iter()
+            .filter(|k| got.get(*k) != self.acked.get(*k))
+            .map(|k| {
+                format!(
+                    "{:?}: got {:?}, acked {:?}",
+                    String::from_utf8_lossy(&k[..k.len().min(40)]),
+                    got.get(k).map(Vec::len),
+                    self.acked.get(k).map(Vec::len)
+                )
+            })
+            .collect();
+        panic!("no batch prefix matches (pending {} ops, sealed at {:?}): {diff:?}", pending.len(), self.sealed);
+    }
+}
+
+/// A value for key number `k`, version `ver`, of `len` bytes (checkable content).
+pub fn value(k: u64, ver: u64, len: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(len);
+    let mut x = k.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ver;
+    while v.len() < len {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    v.truncate(len);
+    v
+}
+
+pub fn key(k: u64) -> Vec<u8> {
+    format!("key{k:05}").into_bytes()
+}

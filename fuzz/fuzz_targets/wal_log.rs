@@ -68,7 +68,7 @@ impl Log {
     fn seal(&mut self) -> bool {
         match self.w.seal() {
             Ok(s) => s.is_some(),
-            Err(SealError::LogFull) => {
+            Err(SealError::NeedsFlush) => {
                 self.release();
                 self.w.seal().expect("sealed after a release").is_some()
             }
@@ -98,11 +98,11 @@ impl Log {
             match self.w.append(&d) {
                 Ok(lsn) => return self.active.push((lsn, d)),
                 Err(AppendError::BatchFull) => self.flush(),
-                Err(AppendError::LogFull) => {
+                Err(AppendError::NeedsFlush) => {
                     self.flush();
                     self.release();
                 }
-                Err(AppendError::TooLarge { .. }) => return,
+                Err(AppendError::TooLarge { .. } | AppendError::LogFull) => return,
             }
         }
         panic!("a record of {len} bytes was never appended");

@@ -85,7 +85,7 @@ impl Log {
                     return l;
                 }
                 Err(wal::AppendError::BatchFull) => self.flush(),
-                Err(wal::AppendError::LogFull) => {
+                Err(wal::AppendError::NeedsFlush) => {
                     self.flush();
                     self.checkpoint();
                 }
@@ -107,7 +107,7 @@ impl Log {
     pub fn seal(&mut self) -> Option<wal::Sealed> {
         let s = match self.w.seal() {
             Ok(s) => s?,
-            Err(wal::SealError::LogFull) => {
+            Err(wal::SealError::NeedsFlush) => {
                 self.checkpoint();
                 self.w.seal().unwrap()?
             }

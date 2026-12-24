@@ -127,9 +127,10 @@ const BUDGET: Duration = Duration::from_secs(120);
 const READY_WAIT: Duration = Duration::from_secs(60);
 /// How long a writer waits for a reply before the guest counts as stuck.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
-/// Log sectors of one core: its range (the image split over the cores) less the 1 MiB header area, in 4 KiB sectors.
-const LOG_SECTORS: u64 = ((qemu::NVME_IMAGE_SIZE / qemu::VM_SMP as u64) - (1 << 20)) / 4096;
-/// A disk whose busiest log reached this sector (32 MiB) is replaced after its verification. Recovery reads the whole
+/// Log sectors of one core: a quarter of its range (the image split over the cores; `wal::superblock::layout`, ADR
+/// 0010), in 4 KiB sectors.
+const LOG_SECTORS: u64 = (qemu::NVME_IMAGE_SIZE / qemu::VM_SMP as u64) / 4 / 4096;
+/// A disk whose busiest log reached this sector (8 MiB) is replaced after its verification. Recovery reads the whole
 /// log at every boot (measured on KVM: 3.4 s with the busiest of 4 logs at 58 MiB), so this keeps boots short; room
 /// left: 7/8 of a log, far more than one iteration writes (every batch is at least a sector: at most ~10k batches per
 /// core in `WRITE_MS.1`, plus `WRITERS` big values of 257 sectors; measured: a few hundred sectors per iteration).
@@ -1569,8 +1570,8 @@ mod tests {
         assert!(read("kernel/src/lib.rs").contains("drivers::nvme::probe_at_boot();"));
         assert!(read("kernel/src/kv/server.rs").contains("pub const KV_SOCKETS: usize = 16;"));
         const { assert!(WRITERS < 16, "the writers and the verifier fit the sockets") };
-        // A log's sectors as the kernel lays it out: 256 MiB per core less the 1 MiB header area.
-        assert_eq!(LOG_SECTORS, 65_280);
+        // A log's sectors as the kernel lays it out (`wal::superblock::layout`, ADR 0010): 64 MiB of a 256 MiB range.
+        assert_eq!(LOG_SECTORS, 16_384);
     }
 
     #[test]

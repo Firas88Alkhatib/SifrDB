@@ -19,6 +19,7 @@ members = ["."]
 [dependencies]
 libfuzzer-sys = "0.4"
 crc32c = { path = "../crates/crc32c" }
+lsm = { path = "../crates/lsm" }
 netcfg = { path = "../crates/netcfg" }
 nvme-core = { path = "../crates/nvme" }
 resp = { path = "../crates/resp" }
@@ -96,6 +97,13 @@ bench = false
 [[bin]]
 name = "sstable_diff"
 path = "fuzz_targets/sstable_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lsm_manifest"
+path = "fuzz_targets/lsm_manifest.rs"
 test = false
 doc = false
 bench = false

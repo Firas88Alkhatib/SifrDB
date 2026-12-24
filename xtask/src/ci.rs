@@ -71,6 +71,7 @@ const NO_STD_CRATES: &[&str] = &[
     "heap",
     "crc32c",
     "sstable",
+    "lsm",
 ];
 
 /// The kernel's target triple.
@@ -1110,6 +1111,8 @@ mod tests {
         assert!(NO_STD_CRATES.contains(&"crc32c") && !MIRI_CRATES.contains(&"crc32c"));
         // `sstable` (roadmap 7.2) is `forbid(unsafe_code)`: pure decoders, no shared memory.
         assert!(NO_STD_CRATES.contains(&"sstable") && !MIRI_CRATES.contains(&"sstable"));
+        // `lsm` (roadmap 7.3a) is `forbid(unsafe_code)`: step machines over owned data, no shared memory.
+        assert!(NO_STD_CRATES.contains(&"lsm") && !MIRI_CRATES.contains(&"lsm"));
         // `memtable` (roadmap 7.1): skiplist nodes and values in an arena reached through raw pointers.
         assert!(NO_STD_CRATES.contains(&"memtable") && MIRI_CRATES.contains(&"memtable"));
         // `heap` (roadmap 7.1b): the kernel heap, lock-free remote frees (loom) over raw chunk memory (miri).

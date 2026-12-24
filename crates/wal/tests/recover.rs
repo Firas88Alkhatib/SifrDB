@@ -376,7 +376,7 @@ fn full_region_stops_after_one_lap() {
     log.flush();
     log.append(2 * 480 - 16);
     log.flush();
-    assert_eq!(log.w.append(b"x"), Err(wal::AppendError::LogFull));
+    assert_eq!(log.w.append(b"x"), Err(wal::AppendError::NeedsFlush));
     let (r, recs) = log.recover();
     let r = r.unwrap();
     assert_eq!(recs, log.acked);

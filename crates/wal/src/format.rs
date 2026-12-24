@@ -209,6 +209,17 @@ pub(crate) fn check_sector(cfg: &Config, s: &[u8], seq: u64) -> Option<Header> {
     (sector_crc(cfg, s) == h.crc).then_some(h)
 }
 
+/// The sequence number of sector `s` (one sector of `cfg`'s size) if it is a well-formed sector of this log, whatever
+/// its lap ([`check_sector`] with the `seq` it carries). Recovery of a log's owner uses it to see whether the log ran
+/// past a position (a later lap's sector in its slot).
+pub fn sector_seq(cfg: &Config, s: &[u8]) -> Option<u64> {
+    if s.len() != cfg.sector_size() as usize {
+        return None;
+    }
+    let seq = le64(s, 8);
+    check_sector(cfg, s, seq).map(|_| seq)
+}
+
 /// A record header: `lsn`, `len`, and the record CRC over the first 12 header bytes and the data.
 pub(crate) fn record_header(crc: Crc32c, lsn: u64, parts: &[&[u8]]) -> [u8; RECORD_HEADER_LEN] {
     let len: usize = parts.iter().map(|p| p.len()).sum();
@@ -294,6 +305,15 @@ mod tests {
         assert!(check_sector(c, &t, 3).is_none(), "batch starts before seq 0");
         seal_sector(c, &mut t, 3, 480, 3, 9, 0);
         assert!(check_sector(c, &t, 3).is_some());
+        // `sector_seq`: the seq a valid sector carries, any lap; nothing for a damaged, foreign or short one.
+        assert_eq!(sector_seq(c, &s), Some(77));
+        seal_sector(c, &mut t, 1_000_003, 0, 0, 1, 7);
+        assert_eq!(sector_seq(c, &t), Some(1_000_003));
+        let mut u = s;
+        u[40] ^= 1;
+        assert_eq!(sector_seq(c, &u), None);
+        assert_eq!(sector_seq(&other, &s), None);
+        assert_eq!(sector_seq(c, &s[..256]), None);
     }
 
     #[test]

@@ -84,6 +84,7 @@ mod writer;
 pub use crc32c::Crc32c;
 pub use format::{
     Config, ConfigError, MAGIC, MAX_SECTOR, MIN_SECTOR, Position, RECORD_HEADER_LEN, SECTOR_HEADER_LEN, VERSION,
+    sector_seq,
 };
 pub use recover::{Chunks, Corruption, Record, RecoverError, Recovered, SectorSource, SliceSource, recover};
 pub use writer::{AppendError, Resume, Run, SealError, Sealed, SectorBuf, StateError, Writer};

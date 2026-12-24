@@ -1,0 +1,20 @@
+[package]
+name = "lsm"
+description = "SifrDB's LSM engine logic: range layout, manifest, extent allocation, flush, reads and recovery; no I/O"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# Manifest and table checksums (roadmap 7.3a).
+crc32c = { path = "../crc32c" }
+# The manifest's halves are logs in the WAL's format (torn-tail handling shared); the superblock and range layout; the
+# circular log's checkpoints.
+wal = { path = "../wal" }
+# The tables a flush writes and a read decodes.
+sstable = { path = "../sstable" }
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }

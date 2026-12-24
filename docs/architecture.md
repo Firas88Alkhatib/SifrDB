@@ -167,7 +167,10 @@ queue pair and stack per core (4.3).
 
 ### Storage engine
 A per-core WAL with group commit, and an LSM tree: skiplist memtable, SSTables with bloom filters, manifest, leveled
-compaction ([ADR 0002](decisions/0002-storage-per-core-wal-and-lsm.md)). No filesystem: each core owns an LBA range.
+compaction ([ADR 0002](decisions/0002-storage-per-core-wal-and-lsm.md)). No filesystem: each core owns an LBA range,
+split into a header, a manifest of two halves, a circular log and a table area of extents; memory holds only the
+recent writes, older data lives in the tables ([ADR 0010](decisions/0010-lsm-data-model-and-range-layout.md);
+`crates/lsm`: layout, manifest, extents, flush, reads and recovery as I/O-free step machines).
 
 ## Code layout (target after roadmap M0)
 
@@ -175,7 +178,7 @@ compaction ([ADR 0002](decisions/0002-storage-per-core-wal-and-lsm.md)). No file
 |---|---|
 | `kernel/` | the bootable kernel (`x86_64-unknown-none`): lib `sifrdb_kernel` (`src/lib.rs`) + thin bin (`src/main.rs`); in-QEMU tests as `#[test_case]` in modules and `tests/*.rs` (`harness = false`) |
 | `xtask/` | host build, run, test, E2E and benchmark driver ([ADR 0008](decisions/0008-build-tooling-xtask.md)) |
-| `crates/*` | host-tested no_std: `timeconv`, `ring`, `exec`, `pci`, `pool`, `virtio`; later `resp`, `wal`, `lsm`, `shard` |
+| `crates/*` | host-tested no_std: `timeconv`, `ring`, `exec`, `pci`, `pool`, `virtio`, `resp`, `wal`, `lsm`, `shard` and more (CLAUDE.md has the list) |
 | `fuzz/` | cargo-fuzz targets for the decoders of the host crates (ADR 0006 layer 4; own workspace, run by `cargo xtask fuzz` and briefly in `ci`), with a committed seed corpus |
 | `bench/` | benchmark baseline ([ADR 0007](decisions/0007-performance-target.md)) |
 
@@ -191,3 +194,5 @@ compaction ([ADR 0002](decisions/0002-storage-per-core-wal-and-lsm.md)). No file
 | [0006](decisions/0006-testing-strategy.md) | Testing strategy | accepted |
 | [0007](decisions/0007-performance-target.md) | Beat Redis on the same VM shape | accepted |
 | [0008](decisions/0008-build-tooling-xtask.md) | cargo xtask, local only | accepted |
+| [0009](decisions/0009-adaptive-idle-interrupts-while-idle.md) | Device interrupts only while a core is idle | accepted |
+| [0010](decisions/0010-lsm-data-model-and-range-layout.md) | LSM data model and range layout | accepted |

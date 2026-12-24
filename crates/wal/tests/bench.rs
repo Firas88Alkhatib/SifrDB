@@ -73,7 +73,7 @@ fn append_seal_and_recover_throughput() {
                 }
                 w.complete().unwrap();
                 batches += 1;
-                if full == AppendError::LogFull {
+                if full == AppendError::NeedsFlush {
                     break;
                 }
             }
