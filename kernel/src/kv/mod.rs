@@ -35,8 +35,8 @@
 //!
 //! Each store may charge [`MEMORY_CAP`] bytes (`kv::entry_cost`: key and value allocations as the heap rounds them,
 //! fixed overhead); a write that would grow it past that, or whose allocation the heap refuses, gets Redis's `OOM`
-//! error. All cores share the 64 MiB kernel heap today, so the caps together exceed it: the heap's own failure is the
-//! outer bound (per-core arenas are roadmap 7.1).
+//! error. Each core's heap takes its memory from the frame allocator on demand (roadmap 7.1b), so the caps are the
+//! bound (all of them together are a small part of the VM's memory); the frame allocator running dry is the outer one.
 //!
 //! # Durability
 //!
@@ -69,8 +69,8 @@ use crate::{
     run_on_all,
 };
 
-/// Bytes each core's store may charge (module docs). The largest value (`server::MAX_VALUE`, charged as an 8 MiB
-/// block) fits twice on an empty core.
+/// Bytes each core's store may charge (module docs). The largest value (`server::MAX_VALUE`, charged as the 8 MiB page
+/// run the heap takes for it) fits twice on an empty core.
 pub const MEMORY_CAP: usize = 24 << 20;
 /// Values up to this many bytes travel inside the reply message; larger ones are lent.
 pub const SMALL: usize = 32;

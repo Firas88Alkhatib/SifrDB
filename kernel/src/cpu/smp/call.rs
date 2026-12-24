@@ -653,7 +653,7 @@ mod tests {
         assert_eq!(run_on(1, on_one, 0), Ok((2 << 32) | 1));
     }
 
-    /// Memory allocated on one core and freed on another goes through the slab's remote-free path, both ways.
+    /// Memory allocated on one core and freed on another goes through the heap's remote-free path, both ways.
     #[test_case]
     fn heap_memory_can_be_freed_on_another_core() {
         static PATTERN: AtomicU64 = AtomicU64::new(0);

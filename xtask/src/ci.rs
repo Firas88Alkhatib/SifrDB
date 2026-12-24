@@ -41,13 +41,13 @@ const HARNESS_SELFTEST_FEATURE: &str = "harness-selftest-fail";
 
 /// Host crates with lock-free code: model-checked with loom (they support `cfg(loom)`) and run under miri. Each has a
 /// `tests/stress.rs`, which miri also runs with several scheduler seeds.
-const CONCURRENT_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool"];
+const CONCURRENT_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool", "heap"];
 
 /// Host crates run under miri (`miri_runs`): the loom crates, plus `virtio-core`, whose split queue shares raw memory
 /// with a device (simulated by a second thread in its `tests/stress.rs`; no loom model), and `kv`, whose values are
 /// raw reference-counted allocations lent across cores, and `memtable`, whose skiplist lives in a raw-pointer arena.
 /// Each has a `tests/stress.rs`.
-const MIRI_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool", "virtio-core", "kv", "memtable"];
+const MIRI_CRATES: &[&str] = &["spsc-ring", "exec", "dma-pool", "virtio-core", "kv", "memtable", "heap"];
 
 /// `no_std` crates the kernel uses (or will): built for the kernel's target, so a `std` use fails CI before the kernel
 /// depends on them.
@@ -66,6 +66,7 @@ const NO_STD_CRATES: &[&str] = &[
     "nvme-core",
     "wal",
     "memtable",
+    "heap",
 ];
 
 /// The kernel's target triple.
@@ -1078,6 +1079,10 @@ mod tests {
         assert!(NO_STD_CRATES.contains(&"wal") && !MIRI_CRATES.contains(&"wal"));
         // `memtable` (roadmap 7.1): skiplist nodes and values in an arena reached through raw pointers.
         assert!(NO_STD_CRATES.contains(&"memtable") && MIRI_CRATES.contains(&"memtable"));
+        // `heap` (roadmap 7.1b): the kernel heap, lock-free remote frees (loom) over raw chunk memory (miri).
+        assert!(
+            NO_STD_CRATES.contains(&"heap") && CONCURRENT_CRATES.contains(&"heap") && MIRI_CRATES.contains(&"heap")
+        );
     }
 
     #[test]

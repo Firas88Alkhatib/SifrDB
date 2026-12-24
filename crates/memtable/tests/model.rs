@@ -13,7 +13,7 @@ use proptest::{prelude::*, test_runner::Config as RunnerConfig};
 type Model = BTreeMap<Vec<u8>, (Option<Vec<u8>>, u64)>;
 
 /// Global allocator counting live blocks and their footprint; with `pow2`, footprints round up to a power of two
-/// (as the kernel's buddy heap).
+/// (as the kernel heap's page runs).
 #[derive(Clone, Default)]
 struct Counted {
     live: Rc<RefCell<(usize, usize)>>,

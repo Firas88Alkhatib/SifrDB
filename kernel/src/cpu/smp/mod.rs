@@ -368,7 +368,7 @@ fn ap_init(index: usize) -> Result<(), &'static str> {
     if current_apic_id() != Some(entry.apic_id) {
         return Err("APIC ID does not match the CPU map entry this AP was started for");
     }
-    // GS → this core's `CpuEntry` first: the heap (per-CPU slab) and LLFree (per-core reservation) use `get_cpu_id`.
+    // GS → this core's `CpuEntry` first: the heap (per-core state) and LLFree (per-core reservation) use `get_cpu_id`.
     set_cpu_id(CpuID::new(index))?;
     per_cpu_init()?;
     if get_cpu_id() != index {

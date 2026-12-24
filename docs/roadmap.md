@@ -58,9 +58,7 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 ## M7 LSM engine
 
 - [x] **7.1 Memtable**: [notes](history.md#71-memtable)
-- [ ] **7.1b Kernel heap per core**: replace `buddy-slab-allocator` with per-core arenas (or pad the packed
-  `PerCpuSlab` locks) and support values above ~8 MiB; decided with perf numbers. Tests: QEMU, allocation stress on
-  every core, bench.
+- [x] **7.1b Kernel heap per core**: [notes](history.md#71b-kernel-heap-per-core)
 - [ ] **7.2 SSTable**: data blocks, block index, bloom filter. Tests: host unit, fuzz the decoders.
 - [ ] **7.3 Flush, manifest and recovery** (WAL + manifest). Tests: recovery after a crash at each step.
 - [ ] **7.4 Compaction and block cache**: leveled compaction. Tests: proptest model check of the whole engine against

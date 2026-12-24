@@ -5,7 +5,7 @@
 //! cannot do (slirp's quirks, `cargo xtask e2e`).
 //!
 //! Memory: the socket storage and buffers are leaked (`Box::leak`, a few KiB to ~100 KiB per test): the simulated
-//! sets borrow them for as long as the test runs, with no stack to own them; the kernel heap has 64 MiB.
+//! sets borrow them for as long as the test runs, with no stack to own them; the kernel heap takes them from the frame allocator.
 
 use alloc::{boxed::Box, collections::VecDeque, rc::Rc, vec, vec::Vec};
 use core::cell::RefCell;

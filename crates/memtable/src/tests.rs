@@ -15,7 +15,7 @@ struct Ledger {
     allocs: usize,
     /// Fail every allocation from this count on.
     fail_from: Option<usize>,
-    /// Round footprints up to a power of two (as the kernel's buddy heap).
+    /// Round footprints up to a power of two (as the kernel heap's page runs).
     pow2: bool,
 }
 

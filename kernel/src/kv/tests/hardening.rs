@@ -25,7 +25,7 @@ use crate::{
         server::{ARENA, Conn, DEPTH, MAX_VALUE, Shared},
         with_store,
     },
-    memory::heap_live_bytes,
+    memory::{heap_live, heap_live_bytes},
     mesh::Message,
     reactor::{self, PENDING, Request, block_on, requests_in_flight},
     time::{self, Duration},
@@ -744,7 +744,7 @@ fn a_request_split_at_every_byte_across_the_ring_end() {
     flush_all();
 }
 
-/// Out of memory for the connection's own buffers (the heap has no 64 KiB block left): an inline request that needs
+/// Out of memory for the connection's own buffers (the heap hands out no 64 KiB block): an inline request that needs
 /// the scratch buffer, and a request larger than the ring whose linearization buffer cannot grow, are each answered
 /// `-OOM ...` and close the connection; nothing panics, and the server works again once memory is back.
 #[test_case]
@@ -763,23 +763,25 @@ fn oom_on_the_connection_buffers_replies_oom_and_closes() {
     let mut sout: Vec<u8> = Vec::with_capacity(4096);
     let mut lout: Vec<u8> = Vec::with_capacity(4096);
     const HOG: usize = 64 << 10;
-    let mut hogs: Vec<Vec<u8>> = Vec::with_capacity(4096);
+    // This core's heap refuses new page runs: no block above 64 KiB can be had (the linearization buffer), and
+    // 64 KiB blocks (the scratch buffer) only from the free units of its chunks, which are taken first; what its
+    // spans already hold serves the rest (the request path itself does not allocate).
+    // Room for the free units of every chunk the core holds (2048 blocks: 128 MiB).
+    let mut hogs: Vec<Vec<u8>> = Vec::with_capacity(2048);
+    let refusal = heap_live::refuse_pages();
     let mut sclose = false;
     let mut lclose = false;
     let mut lfed = 0;
-    // Take every 64 KiB block of the heap: nothing of 64 KiB is left; what is left in smaller pieces serves the rest
-    // (the request path itself does not allocate).
-    loop {
-        let mut v = Vec::new();
-        if hogs.len() == hogs.capacity() || v.try_reserve_exact(HOG).is_err() {
-            break;
+    let exhausted = loop {
+        let mut probe = Vec::<u8>::new();
+        if probe.try_reserve_exact(HOG).is_err() {
+            break true;
         }
-        hogs.push(v);
-    }
-    let hogged = hogs.len();
-    let mut probe = Vec::<u8>::new();
-    let exhausted = probe.try_reserve_exact(HOG).is_err();
-    drop(probe);
+        if hogs.len() == hogs.capacity() {
+            break false;
+        }
+        hogs.push(probe);
+    };
     if exhausted {
         spipe.feed(&inline);
         block_on(async {
@@ -800,8 +802,9 @@ fn oom_on_the_connection_buffers_replies_oom_and_closes() {
             }
         });
     }
+    drop(refusal);
     drop(hogs);
-    assert!(hogged > 16 && exhausted, "could not exhaust the heap's 64 KiB blocks ({hogged} taken)");
+    assert!(exhausted, "64 KiB blocks kept coming while pages were refused");
     let oom = cat(&[b"-", shard::command::ERR_OOM, b"\r\n"]);
     assert_eq!(String::from_utf8_lossy(&sout), String::from_utf8_lossy(&oom));
     assert!(sclose, "the scratch OOM did not close the connection");
@@ -989,4 +992,62 @@ fn a_value_over_the_limit_is_refused_at_its_header() {
         conn.poll(&mut pipe, &mut sh);
     }
     assert!(pipe.tx.is_empty() && !conn.wants_close(), "the largest value's header was refused");
+}
+
+static CAP_BARRIER: crate::cpu::smp::barrier::SpinBarrier = crate::cpu::smp::barrier::SpinBarrier::new();
+
+/// One core's part of the all-cores memory-cap test: fills its own store (keys of its own, values of 30 000 bytes, a
+/// small heap class, and every eighth of 1 MiB, a page run) until a write is refused, checks the refusal came from the
+/// cap (the entry would not have fit), then deletes everything it added. Returns the keys it stored.
+fn fill_to_cap(_: usize) -> u64 {
+    let me = get_cpu_id();
+    assert!(CAP_BARRIER.wait(cpu_count(), Duration::from_secs(10)), "CPU {me}: the other cores never arrived");
+    let small = vec![me as u8; 30_000];
+    let big = vec![!(me as u8); 1 << 20];
+    let key = |i: usize| format!("capfill:{me}:{i}");
+    with_store(|s| {
+        let start = s.used();
+        let mut stored = 0;
+        loop {
+            let k = key(stored);
+            let value = if stored % 8 == 7 { &big[..] } else { &small[..] };
+            match s.set(hasher().hash(k.as_bytes()), k.as_bytes(), value, kvstore::Cond::Always) {
+                Ok(_) => stored += 1,
+                Err(e) => {
+                    let cost = kvstore::entry_cost(k.len(), kvstore::Value::footprint_of(value.len()));
+                    assert!(
+                        s.used() + cost > s.cap(),
+                        "CPU {me}: {e:?} at {} of {} bytes: the heap failed before the cap",
+                        s.used(),
+                        s.cap()
+                    );
+                    break;
+                }
+            }
+        }
+        for i in 0..stored {
+            let k = key(i);
+            assert!(s.del(hasher().hash(k.as_bytes()), k.as_bytes()), "CPU {me}: key {i} lost");
+        }
+        assert_eq!(s.used(), start, "CPU {me}: the store's charge did not come back");
+        stored as u64
+    })
+    .expect("the store is up")
+}
+
+/// Every core fills its store to `MEMORY_CAP` at the same moment: the per-core heaps hold all of it (4 × 24 MiB, more
+/// than the old shared 64 MiB heap), so every refusal is the cap's, never the heap's.
+#[test_case]
+fn every_core_reaches_its_memory_cap_at_once_without_heap_failure() {
+    let mut cores = 0;
+    let mut keys = 0;
+    crate::run_on_all(fill_to_cap, 0, |_, stored| {
+        cores += 1;
+        keys += stored;
+        // Not vacuous: each core stored page runs and small blocks (its refusal came within one entry of the cap).
+        assert!(stored > 8, "only {stored} keys fit");
+    })
+    .expect("run_on_all");
+    assert!(cores >= 2 && cores == cpu_count(), "{cores} cores took part");
+    info!("kv: {cores} cores filled their stores to the cap at once ({keys} keys in all)");
 }

@@ -23,7 +23,7 @@ struct Header {
 
 /// Bytes of a value's header.
 pub const HEADER: usize = size_of::<Header>();
-const ALIGN: usize = align_of::<Header>();
+pub(crate) const ALIGN: usize = align_of::<Header>();
 
 /// Smallest capacity allocated, and the growth rule's floor.
 const MIN_CAP: usize = 8;

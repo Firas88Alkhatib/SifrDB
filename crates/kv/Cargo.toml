@@ -12,6 +12,8 @@ publish = false
 # key hash `crates/shard` computes once for routing). No default features: no default hasher, no `std`; it allocates
 # through `alloc` (the kernel heap), fallibly (`try_reserve`).
 hashbrown = { version = "0.17", default-features = false }
+# The kernel heap's size classes (roadmap 7.1b): what an allocation really takes, for the memory cap (`heap_cost`).
+heap = { path = "../heap" }
 # Redis `string2ll`, for INCR/DECR on stored values (one implementation with the parser's).
 resp = { path = "../resp" }
 

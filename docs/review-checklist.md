@@ -24,7 +24,8 @@ these issues are fixed before review instead of after it. Add an item when a rev
   code (`mem::swap` moves it out): hand it out through higher-ranked lifetimes (closures, `'_` parameters).
 - Raw pointers lent into a buffer that a third-party crate holds as `&mut [T]` are invalidated by every reborrow of that
   buffer under Stacked Borrows, even with no write: lend only from memory we own and reach only through raw pointers.
-- Memory accounting and size limits include the allocator's rounding (the buddy heap rounds to powers of two).
+- Memory accounting and size limits include the allocator's rounding (`heap::footprint`: the size class, or the
+  power-of-two page run above 64 KiB).
 - Every hook that runs inside the run loop (mesh callback, task, device poll) refuses `block_on`, with an
   expected-panic test.
 - Teardown undoes every enable that init did (bus master, MSI-X, decode), so a later init starts from the state its
@@ -126,3 +127,7 @@ these issues are fixed before review instead of after it. Add an item when a rev
   covered every phase instead of only logging it.
 - A capacity error the caller handles by rotating (freeze, start a new instance) never fires for a request that can't
   fit even an empty instance: that gets its own error, or the caller loops forever.
+- Performance numbers taken from the test binary don't include test-only bookkeeping on the measured path (tracking
+  tables, refuse switches, atomic counters): gate it off for the measurement, or say in the notes that it's included.
+- A test waits for an event with a time bound and a condition, not a fixed number of passes or calls (faster code
+  makes pass counts run out first), and each phase of a multi-core handoff publishes into its own slots.

@@ -71,7 +71,7 @@ const _: () = assert!(offset_of!(PerCPU, dma) % 8 == 0 && size_of::<Cell<*const 
 ///
 /// Runs once on every core: on the BSP from `init`, on each AP from `smp::ap_entry`, possibly at the same time as
 /// other cores. Call with interrupts disabled and GS pointing at this core's `CpuEntry` (`set_cpu_id`): the heap's
-/// per-CPU slab and LLFree's per-core reservation are picked by `get_cpu_id`. Everything shared it touches is safe
+/// per-core state and LLFree's per-core reservation are picked by `get_cpu_id`. Everything shared it touches is safe
 /// to use concurrently: the IDT (a `Once`, built by the BSP and only loaded here), the heap and LLFree, the kernel
 /// stack allocator (`vmm`, behind a lock), and the LAPIC MMIO address (a `Once`). The LAPIC timer frequency is global
 /// and calibrated once on the BSP (`time::init_lapic_timer`), never here.

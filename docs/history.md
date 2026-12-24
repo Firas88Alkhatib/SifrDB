@@ -1158,3 +1158,42 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     `crates/kv`'s refcounted values: GET copies into the reply, or overwrites stop being in place; an
     InlineSkipList-style node layout (tower at negative offsets, header + key + value contiguous, as in RocksDB)
     would put the level-0 step and the key compare on one cache line and speed up iteration.
+
+### 7.1b Kernel heap per core
+
+- [x] **7.1b Kernel heap per core**: replace `buddy-slab-allocator` with per-core arenas and support values above
+  ~8 MiB. Tests: QEMU, allocation stress on every core, bench.
+  - Author's decision (2026-12-23): our own per-core heap; `buddy-slab-allocator` and `ax-kspin` removed. Problems
+    it solves: one fixed 64 MiB heap shared by all cores while the KV stores may charge 24 MiB each; no block above
+    ~8 MiB; a spin lock per allocation, with the per-core slab locks packed into shared cache lines.
+  - Done: a new no_std crate `heap` (`crates/heap`: `percore.rs` the allocator, `remote.rs` the remote-free stack,
+    `lib.rs` classes, `footprint`, the `Source` trait and design docs). 44 size classes from 16 B to 64 KiB (25 %
+    steps, waste under 20 % above 64 B; 40/48/56/64 KiB in multi-unit spans), slabs in 2 MiB chunks from LLFree on
+    demand; the owner core allocates and frees without a lock or an atomic RMW; a free from another core goes onto
+    the owner's lock-free remote-free stack (one consumer swaps the whole stack: no ABA; blocks in flight still
+    count as used, so their span is never released), drained on alloc and before the reactor sleeps (a core without
+    a reactor never collects). Blocks above 64 KiB are page runs from LLFree by order (up to order 14, 64 MiB), with
+    a per-core LIFO cache of runs for orders 4–8 (at most 4 per order, 2 MiB per core; a remote large free goes to
+    the freeing core's cache); empty spans and chunks go back with hysteresis (spare chunks), `trim` empties all.
+    Re-entry (an allocation from an interrupt handler) panics in every build (0.2–0.4 ns per pair). Alignments above
+    2 MiB get null. Kernel: `memory/heap_allocator.rs` (`GlobalAlloc`; no bootstrap heap: GS is set before the heap
+    on every CPU, earlier allocations get null), `cpu::current_cpu_index`; test builds keep per-core allocation
+    counts and live bytes, a live-run table and a refuse switch (`live::Unrecorded` turns them off for measurement).
+    `kvstore::heap_cost` uses `heap::footprint`; the KV caps no longer exceed the heap; `MAX_VALUE` could rise to
+    ~16 MiB − 33 KiB under today's 24 MiB cap (not changed).
+  - Tests: host 26+ unit tests, a proptest model, a 4-thread stress (cross-thread frees racing span release; fails
+    rather than hangs), 3 loom models, miri (Stacked + Tree Borrows); QEMU: blocks of 16 and 64 MiB, cross-core frees
+    on every core at once (also TCG), memory back to LLFree after a burst, an idle core collects remote frees, every
+    core at `MEMORY_CAP` at once, refusal and recovery, exact counts, every alignment up to 2 MiB and 8 MiB at 2 MiB,
+    realloc across classes and paths across cores, `alloc_zeroed` on reused dirty runs, an allocation from an
+    interrupt handler panics (`kernel/tests/heap_reentry.rs`). 8 mutation checks caught. One review (no blockers),
+    one fix round, then two test races found by ci fixed (the burst test reused a handoff slot across phases; a WAL
+    test bounded a wait by 200 passes, which the faster heap ran through: now a time bound). Miri time cut (kv lib
+    509 → 3.4 s, heap 217 → 44 s).
+  - Measured (QEMU, KVM, release, without test bookkeeping), alloc+free pair, old → new: small, one core ~22 → 3.4–4.7
+    ns; small, 4 cores at once 45–180 → 3–9 ns; 4–32 KiB, 4 cores 520 → 4–9 ns; cross-core free 55–70 → 33–50 ns;
+    128 KiB–1 MiB one core ~17 → 4.8 ns, 4 cores 450–930 → ~5 ns; 4 MiB (uncached) ~43 ns. `bench --net tap --repeat
+    3` (WAL off) against the 4.3c baseline: every case 0 to +55 % throughput, p99 −5 to −50 %; SifrDB at or above
+    Redis in all 18 cases, SET c12 P16 5.01×.
+  - Follow-ups: the 44 remote heads share cache lines (contention between classes); kv `tests/redo.rs` takes 164 s
+    under miri (a coarser cap step under miri); `MAX_VALUE` may rise; real LLFree exhaustion is simulated only.

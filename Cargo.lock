@@ -7,11 +7,10 @@ name = "SifrDB-kernel"
 version = "0.1.0"
 dependencies = [
  "acpi",
- "ax-kspin",
  "bootloader_api",
- "buddy-slab-allocator",
  "dma-pool",
  "exec",
+ "heap",
  "kv",
  "llfree",
  "netcfg",
@@ -66,37 +65,6 @@ name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
-
-[[package]]
-name = "ax-crate-interface"
-version = "0.5.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "696dd1d6b12dc133997cd94350fe6d5a77bcf8bc59ef674edac6e0bfd775f8be"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "ax-kernel-guard"
-version = "0.3.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c320ab4367ed20288a1cab01d6f0e5eb175a65b5fd203979aca5ba4b44619496"
-dependencies = [
- "ax-crate-interface",
- "cfg-if",
-]
-
-[[package]]
-name = "ax-kspin"
-version = "0.3.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2a90620dd03c007650dd25160da86becf58533816d13f5d4725158deed44799"
-dependencies = [
- "ax-kernel-guard",
- "cfg-if",
-]
 
 [[package]]
 name = "base16ct"
@@ -205,16 +173,6 @@ name = "bootloader_api"
 version = "0.11.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "49f4c2ef60a76c1858ef43c30b6b95c2f5ee4d7c4f9bc47409c3a8dc8910adb9"
-
-[[package]]
-name = "buddy-slab-allocator"
-version = "0.4.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b2176b33b183ffba9d7ec8fe68532da7414a5594fd07506feb0467f8c73025a"
-dependencies = [
- "ax-kspin",
- "log",
-]
 
 [[package]]
 name = "bumpalo"
@@ -475,6 +433,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
+name = "heap"
+version = "0.1.0"
+dependencies = [
+ "loom",
+ "proptest",
+]
+
+[[package]]
 name = "heapless"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -531,6 +497,7 @@ name = "kv"
 version = "0.1.0"
 dependencies = [
  "hashbrown",
+ "heap",
  "proptest",
  "resp",
  "shard",

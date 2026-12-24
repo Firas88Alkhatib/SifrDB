@@ -779,33 +779,23 @@ fn claim_here(_: usize) -> u64 {
     }
 }
 
-/// The first stack memory of a core comes from the heap: with no heap block that large left, the claim is
+/// The first stack memory of a core comes from the heap: with no heap block that large to be had, the claim is
 /// `NoMemory`, and it is released (a retry is `NoMemory` again, not `Busy`); once memory is back it succeeds.
-/// Run on an AP that never had a stack (its slot is still empty); the hoard holds only blocks of the stack memory's
-/// size, so small allocations elsewhere still work. The AP keeps its memory afterwards (as every core would).
+/// Run on an AP that never had a stack (its slot is still empty), whose heap refuses new page runs meanwhile (the stack
+/// memory is one; small allocations from its existing spans still work). The AP keeps its memory afterwards (as every
+/// core would).
 #[test_case]
 fn the_first_claim_on_a_core_without_heap_memory_is_no_memory_and_released() {
     let Some(cpu) = (1..crate::cpu::cpu_count()).find(|&c| super::MEMORY[c].memory.load(Ordering::Relaxed).is_null())
     else {
         panic!("every AP already has stack memory: no core to test on");
     };
-    let layout = core::alloc::Layout::new::<super::StackMemory>();
-    let mut hoard = Vec::new();
-    loop {
-        // SAFETY: nonzero size; every block is freed below with the same layout.
-        let p = unsafe { alloc::alloc::alloc(layout) };
-        if p.is_null() {
-            break;
-        }
-        hoard.push(p);
-    }
-    assert!(!hoard.is_empty());
+    assert!(size_of::<super::StackMemory>() > heap::SMALL_MAX, "the stack memory is not a page run of its own");
+    // The `run_on` below orders the switch before the AP's allocation.
+    crate::memory::heap_live::set_refused(cpu, true);
     let first = crate::run_on(cpu, claim_here, 0);
     let second = crate::run_on(cpu, claim_here, 0);
-    for p in hoard.drain(..) {
-        // SAFETY: allocated above with `layout`, freed once.
-        unsafe { alloc::alloc::dealloc(p, layout) };
-    }
+    crate::memory::heap_live::set_refused(cpu, false);
     assert_eq!(first, Ok(2), "the claim without heap memory");
     assert_eq!(second, Ok(2), "a failed first claim was not released");
     assert_eq!(crate::run_on(cpu, claim_here, 0), Ok(0), "no claim once memory is back");

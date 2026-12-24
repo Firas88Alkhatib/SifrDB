@@ -73,7 +73,8 @@ const LEVEL_BITS: u32 = 1;
 /// Smallest [`Config::chunk_size`].
 pub const MIN_CHUNK: usize = 256;
 
-/// [`Config::chunk_size`] the kernel will use: a power of two, so the buddy heap adds no rounding.
+/// [`Config::chunk_size`] the kernel will use: a power of two (1 MiB), so the kernel heap's page run adds
+/// no rounding.
 pub const DEFAULT_CHUNK: usize = 1 << 20;
 
 /// Alignment of chunks (a cache line).

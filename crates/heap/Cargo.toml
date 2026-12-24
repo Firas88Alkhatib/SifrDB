@@ -1,0 +1,22 @@
+[package]
+name = "heap"
+description = "SifrDB's kernel heap: per-core size-class slabs in 2 MiB chunks, lock-free remote frees, page-run large blocks"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+
+# Only built for the loom model checker: `RUSTFLAGS="--cfg loom" cargo test -p heap --release --tests` (the `loom`
+# stage of `cargo xtask ci`). Under `cfg(loom)` only the remote-free stack (`src/remote.rs`) is compiled, with loom's
+# atomics and cells (see `src/sync.rs`); normal and kernel builds never compile it.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7.3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }

@@ -5,7 +5,7 @@ extern crate std;
 
 use alloc::vec::Vec;
 
-use super::{Cond, ENTRY_OVERHEAD, KvError, SLAB_MAX, Store, Value, entry_cost, format_i64, heap_cost, value::HEADER};
+use super::{Cond, ENTRY_OVERHEAD, KvError, Store, Value, entry_cost, format_i64, heap_cost, value::HEADER};
 
 /// A deliberately bad hash (the key's length): every key of one length collides, so equality decides.
 fn h(key: &[u8]) -> u64 {
@@ -180,22 +180,24 @@ fn footprint_predictions_match() {
 #[test]
 fn memory_cap() {
     let cost = entry_cost(1, Value::footprint_of(10));
-    assert_eq!(cost, ENTRY_OVERHEAD + 1 + HEADER + 10);
+    assert_eq!(cost, ENTRY_OVERHEAD + 16 + heap::footprint(HEADER + 10, 8), "rounded to the heap's classes");
     let mut s = Store::new(2 * cost);
     assert_eq!(s.set(1, b"a", &[1; 10], Cond::Always), Ok(true));
     assert_eq!(s.set(1, b"b", &[2; 10], Cond::Always), Ok(true));
     assert_eq!(s.used(), 2 * cost);
     assert_eq!(s.set(1, b"c", &[3; 10], Cond::Always), Err(KvError::Oom));
     assert_eq!(s.set(1, b"c", b"", Cond::Always), Err(KvError::Oom), "a new key always grows");
-    assert_eq!(s.append(1, b"a", b"x"), Err(KvError::Oom));
-    assert_eq!(s.getset(1, b"a", &[9; 11]).err(), Some(KvError::Oom));
+    // One byte more than the value's size class holds: the next class, growth (within the class it is free).
+    let grow = heap::footprint(HEADER + 10, 8) - HEADER + 1;
+    assert_eq!(s.append(1, b"a", &std::vec![b'x'; grow - 10]), Err(KvError::Oom));
+    assert_eq!(s.getset(1, b"a", &std::vec![9; grow]).err(), Some(KvError::Oom));
     assert_eq!(s.incr_by(1, b"c", 1), Err(KvError::Oom));
     assert_eq!(s.len(), 2);
     assert_eq!(s.get(1, b"a").map(Value::as_slice), Some(&[1u8; 10][..]), "unchanged");
     // Same size or smaller: allowed at the cap.
     assert_eq!(s.set(1, b"a", &[7; 10], Cond::Always), Ok(true));
     assert_eq!(s.set(1, b"a", b"1", Cond::Always), Ok(true));
-    assert!(s.used() < 2 * cost);
+    assert!(s.used() <= 2 * cost);
     // INCR of a unique counter in place does not grow.
     assert_eq!(s.incr_by(1, b"a", 1), Ok(2));
     // NX on an existing key writes nothing: not refused.
@@ -220,18 +222,31 @@ fn integers_format_like_redis() {
     }
 }
 
-/// Allocations above the heap's slab sizes are charged as the buddy block they take, so the cap bounds real memory:
-/// a value just over a power of two costs the next one.
+/// Allocations are charged as the kernel heap rounds them, so the cap bounds real memory: a small one as its size
+/// class, a large one as its power-of-two page run (a value just over a power of two costs the next one).
 #[test]
 fn large_allocations_are_charged_as_buddy_blocks() {
-    assert_eq!(heap_cost(0), 0);
-    assert_eq!(heap_cost(SLAB_MAX), SLAB_MAX);
-    assert_eq!(heap_cost(SLAB_MAX + 1), 2 * SLAB_MAX);
+    assert_eq!(heap_cost(0), 0, "an empty key allocates nothing");
+    assert_eq!(heap_cost(1), 16);
+    assert_eq!(heap_cost(129), 160);
+    assert_eq!(heap_cost(heap::SMALL_MAX), heap::SMALL_MAX);
+    assert_eq!(heap_cost(heap::SMALL_MAX + 1), 128 << 10);
+    assert_eq!(heap_cost((32 << 10) + 1), 40 << 10, "33 KiB: the 40 KiB class");
     assert_eq!(heap_cost(4 << 20), 4 << 20);
     assert_eq!(heap_cost((4 << 20) + 1), 8 << 20);
     assert_eq!(heap_cost(usize::MAX), usize::MAX);
+    // Under miri every class boundary and its neighbours only (the exhaustive loop takes minutes there).
+    let sizes: Vec<usize> = if cfg!(miri) {
+        heap::CLASS_SIZES.iter().flat_map(|&c| [c - 1, c, c + 1]).filter(|&n| n <= heap::SMALL_MAX).collect()
+    } else {
+        (1..=heap::SMALL_MAX).collect()
+    };
+    for n in sizes {
+        let cost = heap_cost(n);
+        assert!(cost >= n && heap::CLASS_SIZES.contains(&cost), "{n} bytes charged {cost}");
+    }
     let big = (1 << 20) - HEADER + 1;
-    assert_eq!(entry_cost(3, Value::footprint_of(big)), ENTRY_OVERHEAD + 3 + (2 << 20));
+    assert_eq!(entry_cost(3, Value::footprint_of(big)), ENTRY_OVERHEAD + 16 + (2 << 20));
     // Two such values do not fit a 3 MiB cap, though their bytes would.
     let mut s = Store::new(3 << 20);
     assert_eq!(s.set(1, b"a", &std::vec![0; big], Cond::Always), Ok(true));

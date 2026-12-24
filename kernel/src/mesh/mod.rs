@@ -7,7 +7,7 @@
 //! mesh takes `N · (N − 1) · (256 + 64 · RING_CAPACITY)` bytes for `N` cores: ≈ 195 KiB at 4 cores, ≈ 64 MiB at 64
 //! cores. A receiving core's `N − 1` inbound rings are one block from the frame allocator (LLFree, power-of-two
 //! orders: 64 KiB at 4 cores, exactly 1 MiB at 64 cores, 4 MiB for 128–253 cores, 8 MiB up to 256 (`MAX_CPUS`)), not
-//! from the 64 MiB heap. The
+//! from the heap. The
 //! receiver allocates its block itself (`setup_inbound`, run on it through `run_on_all`), so LLFree's per-core
 //! reservation picks memory local to that core (NUMA later).
 //!

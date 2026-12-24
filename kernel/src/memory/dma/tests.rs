@@ -24,7 +24,7 @@ use crate::{
     },
     memory::{
         frame_allocator::get_frame_allocator,
-        heap_allocations, heap_phys_range,
+        heap_allocations, heap_live,
         mapping::{phys_to_virt, virt_to_phys},
         vmm::{page_memory_type, translate_page},
     },
@@ -53,8 +53,7 @@ fn walk(virt: VirtAddr) -> PhysAddr {
 }
 
 fn outside_heap(start: u64, len: u64) {
-    let (heap_start, heap_end) = heap_phys_range();
-    assert!(start + len <= heap_start || start >= heap_end, "{start:#x}+{len:#x} is inside the heap");
+    assert!(!heap_live::overlaps(start, len), "{start:#x}+{len:#x} is inside the heap");
 }
 
 /// Checks that `[virt, virt + len)` maps page by page onto `[phys, phys + len)` (contiguous), write-back, and that

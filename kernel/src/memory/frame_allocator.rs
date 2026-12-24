@@ -121,6 +121,12 @@ impl LLFreeFrameAllocator {
         }
     }
 
+    /// Test helper: frames LLFree holds free right now (a snapshot; it walks the whole bitmap).
+    #[cfg(test)]
+    pub fn free_frames(&self) -> usize {
+        self.inner.stats().free_frames
+    }
+
     /// # Safety
     /// `frame` must have been returned by `allocate::<PS>` and must no longer be in use.
     pub unsafe fn deallocate<PS: PageSize>(&self, frame: PhysFrame<PS>) {

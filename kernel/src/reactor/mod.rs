@@ -641,6 +641,9 @@ impl Reactor {
         if self.polling_device.get() {
             return false;
         }
+        // Blocks other cores freed to this core's heap go back to their spans (and empty chunks to LLFree), so they are
+        // not stuck here while the core sleeps; one load per size class when there are none.
+        crate::memory::collect_heap();
         let mut devices: [Option<Box<dyn DevicePoll>>; DEVICE_SLOTS] = [const { None }; DEVICE_SLOTS];
         let any = self.has_device.get() != 0;
         if any {

@@ -263,10 +263,17 @@ fn wal_a_reply_waits_until_its_write_is_durable() {
         // A read that sees the pending write waits too.
         let (mut r, mut rsh) = setup();
         let mut rpipe = MemPipe::new(4096, usize::MAX);
-        let out = pump(&mut r, &mut rsh, &mut rpipe, &cmd(&[b"GET", &k[0]]), 200);
-        assert!(out.is_empty(), "core {c}: a read of a non-durable write was answered: {out:?}");
+        let mut out = pump(&mut r, &mut rsh, &mut rpipe, &cmd(&[b"GET", &k[0]]), 200);
         // A remote write and the remote read after it both wait on the owner (`Reply::Later`), released together.
-        assert_eq!(info(c).held, if c != me { 2 } else { 0 }, "core {c}");
+        // The forwarded read reaches the owner after its reactor wakes (a doorbell, then a pass): 200 passes here can
+        // be over before that, so keep pumping (the read must stay unanswered) until it is held, for up to 1 s.
+        let want_held = if c != me { 2 } else { 0 };
+        let deadline = crate::time::now() + crate::time::Duration::from_secs(1);
+        while info(c).held != want_held && crate::time::now() < deadline {
+            out.extend(pump(&mut r, &mut rsh, &mut rpipe, b"", 10));
+        }
+        assert!(out.is_empty(), "core {c}: a read of a non-durable write was answered: {out:?}");
+        assert_eq!(info(c).held, want_held, "core {c}");
         HOLD[c].store(false, Ordering::SeqCst);
         run_on(c, kick_here, 0).expect("run_on");
         assert_eq!(serve(&mut w, &mut wsh, &mut wpipe, b"", |o| o.len() >= 5), b"+OK\r\n");

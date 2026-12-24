@@ -88,6 +88,20 @@ pub fn get_cpu_id() -> usize {
     unsafe { *get_gs_base().as_ptr::<CpuID>() }.as_usize()
 }
 
+/// Index of the executing core, loaded straight from `gs:[0]` (one instruction, no checks): what `get_cpu_id` returns,
+/// for hot paths (the heap). Only where GS is known to point at this core's `CpuEntry` or `PerCPU` (`set_cpu_id` /
+/// `per_cpu_init` ran on it): before that `gs:[0]` is some other address.
+#[inline(always)]
+pub fn current_cpu_index() -> usize {
+    let index: usize;
+    // SAFETY: a load from `gs:[0]`, which the caller guarantees is this core's `CpuEntry`/`PerCPU` index (both start
+    // with a `CpuID`, a `usize`); it writes nothing and touches no stack or flags.
+    unsafe {
+        core::arch::asm!("mov {}, gs:[0]", out(reg) index, options(nostack, readonly, preserves_flags, pure));
+    }
+    index
+}
+
 pub fn current_apic_id() -> Option<u32> {
     let cpuid = CpuId::new();
     cpuid

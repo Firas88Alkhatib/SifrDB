@@ -118,8 +118,8 @@ pub const ARENA: usize = 32 * 1024;
 /// Room a linearization buffer keeps after its request for the request's records (a key list of `MAX_ARGS` entries,
 /// a value record, alignment), so handing the buffer over needs no reallocation.
 const LIN_SLACK: usize = MAX_ARGS * size_of::<KeyRef>() + 64;
-/// Longest request: its linearization buffer, with `LIN_SLACK`, fits one 8 MiB block of the buddy heap (which rounds
-/// every large allocation up to a power of two: a request just over 8 MiB would take 16).
+/// Longest request: its linearization buffer, with `LIN_SLACK`, fits one 8 MiB block of the heap (which takes a
+/// power-of-two page run for every large allocation: a request just over 8 MiB would take 16).
 pub const MAX_FRAME: usize = (8 << 20) - 32 * 1024;
 /// Longest value (any bulk argument): a SET of it fits `MAX_FRAME` with a key of up to ~1 KB, and the stored value
 /// (header included) one 8 MiB block. Longer: `-ERR Protocol error: invalid bulk length` at its `$` header, before

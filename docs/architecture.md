@@ -54,7 +54,9 @@ through the `unsafe` `per_cpu::with_local_apic`, which runs a closure with inter
 
 ### Memory
 Built today: a physical-memory offset mapping, LLFree frame allocator (4 KiB and 2 MiB frames, a reservation per core),
-and a buddy-slab heap with a slab per CPU (its `ax-kspin` locks need the `smp` feature, enabled by the kernel). Kernel
+and a per-core heap (`crates/heap`, roadmap 7.1b: size classes up to 64 KiB in 2 MiB chunks each owned by one core, no
+locks, lock-free remote frees; larger blocks are LLFree page runs, up to 64 MiB, with runs of 64 KiB to 1 MiB kept in
+a per-core run cache of up to 2 MiB). Kernel
 stacks (`memory/vmm.rs`) live in the first empty higher-half level-4 entry (one of entries 256..512, 512 GiB, claimed at
 boot): bump-allocated, 4 KiB pages from LLFree mapped RW + NX, each with an unmapped 4 KiB guard page below it (AP
 stacks 128 KiB, IST stacks 16 KiB). Low memory: before LLFree receives the rest, the boot allocator reserves the AP

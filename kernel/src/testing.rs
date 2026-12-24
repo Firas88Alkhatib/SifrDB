@@ -125,6 +125,30 @@ pub unsafe fn double_fault_stack_guard() -> u64 {
     gdt.ist_stack(crate::cpu::gdt::ist::DOUBLE_FAULT).guard().as_u64()
 }
 
+/// Sends a fixed IPI with `vector` to core `cpu`, for integration tests that install their own handler on it
+/// (`tests/heap_reentry.rs`). Err if `cpu` is not in the CPU map.
+///
+/// # Safety
+///
+/// `init` has run (the calling core's `PerCPU` and LAPIC exist), and core `cpu`'s IDT has a handler for `vector` that
+/// ends with [`eoi`].
+pub unsafe fn send_ipi(cpu: usize, vector: u8) -> Result<(), &'static str> {
+    let apic_id = crate::cpu::apic_id_of(cpu).ok_or("send_ipi: no such CPU")?;
+    // SAFETY: `init` ran `per_cpu_init` on this core (caller); `send_ipi` does not call `with_local_apic` again.
+    unsafe { crate::cpu::per_cpu::with_local_apic(|lapic| lapic.send_ipi(apic_id, vector)) };
+    Ok(())
+}
+
+/// Signals end-of-interrupt to this core's LAPIC, at the end of a test's own interrupt handler ([`send_ipi`]).
+///
+/// # Safety
+///
+/// Called once, at the end of a handler of a LAPIC-delivered interrupt on a core that ran `per_cpu_init`.
+pub unsafe fn eoi() {
+    // SAFETY: forwarded from the caller.
+    unsafe { crate::cpu::idt::eoi() }
+}
+
 #[test_case]
 fn filter_selects_by_substring_of_the_full_name() {
     assert!(selected("sifrdb_kernel::anything", None));

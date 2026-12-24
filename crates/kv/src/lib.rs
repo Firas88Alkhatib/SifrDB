@@ -60,16 +60,16 @@ struct Entry {
 /// value's header.
 pub const ENTRY_OVERHEAD: usize = size_of::<Entry>() + 1 + value::HEADER;
 
-/// Largest allocation the kernel heap serves from its slabs (exact size classes); larger ones come from its buddy
-/// allocator, which hands out power-of-two blocks.
-pub const SLAB_MAX: usize = 2048;
-
-/// Heap bytes an allocation of `n` bytes really takes, as charged: `n` up to [`SLAB_MAX`], else the power-of-two
-/// block the buddy allocator rounds it to (so a 4 MiB + 1 byte value is charged 8 MiB and the cap bounds real memory).
+/// Heap bytes an allocation of `n` bytes really takes, as charged: the kernel heap's footprint (`crates/heap`: its size
+/// class up to 64 KiB, else the power-of-two page run it takes, so a 4 MiB + 1 byte value is charged 8 MiB and the cap
+/// bounds real memory); 0 for an empty key, which allocates nothing. Every allocation of the store is aligned to at
+/// most 16 bytes, which the heap's classes all serve.
 #[inline]
 pub fn heap_cost(n: usize) -> usize {
-    if n <= SLAB_MAX { n } else { n.checked_next_power_of_two().unwrap_or(usize::MAX) }
+    if n == 0 { 0 } else { heap::footprint(n, heap::MIN_ALIGN) }
 }
+
+const _: () = assert!(value::ALIGN <= heap::MIN_ALIGN && align_of::<Entry>() <= heap::MIN_ALIGN);
 
 /// What an entry with a `key_len`-byte key and `value_footprint` heap bytes of value costs ([`heap_cost`] of each
 /// allocation, plus [`ENTRY_OVERHEAD`]).

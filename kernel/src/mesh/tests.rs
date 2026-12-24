@@ -20,7 +20,7 @@ use crate::{
     },
     memory::{
         frame_allocator::get_frame_allocator,
-        heap_phys_range,
+        heap_live,
         mapping::{phys_to_virt, virt_to_phys},
     },
     time::{self, Duration},
@@ -179,7 +179,6 @@ fn every_ordered_pair_has_one_ring_in_its_receivers_block() {
     let _raw = crate::reactor::detach_mesh();
     let n = cores();
     let frames = get_frame_allocator();
-    let (heap_start, heap_end) = heap_phys_range();
     let mut all: Vec<u64> = Vec::new();
     let mut blocks: Vec<(u64, u64)> = Vec::new();
     for dst in 0..n {
@@ -191,7 +190,7 @@ fn every_ordered_pair_has_one_ring_in_its_receivers_block() {
         let size = 4096u64 << receiver.block_order;
         let end = start + size;
         assert!(start != 0 && start.is_multiple_of(size), "CPU {dst}: block {start:#x} not aligned to its size");
-        assert!(end <= heap_start || start >= heap_end, "CPU {dst}: inbound block {start:#x} is inside the heap");
+        assert!(!heap_live::overlaps(start, end - start), "CPU {dst}: inbound block {start:#x} is inside the heap");
         assert!(!frames.is_free(receiver.block), "CPU {dst}: LLFree can hand out the inbound block");
         assert!(!frames.is_free(PhysAddr::new(end - 4096)), "CPU {dst}: LLFree can hand out the block's last frame");
         assert_eq!(receiver.rings as u64, phys_to_virt(receiver.block).as_u64(), "CPU {dst}: rings not at the block");
@@ -261,10 +260,9 @@ fn handle_sets_share_no_cache_line() {
             assert_eq!(start % 128, 0, "CPU {cpu}: handle set not 128-byte aligned");
             assert_eq!(l.handles_bytes % 128, 0, "CPU {cpu}: handle set size not a whole number of 128-byte blocks");
             // Its own heap allocation (made by that core), not a static array shared by the cores.
-            let (heap_start, heap_end) = heap_phys_range();
             let phys = virt_to_phys(VirtAddr::new(start)).as_u64();
             assert!(
-                phys >= heap_start && phys + l.handles_bytes as u64 <= heap_end,
+                heap_live::contains(phys, l.handles_bytes as u64),
                 "CPU {cpu}: handle set {start:#x} is not on the heap"
             );
             (start, start + l.handles_bytes as u64)
