@@ -8,6 +8,7 @@ mod e2e_crash;
 mod e2e_restart;
 mod e2e_tap;
 mod frames;
+mod fuzz;
 mod image;
 mod output;
 mod qemu;
@@ -44,6 +45,10 @@ commands:
               run redis-benchmark over a fixed matrix (PING_MBULK, SET, GET; 1, 8, 12 clients; pipeline 1 and 16);
               writes target/bench/latest.json, prints a table, compares with bench/baseline.json (throughput -10%,
               p99 +20% flagged); about a minute on KVM; not part of ci
+  fuzz        build the cargo-fuzz targets of fuzz/ (release, debug assertions, ASan) and run each for --time seconds,
+              several at once (`fuzz [target...]`, default all); new inputs go to target/fuzz-corpus/<target>/ (the
+              seeds in fuzz/corpus/ are only read), crashes to fuzz/artifacts/<target>/; exit 1 on a crash, naming the
+              artifact. Needs `cargo install cargo-fuzz`
   check       the fast inner-loop gate: fmt check, clippy (as ci), host tests and the debug QEMU tests; prints a
               summary
   ci          the local gate: fmt check, clippy (-D warnings, per package), host tests, a bare-metal build of
@@ -83,6 +88,10 @@ options:
   --wal on|off        run, qemu-test: the key-value service's durability (default on): `on` acknowledges a write only
                       once its write-ahead log record is on the NVMe disk; `off` keeps no log (bench always boots with
                       it off, like its Redis baseline without persistence)
+  --time <secs>       fuzz: seconds per target (default 60)
+  --jobs <n>          fuzz: targets at once (default: all, up to the CPUs)
+  --list              fuzz: print the targets
+  --replay <file>     fuzz: rerun one input against the one target given (`cargo xtask fuzz <target> --replay <file>`)
   --filter <substr>   qemu-test, check: run only the kernel tests whose full name contains <substr> (e.g.
                       `time::tests`), without rebuilding (passed through QEMU fw_cfg). A kernel/tests/*.rs executable
                       runs only if its name (e.g. `page_fault`) contains <substr>. Fails if nothing matches.
@@ -128,6 +137,7 @@ enum Command {
     E2e(Duration, Net, E2eCrash),
     Bench(bench::BenchOptions),
     Ci(Duration, bool),
+    Fuzz(fuzz::FuzzOptions),
     Help,
 }
 
@@ -182,6 +192,7 @@ fn execute(command: Command) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Bench(opts) => bench::run(opts),
+        Command::Fuzz(opts) => fuzz::run(opts),
         Command::Check(filter, timeout) => Ok(exit_code(ci::check_gate(filter.as_deref(), timeout, sched::jobs()?))),
         Command::Ci(timeout, full) => Ok(exit_code(ci::run(timeout, full, sched::jobs()?))),
         Command::Help => {
@@ -198,6 +209,10 @@ fn exit_code(success: bool) -> ExitCode {
 /// Parses `<command> [options]` and rejects options the command does not take.
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
     let command = args.next().ok_or_else(|| format!("missing command\n\n{USAGE}"))?;
+    // `fuzz` takes target names and options of its own.
+    if command == "fuzz" {
+        return Ok(Command::Fuzz(fuzz::parse_args(args).map_err(|e| format!("{e}\n\n{USAGE}"))?));
+    }
 
     let mut opts = BuildOptions { profile: Profile::Debug, features: None };
     let mut timeout = None;
@@ -421,6 +436,10 @@ mod tests {
         assert!(parse("e2e --strict").unwrap_err().contains("`--strict` does not apply to `e2e`"));
         assert!(parse("ci --save-baseline").unwrap_err().contains("does not apply to `ci`"));
         assert!(parse("run --repeat 2").unwrap_err().contains("`--repeat` does not apply to `run`"));
+        let Command::Fuzz(f) = parse("fuzz wal_log --time 5").unwrap() else { panic!("not fuzz") };
+        assert_eq!((f.targets, f.time), (vec!["wal_log".to_owned()], 5));
+        assert!(parse("fuzz --release").unwrap_err().contains("does not apply to `fuzz`"));
+        assert!(parse("ci --time 5").unwrap_err().contains("unknown argument"));
     }
 
     #[test]

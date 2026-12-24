@@ -1270,3 +1270,59 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     `Footer::parse`, `Block::parse` + `get`/cursor, `Index::parse`, `Filter::parse` and `Table::open`; 7.3: let the
     `Sink` lend page buffers (DMA pages) for the builder to fill in place, saving the copy; values just above a page
     (4.1 KiB) still take 2 pages each (1.94×): a value-split or a shared tail page if real data has many.
+
+### 7.2b Fuzzing
+
+- [ ] **7.2b Fuzzing**: `cargo xtask fuzz` with cargo-fuzz targets for the RESP, WAL and SSTable decoders, and a short
+  fuzz run in `ci`. Tier low (tooling and test-only code); one new dependency, `libfuzzer-sys` 0.4, in `fuzz/` only.
+  - Layout: `fuzz/` is package `sifrdb-fuzz` with its own `[workspace]` and a committed `fuzz/Cargo.lock` (the root
+    workspace and its lockfile are untouched); path dependencies on our crates; the root's pinned nightly applies.
+    `fuzz/src/lib.rs` holds the shared helpers: a byte reader, a compact page-image encoding (a page count, then per
+    page a head placed at its start and a tail placed at its end, zeros between: small inputs reach a block's entries
+    and its trailer), CRC fix-ups (a fuzzer can't forge CRC32C, so targets recompute the WAL sector, superblock and
+    SSTable CRCs unless a mode bit says not to), and the SSTable entry splitter (no `arbitrary`).
+  - Targets (13), each asserting more than "no panic": `resp_parse` (pipelined parse; bounds of every argument; the
+    request alone parses the same, its prefixes are `Incomplete` with `min_len` no larger than it; re-encoded with
+    `Encoder` as a multibulk array it parses back to the same arguments: the encoder round trip, as replies have no
+    decoder); `wal_superblock` (re-encode, `wal_region`, `decide`); `wal_recover` (a region from the bytes with
+    selectable fix-ups of magic, seq, chain and CRC; reads inside the region and at most `region + 3 * batch` sectors,
+    LSNs in sequence, record accessors agree, end within one lap); `wal_log` (differential: `Writer` records, group
+    commits and checkpoints from the input, a crash tearing the batch in flight per sector; recovery returns exactly the
+    acknowledged records, or those plus the whole torn batch, all of it when it landed whole); `sstable_footer`,
+    `sstable_block` (iteration bounded; on a validated block `get`/`seek` agree with iteration and a `BTreeMap`),
+    `sstable_index` (count, order, tiling, `find`/`locate` against a linear scan), `sstable_filter` (accepts exactly
+    the in-range parameters), `sstable_table` (whole table with every CRC fixed, the table cursor equals the
+    concatenated block cursors when all blocks validate, `get` finds keys the filter and index lead to their block),
+    `sstable_diff` (`Builder` table vs `BTreeMap`: gets, absent neighbours, iteration, seeks, smallest/largest, counts);
+    `netcfg_parse` (canonical form round trip, whitespace), `nvme_identify`, `steer_classify` (flow hash symmetric
+    under swapped endpoints, never routed to itself).
+  - Seeds: `fuzz/corpus/<target>/` (16 KB in all, 5 KB at most per target), made from the real encoders by
+    `cargo test --manifest-path fuzz/Cargo.toml -- --ignored write_seeds`; a non-ignored test checks they are current.
+    Growth goes to `target/fuzz-corpus/<target>/` (the seeds dir is libFuzzer's second corpus, never written);
+    artifacts to `fuzz/artifacts/<target>/` (ignored).
+  - `cargo xtask fuzz [target...] [--time <secs>] [--jobs <n>] [--list] [<target> --replay <file>]`: one
+    `cargo fuzz build --release --debug-assertions` (ASan) into `target/fuzz/`, then each binary runs directly with
+    `-max_total_time`, all targets at once by default; a crash prints the target, the artifact and the replay command,
+    exit 1; without cargo-fuzz, the `cargo install cargo-fuzz` hint. `ci` stage `fuzz`: every target 10 s, 6 at once,
+    in the background next to loom and miri (its 6 CPUs are kept from the VM pool), `skip` without cargo-fuzz; about
+    35 s warm.
+  - Found: `sstable_block` found a real decoder bug within 20 s: `BlockIter` (and so `Block::validate`) never checked
+    restarts past the last entry, so a restart offset *inside* the last entry passed validation and `get`'s binary
+    search then decoded mid-entry (an error here; crafted bytes could answer a key iteration never shows). Fixed in
+    `crates/sstable/src/block.rs` (`step` refuses an unpassed restart at the end; `seek_to_end` marks all passed), with
+    the regression test `restart_inside_the_last_entry_is_refused`. The 7.2 proptests missed it (random restarts
+    rarely land inside the last entry with everything else valid). Not changed: `superblock::decode` accepts nonzero
+    bytes in 80..4096 when the CRC matches, though the format says they are zero (the target compares bytes 0..76).
+  - 5-minute run per target (13 in parallel on the 24-CPU dev host, from the seeds plus earlier runs' corpora): no
+    crash. Exec/s: netcfg_parse 157k, steer_classify 128k, nvme_identify 91k, sstable_index 54k, wal_superblock 46k,
+    sstable_filter 42k, sstable_footer 31k, sstable_block 30k, wal_recover 25k, resp_parse 11k, sstable_table 6.7k,
+    wal_log 6.1k, sstable_diff 0.9k (builds a table per input). Mutation checks (each from the seeds alone, within the
+    10 s ci budget): `resp` consumed one byte short (`pos = end - 1`) caught by `resp_parse`; `wal` record length check
+    removed caught by `wal_recover` (out-of-bounds slice) in 1.9k runs; `sstable` index handle `pages == 0` check
+    removed caught by `sstable_index` (needed a mode that totals the data pages from the handles; without it the
+    first try missed); `netcfg` prefix up to 32 caught by `netcfg_parse` (shift overflow).
+  - The orchestrator added the fuzz crate's own fmt check, clippy `-D warnings` and tests (seeds current) to the
+    start of ci's `fuzz` stage (`xtask/src/fuzz.rs`, `lint`): it is its own workspace, so the root stages miss it.
+  - Follow-ups: a `wal_recover` mode that also fixes record CRCs would reach the
+    record checks more often; coverage reports (`cargo fuzz coverage`) not wired; decide whether `superblock::decode`
+    should refuse nonzero padding.

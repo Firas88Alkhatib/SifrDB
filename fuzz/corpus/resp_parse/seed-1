@@ -1,0 +1,2 @@
+SET "a\x41b" 'c d'
+GET k

@@ -33,3 +33,7 @@ Thumbs.db
 # Claude Code local files
 CLAUDE.local.md
 .claude/settings.local.json
+
+# Fuzzing (cargo xtask fuzz): crash artifacts and coverage; the corpus a run grows is in target/fuzz-corpus/
+/fuzz/artifacts/
+/fuzz/coverage/

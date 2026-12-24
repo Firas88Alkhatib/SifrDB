@@ -1,0 +1,126 @@
+# cargo-fuzz targets for SifrDB's decoders (roadmap 7.2b, ADR 0006 layer 4). Run with `cargo xtask fuzz`.
+#
+# Its own workspace, so the root workspace's members and lockfile stay as they are; `fuzz/Cargo.lock` is committed.
+# It builds with the root's pinned nightly (`rust-toolchain.toml` applies to this directory too).
+
+[package]
+name = "sifrdb-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+crc32c = { path = "../crates/crc32c" }
+netcfg = { path = "../crates/netcfg" }
+nvme-core = { path = "../crates/nvme" }
+resp = { path = "../crates/resp" }
+sstable = { path = "../crates/sstable" }
+steer = { path = "../crates/steer" }
+wal = { path = "../crates/wal" }
+
+[profile.release]
+debug = 1
+
+
+[[bin]]
+name = "resp_parse"
+path = "fuzz_targets/resp_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal_superblock"
+path = "fuzz_targets/wal_superblock.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal_recover"
+path = "fuzz_targets/wal_recover.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal_log"
+path = "fuzz_targets/wal_log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sstable_footer"
+path = "fuzz_targets/sstable_footer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sstable_block"
+path = "fuzz_targets/sstable_block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sstable_index"
+path = "fuzz_targets/sstable_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sstable_filter"
+path = "fuzz_targets/sstable_filter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sstable_table"
+path = "fuzz_targets/sstable_table.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sstable_diff"
+path = "fuzz_targets/sstable_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "netcfg_parse"
+path = "fuzz_targets/netcfg_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nvme_identify"
+path = "fuzz_targets/nvme_identify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "steer_classify"
+path = "fuzz_targets/steer_classify.rs"
+test = false
+doc = false
+bench = false
+
+# The library uses only some dependencies; the targets use the rest.
+[lints.cargo]
+unused_dependencies = "allow"

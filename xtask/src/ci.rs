@@ -2,8 +2,10 @@
 //! then print a summary table in a fixed stage order.
 //!
 //! `ci` schedule:
-//! - From the start, in the background: `loom` (own target directory) and `miri` (its three runs at once, each with its
-//!   own target directory). They never wait for the main target directory's lock.
+//! - From the start, in the background: `loom` (own target directory), `miri` (its three runs at once, each with its
+//!   own target directory) and `fuzz` (`cargo xtask fuzz` for `fuzz::CI_TIME` seconds per target, `fuzz::CI_WORKERS`
+//!   at once, in `target/fuzz/`; skipped when cargo-fuzz is missing). They never wait for the main target directory's
+//!   lock.
 //! - In the foreground, in order, output straight to the terminal: fmt, clippy, host-tests, no-std-build. They share the
 //!   main target directory (Cargo would serialize them on its lock anyway).
 //! - Then `kernel-builds` builds the three kernel test variants one after another (debug, release, debug with
@@ -97,6 +99,7 @@ enum Stage {
     NoStdBuild,
     Loom,
     Miri,
+    Fuzz,
     KernelBuilds,
     QemuTests,
     QemuTestsFilter,
@@ -107,13 +110,14 @@ enum Stage {
     E2eTap,
 }
 
-const CI_STAGES: [Stage; 14] = [
+const CI_STAGES: [Stage; 15] = [
     Stage::Fmt,
     Stage::Clippy,
     Stage::HostTests,
     Stage::NoStdBuild,
     Stage::Loom,
     Stage::Miri,
+    Stage::Fuzz,
     Stage::KernelBuilds,
     Stage::QemuTests,
     Stage::QemuTestsFilter,
@@ -135,6 +139,7 @@ impl Stage {
             Stage::NoStdBuild => "no-std-build",
             Stage::Loom => "loom",
             Stage::Miri => "miri",
+            Stage::Fuzz => "fuzz",
             Stage::KernelBuilds => "kernel-builds",
             Stage::QemuTests => "qemu-tests",
             Stage::QemuTestsFilter => "qemu-tests-filter",
@@ -431,7 +436,9 @@ pub fn run(timeout: Duration, full: bool, jobs: usize) -> bool {
 
     // loom and miri have their own target directories, so they don't wait for the main one's lock; they print once
     // the terminal stages are done.
-    let slots = vm_slots(jobs, !loom_crates.is_empty(), !miri_crates.is_empty());
+    // The fuzz stage's workers keep their CPUs from the VMs too (when cargo-fuzz is there to run it).
+    let fuzz_ready = crate::fuzz::available();
+    let slots = vm_slots(jobs, !loom_crates.is_empty(), !miri_crates.is_empty(), fuzz_ready.is_ok());
     let terminal_done = Latch::default();
     thread::scope(|s| {
         let (scope, loom_crates, miri_crates) = (&scope, &loom_crates, &miri_crates);
@@ -443,6 +450,11 @@ pub fn run(timeout: Duration, full: bool, jobs: usize) -> bool {
         s.spawn(move || match miri_crates.is_empty() {
             true => shared.skip(Stage::Miri, format!("no miri crate changed ({})", scope.describe())),
             false => captured(shared, Stage::Miri, |log| miri_stage(log, miri_crates), terminal),
+        });
+        let fuzz_ready = &fuzz_ready;
+        s.spawn(move || match fuzz_ready {
+            Err(reason) => shared.skip(Stage::Fuzz, reason.clone()),
+            Ok(()) => fuzz_stage(shared, terminal),
         });
         {
             // Opens the latch even if a stage panics, so the background threads can't wait forever.
@@ -497,9 +509,24 @@ fn list_or_none(crates: &[&str]) -> String {
 /// Test VMs at once. Host CPUs are left to loom and miri while `ci` boots test VMs next to them, only when they run:
 /// loom's test threads, one per concurrent miri run (miri interprets on one thread), and one for xtask and Cargo. The
 /// VMs' timing tests (TSC/PM-timer/LAPIC calibrations, the TSC warp check) then never compete with loom or miri.
-fn vm_slots(jobs: usize, loom: bool, miri: bool) -> usize {
-    let reserved = if loom { LOOM_TEST_THREADS } else { 0 } + if miri { MIRI_RUNS } else { 0 } + 1;
-    sched::vm_slots(jobs, reserved)
+fn vm_slots(jobs: usize, loom: bool, miri: bool, fuzz: bool) -> usize {
+    sched::vm_slots(jobs, reserved_cpus(loom, miri) + if fuzz { crate::fuzz::CI_WORKERS } else { 0 })
+}
+
+/// Host CPUs loom and miri (when they run) and xtask with Cargo keep (`vm_slots`); `fuzz` adds its workers.
+fn reserved_cpus(loom: bool, miri: bool) -> usize {
+    (if loom { LOOM_TEST_THREADS } else { 0 }) + if miri { MIRI_RUNS } else { 0 } + 1
+}
+
+/// The `fuzz` stage (`fuzz::ci_stage`) into its log; its per-target logs go next to it, in `fuzz/`.
+fn fuzz_stage(board: &Board, print_after: &Latch) {
+    let Some(log) = stage_log(board, Stage::Fuzz) else { return };
+    let start = Instant::now();
+    let mut brief = String::new();
+    let result = guarded(|| crate::fuzz::ci_stage(&log, &logs_dir().join("fuzz"), &mut brief));
+    let elapsed = start.elapsed();
+    print_after.wait();
+    finish_captured(board, Stage::Fuzz, &log, result, elapsed, &brief);
 }
 
 /// A one-way gate: `wait` blocks until it is opened.
@@ -1133,6 +1160,7 @@ mod tests {
                 "no-std-build",
                 "loom",
                 "miri",
+                "fuzz",
                 "kernel-builds",
                 "qemu-tests",
                 "qemu-tests-filter",
@@ -1145,6 +1173,20 @@ mod tests {
         );
         let check: Vec<&str> = CHECK_STAGES.iter().map(|s| s.name()).collect();
         assert_eq!(check, ["fmt", "clippy", "host-tests", "qemu-tests"]);
+    }
+
+    #[test]
+    fn fuzz_runs_in_the_background_and_keeps_its_cpus_from_the_vms() {
+        let i = |s: Stage| CI_STAGES.iter().position(|&x| x == s).unwrap();
+        // With loom and miri, before the kernel builds; never in `check`.
+        assert!(i(Stage::Miri) < i(Stage::Fuzz) && i(Stage::Fuzz) < i(Stage::KernelBuilds));
+        assert!(!CHECK_STAGES.contains(&Stage::Fuzz));
+        assert!(Stage::Fuzz.qemu().is_none() && Stage::Fuzz.filter().is_none());
+        assert_eq!(reserved_cpus(true, true), LOOM_TEST_THREADS + MIRI_RUNS + 1);
+        assert_eq!(reserved_cpus(false, false), 1);
+        assert_eq!(vm_slots(24, false, false, true), sched::vm_slots(24, 1 + crate::fuzz::CI_WORKERS));
+        assert_eq!(crate::fuzz::CI_TIME, 10);
+        assert!(crate::fuzz::INSTALL_HINT.contains("cargo install cargo-fuzz"));
     }
 
     #[test]
@@ -1320,9 +1362,9 @@ mod tests {
         assert_eq!(dir.file_name().unwrap().to_str().unwrap(), std::process::id().to_string());
         assert_eq!(log_path(Stage::Loom), dir.join("loom.log"));
         // Skipped loom/miri leave their CPUs to the VMs.
-        assert_eq!(vm_slots(24, true, true), sched::vm_slots(24, LOOM_TEST_THREADS + MIRI_RUNS + 1));
-        assert_eq!(vm_slots(24, false, false), sched::vm_slots(24, 1));
-        assert!(vm_slots(24, false, false) >= vm_slots(24, true, false));
+        assert_eq!(vm_slots(24, true, true, false), sched::vm_slots(24, LOOM_TEST_THREADS + MIRI_RUNS + 1));
+        assert_eq!(vm_slots(24, false, false, false), sched::vm_slots(24, 1));
+        assert!(vm_slots(24, false, false, false) >= vm_slots(24, true, false, false));
         assert_eq!(miri_runs(&["x"], None, Path::new("/t")).len(), MIRI_RUNS);
     }
 }

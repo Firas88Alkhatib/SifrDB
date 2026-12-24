@@ -36,7 +36,7 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 
 - [x] **4.1 virtio-net init (single queue)**: [notes](history.md#41-virtio-net-init-single-queue)
 - [x] **4.2 smoltcp adapter + TCP echo**: [notes](history.md#42-smoltcp-adapter--tcp-echo)
-- [x] **4.4 `crates/resp`**: [notes](history.md#44-cratesresp)
+- [x] **4.4 `crates/resp`**: [notes](history.md#44-cratesresp) (its cargo-fuzz target came in 7.2b)
 - [x] **4.5 In-memory KV + commands**: [notes](history.md#45-in-memory-kv--commands)
 - [x] **4.6 Benchmark setup**: [notes](history.md#46-benchmark-setup)
 - [x] **4.3a Tap networking, single queue**: [notes](history.md#43a-tap-networking-single-queue)
@@ -50,8 +50,8 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 
 ## M6 WAL and durability
 
-- [x] **6.1 `crates/wal`**: [notes](history.md#61-crateswal) (the cargo-fuzz target for the decoder is deferred to
-  `cargo xtask fuzz`; proptests cover it until then)
+- [x] **6.1 `crates/wal`**: [notes](history.md#61-crateswal) (cargo-fuzz targets for the superblock and recovery
+  came in 7.2b)
 - [x] **6.2 WAL in the kernel**: [notes](history.md#62-wal-in-the-kernel)
 - [x] **6.3 Crash tests**: [notes](history.md#63-crash-tests)
 
@@ -60,8 +60,7 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 - [x] **7.1 Memtable**: [notes](history.md#71-memtable)
 - [x] **7.1b Kernel heap per core**: [notes](history.md#71b-kernel-heap-per-core)
 - [x] **7.2 SSTable**: [notes](history.md#72-sstable) (cargo-fuzz targets in 7.2b)
-- [ ] **7.2b Fuzzing**: `cargo xtask fuzz` with cargo-fuzz targets for the RESP, WAL and SSTable decoders, and a short
-  fuzz run in `ci`. Needs `cargo install cargo-fuzz`.
+- [x] **7.2b Fuzzing**: [notes](history.md#72b-fuzzing)
 - [ ] **7.3 Flush, manifest and recovery** (WAL + manifest). Tests: recovery after a crash at each step.
 - [ ] **7.4 Compaction and block cache**: leveled compaction. Tests: proptest model check of the whole engine against
   `BTreeMap`, space amplification bounds.

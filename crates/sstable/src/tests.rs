@@ -592,3 +592,29 @@ fn two_page_block_with_entries_across_the_page_boundary() {
         }
     }
 }
+
+/// A restart offset inside the block's last entry (fuzzing found `validate` accepting one, roadmap 7.2b): the cursor
+/// and `validate` refuse it, so a lookup's binary search can never land mid-entry in a validated block.
+#[test]
+fn restart_inside_the_last_entry_is_refused() {
+    // Entries "apple" = "red" (0..11), "apricot" tombstone (11..19), "banana" = "" (19..28); restarts 0 and 27.
+    let mut b = vec![0u8; PAGE];
+    let entries = b"\x00\x05\x04applered\x02\x05\x00ricot\x00\x06\x01banana";
+    b[..entries.len()].copy_from_slice(entries);
+    let tail = PAGE - 12;
+    b[tail - 8..tail - 4].copy_from_slice(&0u32.to_le_bytes());
+    b[tail - 4..tail].copy_from_slice(&27u32.to_le_bytes());
+    b[tail..tail + 4].copy_from_slice(&2u32.to_le_bytes());
+    b[tail + 4..tail + 8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    let block = Block::parse(&b).unwrap();
+    assert_eq!(block.validate(), Err(Error::Malformed("entry crosses a restart point")));
+    let mut it = block.iter();
+    it.seek_to_first().unwrap();
+    it.next().unwrap();
+    assert_eq!(it.next(), Ok(()));
+    assert_eq!(it.key(), b"banana");
+    assert!(it.next().is_err() && !it.valid());
+    // The same entries with the second restart where an entry starts are fine.
+    b[tail - 4..tail].copy_from_slice(&19u32.to_le_bytes());
+    assert_eq!(Block::parse(&b).unwrap().validate(), Ok(3));
+}

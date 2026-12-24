@@ -290,6 +290,7 @@ impl<'a> BlockIter<'a> {
     /// Positions past the last entry (`next` keeps it there).
     pub(crate) fn seek_to_end(&mut self) {
         self.pos = self.block.data.len();
+        self.next_restart = self.block.count;
         self.key.clear();
         self.value = None;
     }
@@ -315,6 +316,10 @@ impl<'a> BlockIter<'a> {
     fn step(&mut self) -> Result<(), Error> {
         let data = self.block.data;
         if self.pos >= data.len() {
+            // A restart not yet passed lies inside the last entry (found by `cargo xtask fuzz`, roadmap 7.2b).
+            if self.next_restart < self.block.count {
+                return Err(Error::Malformed("entry crosses a restart point"));
+            }
             return Ok(());
         }
         let e = decode_entry(data, self.pos)?;
