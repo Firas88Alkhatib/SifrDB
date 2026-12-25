@@ -36,9 +36,16 @@ Each task gets a **tier** in its plan, by risk:
 
 1. Take the next unchecked task in [docs/roadmap.md](docs/roadmap.md) (follow-ups naming it: grep
    [docs/history.md](docs/history.md)). Restate its scope, acceptance criteria and tier. Use `spec-researcher` first
-   when the task touches hardware or a protocol. List any new crate and why.
-2. `kernel-implementer`: tests first, then the code; iterates with `cargo xtask check` and the stages its change
-   touches; never the full `ci`.
+   when the task touches hardware or a protocol. List any new crate and why. **Size**: about an hour of work; a plan
+   with more than two parts (e.g. a new task per core, a policy change and a test harness) is split into roadmap
+   tasks first.
+   **Design check** (high tier, and any task that changes a policy or an on-disk/crash-consistency rule): before any
+   code the orchestrator writes a short design (invariants; behavior when full, under a crash, with concurrent work;
+   who wakes each wait) and has it checked by the author, or by `code-reviewer` (design only) when the author
+   already approved the direction; problems found here cost no implementation round.
+2. `kernel-implementer`: tests first, then the code; never the full `ci`. **Test budget** while iterating:
+   `cargo xtask check` and `qemu-test --filter <the task's tests>`; release QEMU tests, `e2e` and short crash loops
+   once at the end of each round; long crash loops and repeated runs only in `validator` or `ci`.
 3. In parallel (high tier): `test-engineer` (criteria coverage, edge cases, races, at most 8 mutation checks; test code
    only) and `code-reviewer`. Code bugs and review blockers go back to step 2 in one fix round; weak or missing tests
    to `test-engineer`. Small fixes get the orchestrator's own check instead of a second review. A finding of a new,
@@ -47,8 +54,9 @@ Each task gets a **tier** in its plan, by risk:
    crates; `ci --full` at the end of every milestone and whenever unsure). `validator` only for timing, SMP or
    concurrency (repeated runs, TCG). After 3 failed fix attempts, stop and ask the author.
 5. `perf-analyst` for tasks that touch the hot path (M4 on).
-6. One commit for the task, directly on `main`, with the roadmap box ticked and the task's notes (design, numbers,
-   follow-ups) added to [docs/history.md](docs/history.md); the roadmap line links to them. Report to the author, then
+6. One commit for the task, directly on `main`, with the roadmap box ticked and the task's notes added to
+   [docs/history.md](docs/history.md) (short: design, numbers, follow-ups; about a third of a page, not a full test
+   list); the roadmap line links to them. Report to the author, then
    **wait for the go-ahead** before starting the next task.
 
 Agent reports stay short (implementer and test-engineer under 300 words, reviewer under 500, file:line, no restating

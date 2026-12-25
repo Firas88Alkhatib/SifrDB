@@ -31,7 +31,9 @@ While iterating, use the fast gate `cargo xtask check` and run single kernel tes
 --filter <name>`. Do **not** run the full `cargo xtask ci`: the orchestrator runs it once before the commit. Before
 returning, run `cargo fmt`, `cargo xtask check`, and only the extra stages your change touches: `cargo xtask qemu-test
 --release --filter <module>` for hot-path or timing code, `cargo xtask e2e` if networking or xtask's VM handling
-changed, `cargo miri test -p <crate>` / the loom run for a lock-free or `unsafe` host crate you changed.
+changed, `cargo miri test -p <crate>` / the loom run for a lock-free or `unsafe` host crate you changed. Run each of
+these once per round, at its end, not after every edit; at most a short crash loop (`e2e --crash-iterations 3`): long
+loops and repeated runs belong to `validator` or `ci`.
 
 Return (under 300 words, file:line references, no restating of the brief): files changed with a one-line purpose
 each, tests added, commands you ran with pass/fail, deviations or open questions, and what the reviewer should look at
