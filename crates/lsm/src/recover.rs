@@ -125,13 +125,46 @@ fn zeroed<E>(len: usize) -> Result<Vec<u8>, RecoverError<E>> {
 pub fn recover<D: ReadDisk>(cfg: Config, wal_batch: u32, disk: &mut D) -> Result<Recovered, RecoverError<D::Error>> {
     cfg.check().map_err(RecoverError::Config)?;
     let l = cfg.layout;
-    let bpp = l.blocks_per_page();
-    let table_pages = l.table_pages();
-    let half_pages = l.manifest_pages() / 2;
     let wal_config = WalConfig::new(WAL_SECTOR, l.wal_sectors(), wal_batch, cfg.log_id, cfg.crc)
         .map_err(|_| RecoverError::Config(ConfigError::Region("log")))?;
 
-    // The manifest: both halves, the valid one of the highest generation.
+    let Chosen { current, generation, state, claimed: claimed_max } = choose_half(&cfg, disk)?;
+    let checkpoint = state.checkpoint;
+    if !wal_config.start_ok(checkpoint.position) {
+        return Err(RecoverError::Wal(wal::RecoverError::Start(checkpoint.position)));
+    }
+    {
+        let cell = RefCell::new(&mut *disk);
+        let mut src =
+            WalSource { disk: &cell, start: l.wal.start, per_sector: u64::from(WAL_SECTOR) / u64::from(l.block_size) };
+        let mut sector = zeroed(WAL_SECTOR as usize)?;
+        later_lap(&wal_config, &mut src, checkpoint.position.seq, &mut sector)?;
+    }
+
+    let tables = open_tables(&cfg, &state, disk)?;
+    let engine = Engine::from_parts(cfg, state, current, tables, claimed_max).map_err(RecoverError::Config)?;
+    let manifest_half = engine.manifest().half();
+    Ok(Recovered { engine, wal_config, checkpoint, manifest_half, generation, claimed_generation: claimed_max })
+}
+
+/// What [`choose_half`] found.
+struct Chosen {
+    /// The valid half and where its log resumes (`None`: neither is valid yet).
+    current: Option<(usize, wal::Resume)>,
+    generation: u64,
+    state: State,
+    /// The highest generation either half's first page claims.
+    claimed: u64,
+}
+
+/// The manifest half recovery starts from: both halves read, the valid one of the highest generation (its half and
+/// log resume point, generation, state), and the highest generation either claims. Its own frame (debug builds).
+#[inline(never)]
+fn choose_half<D: ReadDisk>(cfg: &Config, disk: &mut D) -> Result<Chosen, RecoverError<D::Error>> {
+    let l = cfg.layout;
+    let bpp = l.blocks_per_page();
+    let table_pages = l.table_pages();
+    let half_pages = l.manifest_pages() / 2;
     let mut buf = zeroed(half_pages as usize * PAGE)?;
     let mut first = zeroed(PAGE)?;
     let mut best: Option<(usize, u64, State, wal::Resume)> = None;
@@ -184,23 +217,24 @@ pub fn recover<D: ReadDisk>(cfg: Config, wal_batch: u32, disk: &mut D) -> Result
     {
         return Err(RecoverError::Manifest(why.unwrap_or(ManifestError::Log { half, seq: 0 })));
     }
-    let (current, generation, state) = match best {
-        Some((half, g, state, resume)) => (Some((half, resume)), g, state),
-        None => (None, 0, State::default()),
-    };
-    let checkpoint = state.checkpoint;
-    if !wal_config.start_ok(checkpoint.position) {
-        return Err(RecoverError::Wal(wal::RecoverError::Start(checkpoint.position)));
-    }
-    {
-        let cell = RefCell::new(&mut *disk);
-        let mut src =
-            WalSource { disk: &cell, start: l.wal.start, per_sector: u64::from(WAL_SECTOR) / u64::from(l.block_size) };
-        let mut sector = zeroed(WAL_SECTOR as usize)?;
-        later_lap(&wal_config, &mut src, checkpoint.position.seq, &mut sector)?;
-    }
+    Ok(match best {
+        Some((half, generation, state, resume)) => {
+            Chosen { current: Some((half, resume)), generation, state, claimed: claimed_max }
+        }
+        None => Chosen { current: None, generation: 0, state: State::default(), claimed: claimed_max },
+    })
+}
 
-    // The tables: footer, index, filter of each, checked against the manifest.
+/// The tables the manifest names: footer, index, filter of each, read and checked against it. Its own frame (debug
+/// builds keep every temporary of the loop: `recover`'s frame stays small).
+#[inline(never)]
+fn open_tables<D: ReadDisk>(
+    cfg: &Config,
+    state: &State,
+    disk: &mut D,
+) -> Result<Vec<Rc<OpenTable>>, RecoverError<D::Error>> {
+    let l = cfg.layout;
+    let bpp = l.blocks_per_page();
     let mut tables = Vec::new();
     tables.try_reserve_exact(state.tables.len()).map_err(|_| RecoverError::OutOfMemory)?;
     for meta in state.tables.values() {
@@ -220,9 +254,7 @@ pub fn recover<D: ReadDisk>(cfg: Config, wal_batch: u32, disk: &mut D) -> Result
             .map_err(|err| RecoverError::Table { id, err })?;
         tables.push(Rc::new(t));
     }
-    let engine = Engine::from_parts(cfg, state, current, tables, claimed_max).map_err(RecoverError::Config)?;
-    let manifest_half = engine.manifest().half();
-    Ok(Recovered { engine, wal_config, checkpoint, manifest_half, generation, claimed_generation: claimed_max })
+    Ok(tables)
 }
 
 /// Replays the log of `rec` from its checkpoint: every record after the checkpoint's LSN goes to `on_record`, in LSN

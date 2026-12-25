@@ -1113,25 +1113,7 @@ fn start_core(plan: Plan) -> Result<RecoveredLog, StartError> {
     };
     let per_sector = u64::from(sb.wal_sector / sb.block_size);
     let cfg = Config::new(WAL_SECTOR, sb.wal_sectors(), BATCH_SECTORS, sb.log_id, crc()).map_err(StartError::Config)?;
-    let (engine, recovered) = match plan {
-        Plan::Format { .. } | Plan::FinishFormat { .. } => {
-            let engine =
-                lsm::Engine::format(lsm::Config::from_superblock(&sb, crc())).map_err(StartError::LsmConfig)?;
-            let wal = Recovered { next: Position::GENESIS, oldest_seq: 0, pad_through: None, records: 0, batches: 0 };
-            (engine, RecoveredLog { wal, replayed: 0, skipped: 0, tables: 0, generation: 0 })
-        }
-        Plan::Recover(_) => recover_core(&d, sb)?,
-        Plan::Formatted(_) => {
-            let (engine, r) = recover_core(&d, sb)?;
-            let w = &r.wal;
-            // Nothing is written to a log or a manifest before every core started (a manifest page of an earlier
-            // format claims a generation but does not decode with this format's log id: not a commit).
-            if w.records != 0 || w.batches != 0 || w.pad_through.is_some() || r.tables != 0 || r.generation != 0 {
-                return Err(StartError::NotEmpty);
-            }
-            (engine, r)
-        }
-    };
+    let (engine, recovered) = open_engine(&d, plan, sb)?;
     let mut bufs = [Pages::new(), Pages::new()];
     if let Some(p) = recovered.wal.pad_through {
         // The first batch pads through `p`: its sectors need pages before the seal.
@@ -1161,6 +1143,32 @@ fn start_core(plan: Plan) -> Result<RecoveredLog, StartError> {
         StartError::Spawn
     })?;
     Ok(recovered)
+}
+
+/// The engine of `start_core`: formatted, or recovered with the log replayed into the memtables. Its own frame: the
+/// engine is moved through several temporaries here (debug builds), which would push `start_core` past its stack
+/// budget.
+#[inline(never)]
+fn open_engine(d: &Disk, plan: Plan, sb: Superblock) -> Result<(lsm::Engine, RecoveredLog), StartError> {
+    match plan {
+        Plan::Format { .. } | Plan::FinishFormat { .. } => {
+            let engine =
+                lsm::Engine::format(lsm::Config::from_superblock(&sb, crc())).map_err(StartError::LsmConfig)?;
+            let wal = Recovered { next: Position::GENESIS, oldest_seq: 0, pad_through: None, records: 0, batches: 0 };
+            Ok((engine, RecoveredLog { wal, replayed: 0, skipped: 0, tables: 0, generation: 0 }))
+        }
+        Plan::Recover(_) => recover_core(d, sb),
+        Plan::Formatted(_) => {
+            let (engine, r) = recover_core(d, sb)?;
+            let w = &r.wal;
+            // Nothing is written to a log or a manifest before every core started (a manifest page of an earlier
+            // format claims a generation but does not decode with this format's log id: not a commit).
+            if w.records != 0 || w.batches != 0 || w.pad_through.is_some() || r.tables != 0 || r.generation != 0 {
+                return Err(StartError::NotEmpty);
+            }
+            Ok((engine, r))
+        }
+    }
 }
 
 /// Spawns this core's committer. Its own frame: the future is built on the stack before it is boxed (debug builds),

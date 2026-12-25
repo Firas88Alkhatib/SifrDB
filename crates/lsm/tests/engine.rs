@@ -128,6 +128,8 @@ fn abandoned_flushes_free_their_extent_until_the_commit_is_staged() {
 fn no_space_is_an_error_only_when_no_run_holds_the_table() {
     let cfg = config(layout(8, 64, 40));
     let mut e = Engine::format(cfg).unwrap();
+    // No compaction headroom here: the area is the flush's alone.
+    e.set_level_config(lsm::LevelConfig { headroom: false, ..*e.level_config() });
     let mut disk = SimDisk::new(disk_bytes(&cfg.layout));
     // The upper bound (about 3x) does not fit, the largest run holds the lower bound: the flush uses it.
     let mut p = plan(200, 300);
@@ -150,22 +152,63 @@ fn no_space_is_an_error_only_when_no_run_holds_the_table() {
     assert!(min > free, "{min} {free}");
     assert_eq!(e.begin_flush(p).err(), Some(FlushError::NoSpace { needed: min, largest: free }));
     assert_eq!(e.extents().free_pages(), free);
-    // A table that outgrows its extent: the flush fails and gives the extent back.
+    // A table that outgrows its extent: `Outgrown`, and restarts into larger extents until no run holds one
+    // (`NoSpace`); abandoning gives the extent back.
     let mut small = plan(1, 400);
     small.key_bytes = 1;
     small.value_bytes = 1;
     let mut f = e.begin_flush(small).unwrap();
-    let mut r = Ok(());
-    for i in 0..10_000u32 {
-        r = f.add(format!("z{i:05}").as_bytes(), Lookup::Value(&[3; 300]));
-        if r.is_err() {
-            break;
+    let mut restarts = 0;
+    'outer: loop {
+        for i in 0..10_000u32 {
+            match f.add(format!("z{i:05}").as_bytes(), Lookup::Value(&[3; 300])) {
+                Ok(()) => drain(&mut f, &mut e, &mut disk),
+                Err(FlushError::Outgrown) => {
+                    assert_eq!(f.add(b"zz", Lookup::Value(b"v")), Err(FlushError::State), "only restart or abandon");
+                    match f.restart(&mut e) {
+                        Ok(()) => {
+                            restarts += 1;
+                            continue 'outer;
+                        }
+                        Err(FlushError::NoSpace { .. }) => break 'outer,
+                        Err(e) => panic!("{e:?}"),
+                    }
+                }
+                Err(e) => panic!("{e:?}"),
+            }
         }
-        drain(&mut f, &mut e, &mut disk);
+        panic!("10000 entries fit");
     }
-    assert!(matches!(r, Err(FlushError::NoSpace { .. })), "{r:?}");
+    assert!(restarts >= 1 && f.restarts() == restarts);
     f.abandon(&mut e);
     assert_eq!(e.extents().free_pages(), free);
+}
+
+/// A plan that underestimates its entries gets an extent too small for them: the flush restarts in a larger one
+/// (the first is given back), the entries go in again, and the table reads back whole after a restart.
+#[test]
+fn a_table_that_outgrows_its_extent_restarts_in_a_larger_one() {
+    let cfg = config(layout(8, 64, 2000));
+    let mut db = Db::format(cfg);
+    // The log's own durable position: the database releases the log up to the checkpoint.
+    let checkpoint = lsm::Checkpoint { position: db.wal.durable_position(), lsn: db.wal.durable_lsn() };
+    let p = FlushPlan { entries: 1, key_bytes: 1, value_bytes: 1, min_lsn: 0, max_lsn: 0, checkpoint };
+    let keys: Vec<Vec<u8>> = (0..400u32).map(|i| format!("r{i:05}").into_bytes()).collect();
+    let vals: Vec<Option<Vec<u8>>> = (0..400usize).map(|i| Some(value(i as u64, 1, 300))).collect();
+    let entries: Vec<(&Vec<u8>, &Option<Vec<u8>>)> = keys.iter().zip(vals.iter()).collect();
+    let (_, max) = p.page_bounds(10);
+    let done = db.flush_entries(p, &entries).unwrap();
+    assert!(db.counts.restarts >= 1, "the flush never restarted");
+    let t = done.table.unwrap();
+    let pages = db.engine.version().tables()[0].extent().pages;
+    assert!(pages > max, "the table ({pages} pages) fits the first extent ({max})");
+    db.check_extents();
+    assert_eq!(db.engine.version().tables()[0].id(), t);
+    let mut db = Db::recover(cfg, db.disk.crash(CrashMode::LoseAll)).unwrap();
+    db.check_extents();
+    for (k, v) in &entries {
+        assert_eq!(db.get(k).as_ref(), v.as_ref());
+    }
 }
 
 #[test]

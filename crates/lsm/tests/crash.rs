@@ -1,11 +1,13 @@
-//! Crash at every write and flush of a table flush, a manifest compaction, a log wrap and a table removal, under
+//! Crash at every write and flush of a table flush, a manifest compaction, a log wrap, a table removal and table
+//! compactions (L0 into the bottom level, a level into the next, one whose commit is a manifest snapshot), under
 //! every crash mode of the simulated disk: recovery gives exactly the acknowledged state (the write in flight all or
-//! nothing), the extents agree with the tables, and the recovered database keeps working.
+//! nothing), the extents agree with the tables (nothing leaks or overlaps), levels hold tables apart, and the
+//! recovered database keeps working.
 
 mod common;
 
 use common::*;
-use lsm::Config;
+use lsm::{Config, LevelConfig};
 
 /// Runs `setup` (no faults), then `phase` with the power cut at its `n`th write or flush, for every `n` until the
 /// phase completes; after each cut, recovers under every crash mode and checks the state, then writes, flushes,
@@ -15,8 +17,18 @@ fn sweep(
     setup: impl Fn(&mut Db, &mut Model),
     phase: impl Fn(&mut Db, &mut Model) -> Result<(), Dead>,
 ) -> u64 {
+    sweep_with(cfg, Opts::default(), setup, phase)
+}
+
+/// [`sweep`] with the database run as `opts` says (recovered ones too).
+fn sweep_with(
+    cfg: Config,
+    opts: Opts,
+    setup: impl Fn(&mut Db, &mut Model),
+    phase: impl Fn(&mut Db, &mut Model) -> Result<(), Dead>,
+) -> u64 {
     for n in 1.. {
-        let mut db = Db::format(cfg);
+        let mut db = Db::format_with(cfg, opts);
         let mut model = Model::default();
         setup(&mut db, &mut model);
         db.check_extents();
@@ -33,11 +45,12 @@ fn sweep(
         }
         assert!(db.disk.is_dead());
         for mode in CrashMode::all(n * 7919) {
-            let mut db2 = match Db::recover(cfg, db.disk.crash(mode)) {
+            let mut db2 = match Db::recover_with(cfg, db.disk.crash(mode), opts) {
                 Ok(d) => d,
                 Err(e) => panic!("cut {n}, {mode:?}: recovery failed: {e:?}"),
             };
             db2.check_extents();
+            db2.check_levels();
             let mut m = model.clone();
             m.verify(&mut db2);
             // The recovered disk takes writes and flushes on top of whatever the cut left.
@@ -45,11 +58,16 @@ fn sweep(
                 m.write(&mut db2, &key(9000 + i), Some(&value(i, n, 300 + i as usize * 10))).unwrap();
             }
             db2.flush().unwrap();
+            if opts.compact {
+                db2.compact(true).unwrap();
+            }
             m.write(&mut db2, &key(1), None).unwrap();
             db2.check_extents();
-            let mut db3 = Db::recover(cfg, db2.disk.crash(CrashMode::LoseAll)).unwrap();
+            let mut db3 = Db::recover_with(cfg, db2.disk.crash(CrashMode::LoseAll), opts).unwrap();
             db3.check_extents();
+            db3.check_levels();
             m.verify(&mut db3);
+            assert!(db3.scan() == m.acked, "cut {n}, {mode:?}: the merge scan differs");
         }
     }
     unreachable!()
@@ -505,4 +523,87 @@ fn a_checkpoint_inside_a_batch_skips_and_replays() {
     assert_eq!((db.skipped, db.replayed), (3, 2));
     assert_eq!(db.engine.version().tables().len(), 2);
     m.verify(&mut db);
+}
+
+/// Two L0 tables (overwrites, deletes, a large value) compacted into the bottom level in several outputs: shadowed
+/// versions and tombstones dropped. Cut at every write: the outputs' pages, the device flush, the commit's write and
+/// flush.
+#[test]
+fn crash_at_every_write_of_an_l0_compaction() {
+    let cfg = config(layout(8, 64, 1024));
+    let setup = |db: &mut Db, m: &mut Model| {
+        db.opts.compact = false;
+        fill(db, m, 0, 40, 1);
+        db.flush().unwrap();
+        fill(db, m, 20, 40, 2);
+        m.write(db, &key(30), Some(&value(30, 3, 9000))).unwrap();
+        db.flush().unwrap();
+        fill(db, m, 50, 5, 4);
+        db.opts.compact = true;
+        assert_eq!(db.engine.pick_compaction(false).map(|p| p.level), Some(0));
+    };
+    let phase = |db: &mut Db, _: &mut Model| {
+        let d = db.compact(false)?.expect("a compaction");
+        assert_eq!((d.level, d.out_level, d.inputs), (0, lsm::MAX_LEVEL as usize, 2));
+        assert!(d.outputs.len() >= 3 && d.stats.shadowed > 0 && d.stats.tombstones_dropped > 0, "{d:?}");
+        assert!(db.engine.version().level(0).is_empty());
+        Ok(())
+    };
+    let cuts = sweep_with(cfg, Opts::tiny(), setup, phase);
+    assert!(cuts >= 6, "{cuts}");
+}
+
+/// A level over its target compacted into the next one (round-robin pick of one table and the overlapping ones
+/// below), its tombstones kept while a deeper level may hold their keys.
+#[test]
+fn crash_at_every_write_of_a_level_compaction() {
+    let cfg = config(layout(8, 64, 1024));
+    let setup = |db: &mut Db, m: &mut Model| {
+        for v in 0..12 {
+            fill(db, m, v * 7, 30, v);
+            db.flush().unwrap();
+        }
+        let s = db.engine.level_sizes();
+        assert!(s.tables[lsm::MAX_LEVEL as usize - 1] > 0, "{s:?}");
+        // A larger ratio shrinks the targets above the bottom: the level above it is over its target now.
+        let levels = LevelConfig { ratio: 8, l0_trigger: 100, ..*db.engine.level_config() };
+        db.engine.set_level_config(levels);
+        let p = db.engine.pick_compaction(false).expect("a level over its target");
+        assert!(p.level >= 1, "{p:?}");
+        fill(db, m, 3, 4, 99);
+    };
+    let phase = |db: &mut Db, _: &mut Model| {
+        let d = db.compact(false)?.expect("a compaction");
+        assert!(d.level >= 1 && d.out_level == d.level + 1, "{d:?}");
+        Ok(())
+    };
+    let cuts = sweep_with(cfg, Opts::tiny(), setup, phase);
+    assert!(cuts >= 4, "{cuts}");
+}
+
+/// A compaction whose combined commit does not fit the current manifest half: it goes out as a snapshot of the new
+/// state into the other half.
+#[test]
+fn crash_at_every_write_of_a_compaction_committed_as_a_snapshot() {
+    let cfg = config(layout(4, 64, 1024));
+    let setup = |db: &mut Db, m: &mut Model| {
+        db.opts.compact = false;
+        let mut v = 0;
+        while db.engine.manifest().free_pages() > 0 || db.engine.version().level(0).len() < 3 {
+            v += 1;
+            fill(db, m, v * 3, 6, v);
+            db.flush().unwrap();
+            assert!(v < 200);
+        }
+        db.opts.compact = true;
+    };
+    let phase = |db: &mut Db, _: &mut Model| {
+        let before = db.engine.manifest().commits();
+        let d = db.compact(true)?.expect("a compaction");
+        assert_eq!(d.level, 0);
+        assert_eq!(db.engine.manifest().commits().1, before.1 + 1, "the commit is a snapshot");
+        Ok(())
+    };
+    let cuts = sweep_with(cfg, Opts::tiny(), setup, phase);
+    assert!(cuts >= 4, "{cuts}");
 }

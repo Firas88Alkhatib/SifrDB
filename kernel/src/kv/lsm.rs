@@ -59,7 +59,7 @@ use core::{
     task::{Poll, Waker},
 };
 
-use ::lsm::{Checkpoint, Engine, FlushError, Found, GetStep};
+use ::lsm::{Checkpoint, CommitError, Engine, FlushError, Found, GetStep};
 use ::wal::superblock::Superblock;
 use kvstore::{
     Memtables,
@@ -339,6 +339,8 @@ pub struct LsmStats {
     /// Flushes abandoned because a FLUSHALL dropped their store, table removals committed.
     pub flushes_dropped: u64,
     pub removals: u64,
+    /// Flushes that moved to a larger extent (their table outgrew the estimate).
+    pub flush_restarts: u64,
     /// Writes parked for room (back-pressure) and refused because the table area is full.
     pub parked: u64,
     pub refused: u64,
@@ -1200,13 +1202,15 @@ impl Batch {
 
 /// Carries out the flush's next I/O: staged table pages go into `batch` (written later), anything else (a block
 /// larger than a batch, the device flush, the manifest commit's writes) after the batch is written. The flush's
-/// answer to it: `Some` once the commit is durable.
+/// answer to it: `Some` once the commit is durable. A commit the manifest refuses for now (`Busy`: another commit is
+/// staged) is retried by the next call; one it cannot take (`Full`: not even a snapshot fits a half) is
+/// [`FlushFail::Full`].
 async fn flush_io(
     cell: &LsmCell,
     flush: &mut ::lsm::Flush,
     batch: &mut Batch,
     pages: &mut Pages,
-) -> Result<Option<::lsm::FlushDone>, alloc::string::String> {
+) -> Result<Option<::lsm::FlushDone>, FlushFail> {
     let req = cell.with(|l| (req_of(flush.io(&l.engine)), l.engine.config().layout)).ok_or("no engine")?;
     let (req, layout) = req;
     let per_page = layout.blocks_per_page();
@@ -1235,9 +1239,60 @@ async fn flush_io(
         }
         None => {}
     }
-    cell.with(|l| flush.io_done(&mut l.engine))
-        .unwrap_or(Err(FlushError::State))
-        .map_err(|e| alloc::format!("a flush failed ({e:?})"))
+    match cell.with(|l| flush.io_done(&mut l.engine)).unwrap_or(Err(FlushError::State)) {
+        Ok(done) => Ok(done),
+        Err(FlushError::Commit(CommitError::Busy)) => {
+            // Nothing changed: the flush waits for the other commit, `io_done` retries.
+            yield_once().await;
+            Ok(None)
+        }
+        Err(FlushError::Commit(CommitError::Full)) => Err(FlushFail::Full),
+        Err(e) => Err(FlushFail::Broken(alloc::format!("a flush failed ({e:?})"))),
+    }
+}
+
+/// Why [`flush_io`] stopped a flush.
+enum FlushFail {
+    /// A write failed or the flush broke: no more flushes until a restart.
+    Broken(alloc::string::String),
+    /// The manifest has no room for the commit: like a full table area (FLUSHALL frees both).
+    Full,
+    /// The table area has no room for the table (outside the compaction headroom).
+    NoSpace { needed: u64, largest: u64 },
+}
+
+impl From<alloc::string::String> for FlushFail {
+    fn from(why: alloc::string::String) -> FlushFail {
+        FlushFail::Broken(why)
+    }
+}
+
+impl From<&str> for FlushFail {
+    fn from(why: &str) -> FlushFail {
+        FlushFail::Broken(why.into())
+    }
+}
+
+/// Marks the table area full (logged once): writes that need room are refused until a FLUSHALL frees it.
+fn full(cell: &LsmCell, what: core::fmt::Arguments<'_>) {
+    cell.with(|l| {
+        if !l.disk_full {
+            warn!("kv: CPU {}: {what}: writes that need room are refused until space is freed", get_cpu_id());
+        }
+        l.disk_full = true;
+    });
+}
+
+/// Ends a flush [`flush_io`] stopped.
+fn fail(cell: &LsmCell, why: FlushFail) {
+    match why {
+        FlushFail::Broken(why) => broke(cell, &why),
+        FlushFail::Full => full(cell, format_args!("the manifest has no room for a flush's commit")),
+        FlushFail::NoSpace { needed, largest } => full(
+            cell,
+            format_args!("the table area has no room for a flush ({needed} pages, {largest} free in one run)"),
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1424,16 +1479,10 @@ async fn flush_one(cell: &LsmCell, pages: &mut Pages) {
             f
         }
         Some(Err(FlushError::NoSpace { needed, largest })) => {
-            cell.with(|l| {
-                if !l.disk_full {
-                    warn!(
-                        "kv: CPU {}: the table area has no room for a flush ({needed} pages, {largest} free in one \
-                         run): writes that need room are refused until space is freed",
-                        get_cpu_id()
-                    );
-                }
-                l.disk_full = true;
-            });
+            full(
+                cell,
+                format_args!("the table area has no room for a flush ({needed} pages, {largest} free in one run)"),
+            );
             return;
         }
         Some(Err(e)) => {
@@ -1445,71 +1494,20 @@ async fn flush_one(cell: &LsmCell, pages: &mut Pages) {
     let abandon = |cell: &LsmCell, flush: ::lsm::Flush| {
         cell.with(|l| flush.abandon(&mut l.engine));
     };
-    let Some(entries) = order.entries() else {
-        abandon(cell, flush);
-        return;
-    };
-    let mut bytes = 0u64;
     let mut batch = Batch { lba: 0, n: 0 };
-    for (n, (k, v)) in entries.enumerate() {
-        bytes += (k.len() + if let ::lsm::Lookup::Value(v) = v { v.len() } else { 0 }) as u64;
-        loop {
-            match flush.add(k, v) {
-                Ok(()) => break,
-                Err(FlushError::Pending) => {
-                    if let Err(why) = flush_io(cell, &mut flush, &mut batch, pages).await {
-                        abandon(cell, flush);
-                        broke(cell, &why);
-                        return;
-                    }
-                }
-                Err(FlushError::NoSpace { .. }) => {
-                    abandon(cell, flush);
-                    cell.with(|l| l.disk_full = true);
-                    return;
-                }
-                Err(e) => {
-                    abandon(cell, flush);
-                    broke(cell, &alloc::format!("a flush failed ({e:?})"));
-                    return;
+    let bytes = match build_table(cell, &order, &mut flush, &mut batch, pages, generation).await {
+        Ok(bytes) => bytes,
+        Err(stop) => {
+            abandon(cell, flush);
+            match stop {
+                Some(why) => fail(cell, why),
+                None => {
+                    cell.with(|l| l.stats.flushes_dropped += 1);
                 }
             }
-        }
-        if n % ADD_STEP == ADD_STEP - 1 {
-            yield_once().await;
-            if !current(cell) {
-                abandon(cell, flush);
-                cell.with(|l| l.stats.flushes_dropped += 1);
-                return;
-            }
-        }
-    }
-    // Pages the last add staged.
-    let staged = cell.with(|l| flush.io(&l.engine).is_some()).unwrap_or(false);
-    if staged && let Err(why) = flush_io(cell, &mut flush, &mut batch, pages).await {
-        abandon(cell, flush);
-        broke(cell, &why);
-        return;
-    }
-    // A FLUSHALL dropped the store: not committed.
-    if !current(cell) {
-        abandon(cell, flush);
-        cell.with(|l| l.stats.flushes_dropped += 1);
-        return;
-    }
-    match cell.with(|l| flush.finish(&mut l.engine)) {
-        Some(Ok(())) => {}
-        Some(Err(FlushError::NoSpace { .. })) => {
-            abandon(cell, flush);
-            cell.with(|l| l.disk_full = true);
             return;
         }
-        _ => {
-            abandon(cell, flush);
-            broke(cell, "a flush could not finish");
-            return;
-        }
-    }
+    };
     let table = flush.extent().pages;
     #[cfg(test)]
     while COMMIT_HOLD[get_cpu_id()].load(Ordering::Relaxed) {
@@ -1526,7 +1524,7 @@ async fn flush_one(cell: &LsmCell, pages: &mut Pages) {
             Ok(None) => {}
             Err(why) => {
                 abandon(cell, flush);
-                broke(cell, &why);
+                fail(cell, why);
                 return;
             }
         }
@@ -1565,6 +1563,83 @@ async fn flush_one(cell: &LsmCell, pages: &mut Pages) {
         done.table,
         took / 1000
     );
+}
+
+/// Adds the sorted store's entries to `flush` and finishes it (its last pages staged or gathered into `batch`); a
+/// table that outgrows its extent (`FlushError::Outgrown`) starts over in a larger one. Returns the bytes of keys and
+/// values; `Err(None)` when a FLUSHALL or a restart dropped the store meanwhile. On an error the caller abandons the
+/// flush.
+async fn build_table(
+    cell: &LsmCell,
+    order: &kvstore::FlushOrder<'_>,
+    flush: &mut ::lsm::Flush,
+    batch: &mut Batch,
+    pages: &mut Pages,
+    generation: u64,
+) -> Result<u64, Option<FlushFail>> {
+    let current = |cell: &LsmCell| cell.with(|l| l.generation == generation && !l.stop).unwrap_or(false);
+    let no_space = |needed, largest| Some(FlushFail::NoSpace { needed, largest });
+    // Once per extent.
+    loop {
+        let Some(entries) = order.entries() else { return Err(Some("no sorted entries".into())) };
+        let mut bytes = 0u64;
+        let mut outgrown = false;
+        'entries: for (n, (k, v)) in entries.enumerate() {
+            bytes += (k.len() + if let ::lsm::Lookup::Value(v) = v { v.len() } else { 0 }) as u64;
+            loop {
+                match flush.add(k, v) {
+                    Ok(()) => break,
+                    Err(FlushError::Pending) => {
+                        flush_io(cell, flush, batch, pages).await.map_err(Some)?;
+                    }
+                    Err(FlushError::Outgrown) => {
+                        outgrown = true;
+                        break 'entries;
+                    }
+                    Err(FlushError::NoSpace { needed, largest }) => return Err(no_space(needed, largest)),
+                    Err(e) => return Err(Some(alloc::format!("a flush failed ({e:?})").into())),
+                }
+            }
+            if n % ADD_STEP == ADD_STEP - 1 {
+                yield_once().await;
+                if !current(cell) {
+                    return Err(None);
+                }
+            }
+        }
+        if !outgrown {
+            // Pages the last add staged.
+            let staged = cell.with(|l| flush.io(&l.engine).is_some()).unwrap_or(false);
+            if staged {
+                flush_io(cell, flush, batch, pages).await.map_err(Some)?;
+            }
+            // A FLUSHALL dropped the store: not committed.
+            if !current(cell) {
+                return Err(None);
+            }
+            match cell.with(|l| flush.finish(&mut l.engine)) {
+                Some(Ok(())) => return Ok(bytes),
+                Some(Err(FlushError::Outgrown)) => {}
+                Some(Err(FlushError::NoSpace { needed, largest })) => return Err(no_space(needed, largest)),
+                _ => return Err(Some("a flush could not finish".into())),
+            }
+        }
+        // Pages gathered for the old extent are moot (nothing names it): the flush moves to a larger one.
+        batch.n = 0;
+        match cell.with(|l| flush.restart(&mut l.engine)) {
+            Some(Ok(())) => {
+                cell.with(|l| l.stats.flush_restarts += 1);
+                info!(
+                    "kv: CPU {}: table {} outgrew its extent: the flush starts over in {} pages",
+                    get_cpu_id(),
+                    flush.table_id(),
+                    flush.extent().pages
+                );
+            }
+            Some(Err(FlushError::NoSpace { needed, largest })) => return Err(no_space(needed, largest)),
+            _ => return Err(Some("a flush could not move to a larger extent".into())),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

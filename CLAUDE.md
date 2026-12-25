@@ -17,7 +17,8 @@ recovery at boot, `--wal on|off`) and an E2E crash loop); in M7, `crates/memtabl
 heap (`crates/heap`, 7.1b), the SSTable format (`crates/sstable`, 7.2), fuzzing (`fuzz/`, `cargo xtask fuzz`, 7.2b)
 `crates/lsm` (layout, manifest, flush, recovery; host only, 7.3a), the store as memtable (`crates/kv`: execution,
 freeze, sequencer, merge scan; 7.3b-i) and the LSM in the kernel (flush task per core, WAL reuse, asynchronous table
-reads, recovery from manifest + WAL; 7.3b-ii) are done; next: roadmap 7.4 (compaction and block cache).
+reads, recovery from manifest + WAL; 7.3b-ii) and the compaction and block cache logic (`crates/lsm`, host only;
+7.4a) are done; next: roadmap 7.4b (compaction and block cache in the kernel).
 Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work

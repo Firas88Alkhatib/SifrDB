@@ -146,3 +146,10 @@ these issues are fixed before review instead of after it. Add an item when a rev
   write nothing (a core serving only reads must still drain it).
 - A request parked after its arguments were placed keeps its keys' order (a sequencer hold) when the connection keeps
   parsing behind it.
+- A new error variant in a host crate: every caller's catch-all arm is checked, since it may now route the variant to
+  a fatal path (a core that stops flushing) instead of the recoverable one.
+- Space a "may this run" check counts includes pending reclaims, and every reserve covers the largest operation that
+  frees space; when the best pick does not fit, the picker falls back to one that does (else compaction and flush
+  deadlock).
+- A change that grows a kernel struct moved by value (`Engine`, recovery results) is built as every image ci builds
+  (debug and release kernel bins, not only the test binary): the 16 KiB frame budget is checked on each.

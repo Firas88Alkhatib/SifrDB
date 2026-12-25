@@ -64,8 +64,10 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 - [x] **7.3a `crates/lsm`**: [notes](history.md#73a-crateslsm) (layout, manifest, flush and recovery logic, host only)
 - [x] **7.3b-i Store as memtable**: [notes](history.md#73b-i-store-as-memtable) (host logic in `crates/kv`)
 - [x] **7.3b-ii LSM in the kernel**: [notes](history.md#73b-ii-lsm-in-the-kernel)
-- [ ] **7.4 Compaction and block cache**: leveled compaction. Tests: proptest model check of the whole engine against
-  `BTreeMap`, space amplification bounds.
+- [x] **7.4a Compaction and block cache logic**: [notes](history.md#74a-compaction-and-block-cache-logic) (host, `crates/lsm`)
+- [ ] **7.4b Compaction and block cache in the kernel**: a compaction task per core, the cache on the read path, no
+  more `-ERR disk full` while live data fits. Tests: QEMU tests, the crash loop with compactions, a long overwrite run
+  within the space bound, bench of the durable path (`bench --wal on`).
 
 ## M8 Completing the string commands
 

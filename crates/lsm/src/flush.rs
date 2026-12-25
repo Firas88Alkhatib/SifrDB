@@ -54,11 +54,15 @@ pub enum FlushError {
     Busy,
     /// The plan is inconsistent: LSNs, or a checkpoint before the current one (nothing changed).
     Plan,
-    /// The table area has no free run large enough (nothing changed), or the table outgrew its extent.
+    /// The table area has no free run large enough outside the compaction headroom (`levels` module docs;
+    /// nothing changed), or no larger extent for a [`restart`](Flush::restart).
     NoSpace {
         needed: u64,
         largest: u64,
     },
+    /// The table outgrew its extent (the estimate was too small): call [`restart`](Flush::restart), which moves the
+    /// flush to a larger extent, then add every entry again from the first.
+    Outgrown,
     /// A key not above the previous one (nothing changed: add the right one).
     OutOfOrder,
     /// An entry larger than SSTables take (nothing changed).
@@ -67,7 +71,9 @@ pub enum FlushError {
     Pending,
     /// The call does not fit the flush's state (e.g. `add` after `finish`).
     State,
-    /// The manifest refused the commit.
+    /// The manifest refused the commit. [`CommitError::Busy`] (a compaction's commit is in flight) and
+    /// [`CommitError::Full`] (the snapshot does not fit a half: compact first) change nothing: call
+    /// [`io_done`](Flush::io_done) again later to retry the commit.
     Commit(CommitError),
     /// The finished table did not decode (a bug).
     Table(OpenError),
@@ -76,16 +82,16 @@ pub enum FlushError {
 
 /// The pages the builder hands over, waiting to be written.
 #[derive(Debug)]
-struct Staging {
-    buf: Vec<u8>,
+pub(crate) struct Staging {
+    pub(crate) buf: Vec<u8>,
     /// Table page of `buf`'s first byte (pages before it are written).
-    first: u64,
+    pub(crate) first: u64,
     /// Pages of the extent.
-    limit: u64,
+    pub(crate) limit: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SinkError {
+pub(crate) enum SinkError {
     NoRoom,
     OutOfMemory,
 }
@@ -114,6 +120,10 @@ enum Phase {
     TableFlush,
     /// The manifest commit (add table, checkpoint) is staged: its writes, then a flush.
     Commit,
+    /// The manifest refused the commit for now (`Busy`, `Full`): `io_done` tries again.
+    CommitWait,
+    /// The table outgrew its extent: only `restart` or `abandon`.
+    Outgrown,
     Done,
     /// An error after which only `abandon` is left.
     Failed,
@@ -132,6 +142,10 @@ pub struct FlushDone {
 /// and go on with `io` and `io_done` until `io_done` returns the [`FlushDone`]. Any step may be the last before a
 /// crash: until the commit is durable the manifest does not name the extent, so recovery frees it.
 ///
+/// [`FlushError::Outgrown`] from `add` or `finish`: [`restart`](Self::restart), then add every entry again.
+/// [`FlushError::Commit`] with `Busy` or `Full` from `finish` or `io_done`: call `io_done` again later (while `io`
+/// gives `None`).
+///
 /// A flush ends with `io_done`'s [`FlushDone`] or with [`abandon`](Self::abandon); dropped any other way it leaves
 /// the engine busy and its extent allocated until a restart. Debug builds assert this on drop.
 #[derive(Debug)]
@@ -149,10 +163,12 @@ pub struct Flush {
     table: Option<Rc<OpenTable>>,
     /// The table list with the table in, built before the commit so installing it cannot fail.
     next: Option<Version>,
+    /// Restarts into a larger extent so far.
+    restarts: u32,
 }
 
 /// Copies the bound of `key` into `b` (its buffer reserved for `MAX_BOUND` bytes).
-fn set_bound(b: &mut OwnedBound, key: &[u8]) {
+pub(crate) fn set_bound(b: &mut OwnedBound, key: &[u8]) {
     let bound = Bound::of(key);
     b.key.clear();
     b.key.extend_from_slice(bound.key);
@@ -192,18 +208,29 @@ impl Engine {
             };
             let builder = Builder::new(opts).map_err(|_| FlushError::OutOfMemory)?;
             let (min, max) = plan.page_bounds(c.bits_per_key);
-            let largest_free = self.extents.largest_free();
-            let extent = match self.extents.alloc(max) {
-                Some(e) => e,
-                None if largest_free >= min => self.extents.alloc(largest_free).ok_or(FlushError::State)?,
-                None => return Err(FlushError::NoSpace { needed: min, largest: largest_free }),
-            };
-            (extent, Some(builder))
+            (self.flush_extent(min, max, max)?, Some(builder))
         };
         self.next_id = id + 1;
         self.busy = true;
         let sink = Staging { buf: Vec::new(), first: 0, limit: extent.pages };
-        Ok(Flush { id, plan, extent, builder, sink, phase: Phase::Building, smallest, table: None, next: None })
+        let phase = Phase::Building;
+        Ok(Flush { id, plan, extent, builder, sink, phase, smallest, table: None, next: None, restarts: 0 })
+    }
+
+    /// Allocates a flush's extent of `want` pages (at least `min`, at most `max`), outside the compaction headroom:
+    /// `want` if a run holds it, else the largest run if it holds `min`.
+    fn flush_extent(&mut self, min: u64, want: u64, max: u64) -> Result<Extent, FlushError> {
+        let reserve = crate::levels::reserve(&self.levels, &self.version, self.cfg.layout.table_pages(), min);
+        let room = self.extents.free_pages().saturating_sub(reserve);
+        let largest = self.extents.largest_free().min(room);
+        if largest < min {
+            return Err(FlushError::NoSpace { needed: min, largest });
+        }
+        let want = want.clamp(min, max.max(min)).min(room);
+        match self.extents.alloc(want) {
+            Some(e) => Ok(e),
+            None => self.extents.alloc(largest).ok_or(FlushError::State),
+        }
     }
 }
 
@@ -233,9 +260,13 @@ impl Flush {
             Err(BuildError::OutOfOrder) => return Err(FlushError::OutOfOrder),
             Err(BuildError::TooLarge) => return Err(FlushError::TooLarge),
             Err(BuildError::OutOfMemory) => return Err(FlushError::OutOfMemory),
-            Err(BuildError::Sink(SinkError::NoRoom) | BuildError::TableFull) => {
+            Err(BuildError::Sink(SinkError::NoRoom)) => {
+                self.phase = Phase::Outgrown;
+                return Err(FlushError::Outgrown);
+            }
+            Err(BuildError::TableFull) => {
                 self.phase = Phase::Failed;
-                return Err(FlushError::NoSpace { needed: self.extent.pages + 1, largest: self.extent.pages });
+                return Err(FlushError::TooLarge);
             }
             Err(_) => {
                 self.phase = Phase::Failed;
@@ -246,6 +277,49 @@ impl Flush {
             set_bound(&mut self.smallest, key);
         }
         Ok(())
+    }
+
+    /// After [`FlushError::Outgrown`]: gives the extent back (nothing on disk names it) and starts over in one at
+    /// least twice as large (at least the plan's upper bound), with a fresh builder; add every entry again from the
+    /// first. [`FlushError::NoSpace`] if no run outside the headroom holds it (the flush can then only be abandoned).
+    pub fn restart(&mut self, engine: &mut Engine) -> Result<(), FlushError> {
+        if self.phase != Phase::Outgrown {
+            return Err(FlushError::State);
+        }
+        let c = &engine.cfg;
+        let opts = Options {
+            table_id: self.id,
+            hash_seed: c.hash_seed,
+            expected_keys: self.plan.entries,
+            bits_per_key: c.bits_per_key,
+            restart_interval: c.restart_interval,
+            crc: c.crc,
+        };
+        let builder = Builder::new(opts).map_err(|_| FlushError::OutOfMemory)?;
+        let old = self.extent;
+        let _ = engine.extents.free(old);
+        self.extent.pages = 0;
+        let (_, max) = self.plan.page_bounds(c.bits_per_key);
+        let want = old.pages.saturating_mul(2).max(max);
+        let extent = match engine.flush_extent(old.pages + 1, want, want) {
+            Ok(e) => e,
+            Err(e) => {
+                self.phase = Phase::Failed;
+                return Err(e);
+            }
+        };
+        self.extent = extent;
+        self.builder = Some(builder);
+        self.sink = Staging { buf: Vec::new(), first: 0, limit: extent.pages };
+        self.smallest.key.clear();
+        self.restarts += 1;
+        self.phase = Phase::Building;
+        Ok(())
+    }
+
+    /// Restarts into a larger extent so far.
+    pub fn restarts(&self) -> u32 {
+        self.restarts
     }
 
     /// No more entries: writes the table's last pages (stage), gives the extent's unused tail back, and prepares
@@ -265,9 +339,13 @@ impl Flush {
         let Some(b) = self.builder.as_mut() else { return Err(FlushError::State) };
         let footer = match b.finish(&mut self.sink, self.plan.min_lsn, self.plan.max_lsn) {
             Ok(f) => f,
-            Err(BuildError::Sink(SinkError::NoRoom) | BuildError::TableFull) => {
+            Err(BuildError::Sink(SinkError::NoRoom)) => {
+                self.phase = Phase::Outgrown;
+                return Err(FlushError::Outgrown);
+            }
+            Err(BuildError::TableFull) => {
                 self.phase = Phase::Failed;
-                return Err(FlushError::NoSpace { needed: self.extent.pages + 1, largest: self.extent.pages });
+                return Err(FlushError::TooLarge);
             }
             Err(_) => {
                 self.phase = Phase::Failed;
@@ -285,38 +363,9 @@ impl Flush {
         Ok(())
     }
 
-    /// Opens the finished table from its staged index, filter and footer pages (a check of what was built, and the
-    /// in-memory index and filter reads use).
+    /// Opens the finished table from its staged pages.
     fn open(&self, engine: &Engine, footer: &Footer) -> Result<OpenTable, FlushError> {
-        let buf = &self.sink.buf;
-        let part = |h: sstable::BlockHandle| {
-            let start = (u64::from(h.page).checked_sub(self.sink.first)? as usize).checked_mul(PAGE)?;
-            buf.get(start..start + h.pages as usize * PAGE)
-        };
-        let (index, filter, foot) = match (part(footer.index), part(footer.filter), part(footer.handle())) {
-            (Some(i), Some(f), Some(p)) => (i, f, p),
-            _ => return Err(FlushError::State),
-        };
-        let crc = u32::from_le_bytes([foot[PAGE - 4], foot[PAGE - 3], foot[PAGE - 2], foot[PAGE - 1]]);
-        // The index's last separator is exactly the table's last key.
-        let last = sstable::Index::parse(footer, index).and_then(|i| i.largest()).map_err(|_| FlushError::State)?;
-        let mut largest = OwnedBound::default();
-        largest.key.try_reserve_exact(crate::MAX_BOUND).map_err(|_| FlushError::OutOfMemory)?;
-        set_bound(&mut largest, last);
-        let edit = TableEdit {
-            id: self.id,
-            level: 0,
-            extent: Extent { page: self.extent.page, pages: u64::from(footer.total_pages) },
-            entries: footer.entries,
-            tombstones: footer.tombstones,
-            min_lsn: footer.min_lsn,
-            max_lsn: footer.max_lsn,
-            footer_crc: crc,
-            smallest: self.smallest.as_bound(),
-            largest: largest.as_bound(),
-        };
-        let meta = TableMeta::from_edit(&edit).ok_or(FlushError::OutOfMemory)?;
-        OpenTable::open(engine.cfg.crc, meta, foot, index, filter).map_err(FlushError::Table)
+        open_staged(engine, &self.sink, footer, self.id, 0, self.extent.page, &self.smallest)
     }
 
     fn stage_commit(&mut self, engine: &mut Engine) -> Result<(), FlushError> {
@@ -336,6 +385,12 @@ impl Flush {
             Ok(()) => {
                 self.phase = Phase::Commit;
                 Ok(())
+            }
+            Err(e @ (CommitError::Busy | CommitError::Full)) => {
+                // Nothing changed: `io_done` tries again.
+                self.next = None;
+                self.phase = Phase::CommitWait;
+                Err(FlushError::Commit(e))
             }
             Err(e) => {
                 // Nothing of the commit was written: abandoning frees the extent.
@@ -372,7 +427,7 @@ impl Flush {
                 }
                 Ok(None)
             }
-            Phase::TableFlush => self.stage_commit(engine).map(|()| None),
+            Phase::TableFlush | Phase::CommitWait => self.stage_commit(engine).map(|()| None),
             Phase::Commit => {
                 if !engine.manifest.io_done() {
                     return Ok(None);
@@ -409,6 +464,49 @@ impl Flush {
         }
         self.phase = Phase::Done;
     }
+}
+
+/// Opens a table just built from its staged index, filter and footer pages (a check of what was built, and the
+/// in-memory index and filter reads use): table `id` of `level` at `page` of the table area, its first key's bound
+/// `smallest`.
+pub(crate) fn open_staged(
+    engine: &Engine,
+    sink: &Staging,
+    footer: &Footer,
+    id: u64,
+    level: u8,
+    page: u64,
+    smallest: &OwnedBound,
+) -> Result<OpenTable, FlushError> {
+    let buf = &sink.buf;
+    let part = |h: sstable::BlockHandle| {
+        let start = (u64::from(h.page).checked_sub(sink.first)? as usize).checked_mul(PAGE)?;
+        buf.get(start..start + h.pages as usize * PAGE)
+    };
+    let (index, filter, foot) = match (part(footer.index), part(footer.filter), part(footer.handle())) {
+        (Some(i), Some(f), Some(p)) => (i, f, p),
+        _ => return Err(FlushError::State),
+    };
+    let crc = u32::from_le_bytes([foot[PAGE - 4], foot[PAGE - 3], foot[PAGE - 2], foot[PAGE - 1]]);
+    // The index's last separator is exactly the table's last key.
+    let last = sstable::Index::parse(footer, index).and_then(|i| i.largest()).map_err(|_| FlushError::State)?;
+    let mut largest = OwnedBound::default();
+    largest.key.try_reserve_exact(crate::MAX_BOUND).map_err(|_| FlushError::OutOfMemory)?;
+    set_bound(&mut largest, last);
+    let edit = TableEdit {
+        id,
+        level,
+        extent: Extent { page, pages: u64::from(footer.total_pages) },
+        entries: footer.entries,
+        tombstones: footer.tombstones,
+        min_lsn: footer.min_lsn,
+        max_lsn: footer.max_lsn,
+        footer_crc: crc,
+        smallest: smallest.as_bound(),
+        largest: largest.as_bound(),
+    };
+    let meta = TableMeta::from_edit(&edit).ok_or(FlushError::OutOfMemory)?;
+    OpenTable::open(engine.cfg.crc, meta, foot, index, filter).map_err(FlushError::Table)
 }
 
 impl Drop for Flush {

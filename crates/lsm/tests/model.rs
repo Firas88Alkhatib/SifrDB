@@ -1,8 +1,10 @@
-//! The engine against a `BTreeMap` model: random puts, deletes and appends (a record relative to its base, which
-//! replay may find only in a table), group-commit batches of several records, flushes (many tables, overlapping
-//! L0), power cuts at random writes under every crash mode, recoveries; every read must match the model (a batch in
-//! flight at a crash all there or all absent), and the extents the tables. Some keys are longer than the 256 bytes a
-//! table bound keeps and share those 256 bytes, so reads run on cut bounds.
+//! The whole engine against a `BTreeMap` model: random puts, deletes and appends (a record relative to its base,
+//! which replay may find only in a table), group-commit batches of several records, long overwrite runs, flushes,
+//! compactions (after every flush, and forced ones), power cuts at random writes (inside flushes and compactions
+//! too) under every crash mode, recoveries; every read and a full merge scan must match the model (a batch in flight
+//! at a crash all there or all absent), the extents the tables, and the levels below L0 must hold tables apart and
+//! sorted. Without compaction (the 7.3a mode) flushes pile up in L0. Some keys are longer than the 256 bytes a table
+//! bound keeps and share those 256 bytes, so reads and compactions run on cut bounds.
 
 mod common;
 
@@ -27,6 +29,27 @@ enum Op {
     Get {
         k: u8,
     },
+    /// Puts to the same few keys, many times (versions to drop).
+    Overwrite {
+        k: u8,
+        n: u8,
+    },
+    /// A full merge scan against the model.
+    Scan,
+    /// A forced compaction (the picker's best even below its trigger), after the running one.
+    Compact,
+    /// `n` steps of the running compaction (one starts if the picker wants one); interleaved runs only.
+    Step {
+        n: u8,
+    },
+    /// A read of the tables left open across the next ops (it keeps its `Version`), and the end of every open
+    /// read: each finds what the tables held when it began.
+    OpenGet {
+        k: u8,
+    },
+    FinishGets,
+    /// A flush, then a removal of every table (as FLUSHALL drops the tables).
+    FlushAll,
     Flush,
     /// The power goes at the `n`th write or flush from now; the crash then keeps what `mode` says.
     Cut {
@@ -45,6 +68,13 @@ fn op() -> impl Strategy<Value = Op> {
         2 => (0u8..48, 0u16..200).prop_map(|(k, len)| Op::Append { k, len }),
         2 => prop::collection::vec((0u8..48, prop_oneof![0u16..64, 0u16..3000]), 2..8).prop_map(Op::Batch),
         3 => (0u8..48).prop_map(|k| Op::Get { k }),
+        1 => (0u8..48, 1u8..40).prop_map(|(k, n)| Op::Overwrite { k, n }),
+        1 => Just(Op::Scan),
+        1 => Just(Op::Compact),
+        3 => (1u8..40).prop_map(|n| Op::Step { n }),
+        1 => (0u8..48).prop_map(|k| Op::OpenGet { k }),
+        1 => Just(Op::FinishGets),
+        1 => Just(Op::FlushAll),
         2 => Just(Op::Flush),
         1 => (1u8..30, 0u8..5, any::<u64>()).prop_map(|(n, mode, seed)| Op::Cut { n, mode, seed }),
         1 => Just(Op::Restart),
@@ -69,14 +99,66 @@ fn mode(m: u8, seed: u64) -> CrashMode {
     CrashMode::all(seed)[m as usize % 5]
 }
 
-/// Runs the ops; returns (flushes, recoveries, tables at most).
-fn run(ops: &[Op], step_sort: bool, wal_sectors: u64) -> (u64, u64, usize) {
+/// What a run did.
+#[derive(Debug, Default)]
+struct Ran {
+    flushes: u64,
+    recoveries: u64,
+    /// Most tables, most L0 tables at once.
+    most: usize,
+    most_l0: usize,
+    compactions: u64,
+    /// Compactions into each level.
+    into: [u64; lsm::LEVELS],
+    /// Neighbours in a level below L0 whose cut bounds overlap (seen after ops), flush commits that waited for a
+    /// compaction's, compactions a removal made stale, open reads finished.
+    ties: u64,
+    commit_busy: u64,
+    stale: u64,
+    open_reads: u64,
+}
+
+/// How a run compacts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// No compaction: flushes pile up in L0.
+    L0Only,
+    /// The level config of the area, a block cache.
+    Area,
+    /// Tiny tables and levels: several levels hold tables; a block cache.
+    Tiny,
+}
+
+/// Neighbours in levels below L0 whose cut bounds overlap.
+fn ties(v: &lsm::Version) -> u64 {
+    (1..lsm::LEVELS)
+        .map(|l| {
+            v.level(l)
+                .windows(2)
+                .filter(|w| {
+                    let (a, b) = (w[0].meta(), w[1].meta());
+                    !(a.largest.as_bound().is_below(&b.smallest.key) || b.largest.as_bound().is_below(&a.smallest.key))
+                })
+                .count() as u64
+        })
+        .sum()
+}
+
+/// Runs the ops in `mode` (with `interleave`, compactions advance only by `Step` ops, between the others); returns
+/// what it did.
+fn run(ops: &[Op], step_sort: bool, wal_sectors: u64, how: Mode, interleave: bool) -> Ran {
     let cfg = config(layout(64, wal_sectors, 1536));
-    let mut db = Db::format(cfg);
+    let opts = match how {
+        Mode::L0Only => Opts::l0_only(&cfg),
+        Mode::Area => Opts { cache: 64 << 10, interleave, ..Opts::compacting() },
+        Mode::Tiny => Opts { cache: 32 << 10, interleave, ..Opts::tiny() },
+    };
+    let compact = how != Mode::L0Only;
+    let mut db = Db::format_with(cfg, opts);
     db.step_sort = step_sort;
     let mut m = Model::default();
     let mut cut: Option<CrashMode> = None;
-    let (mut flushes, mut recoveries, mut most) = (0, 0, 0);
+    let mut ran = Ran::default();
     for (i, op) in ops.iter().enumerate() {
         let r = match *op {
             Op::Put { k, len } => m.write(&mut db, &mkey(k), Some(&value(k.into(), i as u64, len.into()))),
@@ -110,6 +192,45 @@ fn run(ops: &[Op], step_sort: bool, wal_sectors: u64) -> (u64, u64, usize) {
                 assert_eq!(got, m.acked.get(&mkey(k)).cloned(), "op {i}: get {k}");
                 Ok(())
             }
+            Op::Overwrite { k, n } => (|| {
+                for j in 0..u64::from(n) {
+                    let kk = mkey(k.wrapping_add((j % 3) as u8) % 48);
+                    m.write(&mut db, &kk, Some(&value(k.into(), (i as u64) << 8 | j, 40 + (j as usize * 7) % 300)))?;
+                }
+                Ok(())
+            })(),
+            Op::Scan => {
+                let got = db.scan();
+                assert_eq!(got.len(), m.acked.len(), "op {i}: scan count");
+                assert!(got == m.acked, "op {i}: scan differs from the model");
+                Ok(())
+            }
+            Op::Compact if compact => db.compact(true).map(|_| ()),
+            Op::Compact => Ok(()),
+            Op::Step { n } if compact && interleave => db.step_running(n.into()),
+            Op::Step { .. } => Ok(()),
+            Op::OpenGet { k } => {
+                db.open_get(&mkey(k));
+                Ok(())
+            }
+            Op::FinishGets => {
+                ran.open_reads += db.gets.len() as u64;
+                db.finish_gets();
+                Ok(())
+            }
+            Op::FlushAll => (|| {
+                db.flush()?;
+                // Durable or not at a power cut: every key gone, or the tables as they were.
+                m.pending = m.acked.keys().map(|k| (k.clone(), OwnedOp::Delete)).collect();
+                m.sealed = vec![m.pending.len()];
+                let ids: Vec<u64> = db.engine.version().tables().iter().map(|t| t.id()).collect();
+                if !ids.is_empty() {
+                    db.remove(&ids)?;
+                }
+                m.acked.clear();
+                m.pending.clear();
+                Ok(())
+            })(),
             Op::Flush => db.flush().map(|_| ()),
             Op::Cut { n, mode: md, seed } => {
                 if cut.is_none() {
@@ -120,27 +241,49 @@ fn run(ops: &[Op], step_sort: bool, wal_sectors: u64) -> (u64, u64, usize) {
             }
             Op::Restart => Err(Dead),
         };
-        flushes += db.counts.flushes;
-        db.counts.flushes = 0;
-        most = most.max(db.engine.version().tables().len());
+        ran.flushes += db.counts.flushes;
+        ran.compactions += db.counts.compactions;
+        assert_eq!(db.counts.no_room, 0, "op {i}: a compaction found no room");
+        ran.commit_busy += db.counts.commit_busy;
+        ran.stale += db.counts.stale;
+        ran.ties += ties(&db.engine.version());
+        for (a, b) in ran.into.iter_mut().zip(db.counts.into) {
+            *a += b;
+        }
+        db.counts = Counts::default();
+        ran.most = ran.most.max(db.engine.version().tables().len());
+        ran.most_l0 = ran.most_l0.max(db.engine.version().level(0).len());
         if r.is_ok() {
             db.check_extents();
         } else {
             let crash = if db.disk.is_dead() { cut.take().unwrap_or(CrashMode::LoseAll) } else { CrashMode::LoseAll };
             let image = db.disk.crash(crash);
-            db = Db::recover(cfg, image).unwrap_or_else(|e| panic!("op {i}: recovery under {crash:?}: {e:?}"));
+            db = Db::recover_with(cfg, image, opts)
+                .unwrap_or_else(|e| panic!("op {i}: recovery under {crash:?}: {e:?}"));
             db.step_sort = step_sort;
-            recoveries += 1;
+            ran.recoveries += 1;
             db.check_extents();
+            db.check_levels();
             m.verify(&mut db);
         }
+        if compact {
+            // Compaction keeps L0 bounded: the trigger, plus the flush that reached it before its compaction ran
+            // (a power cut can stop a compaction; recovery leaves L0 as it was).
+            // Interleaved: flushes stall at `l0_stop` until compactions caught up.
+            let l0 = db.engine.version().level(0).len();
+            let lc = db.engine.level_config();
+            let bound = if interleave { lc.l0_stop } else { lc.l0_trigger + 1 };
+            assert!(l0 <= bound || r.is_err(), "op {i}: {l0} L0 tables");
+        }
     }
-    // The end: a restart, then every key.
+    // The end: a restart, then every key, and the merge scan.
     let image = db.disk.crash(CrashMode::LoseAll);
-    let mut db = Db::recover(cfg, image).unwrap();
+    let mut db = Db::recover_with(cfg, image, opts).unwrap();
     db.check_extents();
+    db.check_levels();
     m.verify(&mut db);
-    (flushes, recoveries, most)
+    assert!(db.scan() == m.acked, "the final scan differs from the model");
+    ran
 }
 
 proptest! {
@@ -148,15 +291,23 @@ proptest! {
 
     #[test]
     fn engine_matches_a_btreemap(ops in prop::collection::vec(op(), 1..300), step_sort: bool, small_log: bool) {
-        run(&ops, step_sort, if small_log { 12 } else { 64 });
+        run(&ops, step_sort, if small_log { 12 } else { 64 }, Mode::L0Only, false);
+    }
+
+    #[test]
+    fn engine_with_compaction_matches_a_btreemap(
+        ops in prop::collection::vec(op(), 1..300),
+        step_sort: bool,
+        tiny: bool,
+        interleave: bool,
+    ) {
+        run(&ops, step_sort, 32, if tiny { Mode::Tiny } else { Mode::Area }, interleave);
     }
 }
 
-/// A long fixed run: many tables (no compaction yet), many flushes forced by the log, many crashes.
-#[test]
-fn long_run_with_many_tables() {
-    let mut rng = Rng(0x7AB1E5);
-    let ops: Vec<Op> = (0..3000)
+fn long_ops(seed: u64) -> Vec<Op> {
+    let mut rng = Rng(seed);
+    (0..3000)
         .map(|_| match rng.below(20) {
             0..=9 => Op::Put { k: rng.below(200) as u8, len: rng.below(1500) as u16 },
             10 => Op::Append { k: rng.below(200) as u8, len: rng.below(100) as u16 },
@@ -167,8 +318,66 @@ fn long_run_with_many_tables() {
             18 => Op::Cut { n: rng.below(20) as u8 + 1, mode: rng.below(5) as u8, seed: rng.next() },
             _ => Op::Restart,
         })
-        .collect();
-    let (flushes, recoveries, most) = run(&ops, true, 32);
-    eprintln!("{flushes} flushes, {recoveries} recoveries, up to {most} tables");
-    assert!(flushes > 100 && recoveries > 100 && most > 50, "{flushes} {recoveries} {most}");
+        .collect()
+}
+
+/// A long fixed run without compaction: many tables, many flushes forced by the log, many crashes.
+#[test]
+fn long_run_with_many_tables() {
+    let r = run(&long_ops(0x7AB1E5), true, 32, Mode::L0Only, false);
+    eprintln!("{r:?}");
+    assert!(r.flushes > 100 && r.recoveries > 100 && r.most > 50, "{r:?}");
+}
+
+/// The same run with compaction: L0 stays bounded, compactions reach deeper levels, the table count stays small;
+/// tables of a level whose cut bounds tie occur.
+#[test]
+fn long_run_with_compaction() {
+    let mut ops = long_ops(0x7AB1E5);
+    // Scans now and then.
+    for i in (0..ops.len()).step_by(97) {
+        ops.insert(i, Op::Scan);
+    }
+    let r = run(&ops, true, 32, Mode::Area, false);
+    eprintln!("{r:?}");
+    assert!(r.flushes > 100 && r.recoveries > 100 && r.compactions > 30, "{r:?}");
+    assert!(r.most_l0 <= 5 && r.most < 30, "{r:?}");
+    // Tiny levels: compactions into at least three levels.
+    let r = run(&ops, true, 32, Mode::Tiny, false);
+    eprintln!("{r:?}");
+    assert!(r.compactions > 100 && r.into.iter().filter(|&&n| n > 0).count() >= 3, "{r:?}");
+    assert!(r.most_l0 <= 3 && r.ties > 0, "{r:?}");
+}
+
+/// The run with compactions advanced in steps between the other ops, reads left open across them, FLUSHALLs: flush
+/// commits wait for compaction commits, removals make running compactions stale, open reads keep their tables.
+#[test]
+fn long_run_with_interleaved_compaction() {
+    let mut ops = long_ops(0x1E7E4);
+    let mut rng = Rng(0x57E9);
+    let mut i = 0;
+    while i < ops.len() {
+        let extra = match rng.below(12) {
+            0..=4 => Some(Op::Step { n: rng.below(4) as u8 + 1 }),
+            5 => Some(Op::OpenGet { k: rng.below(200) as u8 }),
+            6 => Some(Op::FinishGets),
+            7 if rng.below(20) == 0 => Some(Op::FlushAll),
+            _ => None,
+        };
+        if let Some(op) = extra {
+            ops.insert(i, op);
+            i += 1;
+        }
+        i += 1;
+    }
+    let (mut busy, mut stale) = (0, 0);
+    for how in [Mode::Area, Mode::Tiny] {
+        let r = run(&ops, true, 32, how, true);
+        eprintln!("{how:?}: {r:?}");
+        assert!(r.flushes > 100 && r.recoveries > 100 && r.compactions > 20, "{r:?}");
+        assert!(r.open_reads > 100, "{r:?}");
+        busy += r.commit_busy;
+        stale += r.stale;
+    }
+    assert!(busy > 0 && stale > 0, "{busy} flush commits waited, {stale} compactions went stale");
 }

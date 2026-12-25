@@ -1,13 +1,16 @@
-//! SifrDB's LSM engine logic (roadmap 7.3a, ADRs 0002 and 0010), per core and without I/O: the parts of a core's
-//! range, the manifest, the extent allocator of the table area, flush, point reads and recovery. The kernel (7.3b)
+//! SifrDB's LSM engine logic (roadmap 7.3a and 7.4a, ADRs 0002 and 0010), per core and without I/O: the parts of a
+//! core's range, the manifest, the extent allocator of the table area, flush, leveled compaction, point reads with a
+//! block cache, and recovery. The kernel (7.3b)
 //! owns the memtable (`crates/kv`'s hash store), the log writer (`crates/wal`) and the NVMe queue; this crate tells
 //! it what to write, flush and read.
 //!
 //! # Data model (ADR 0010)
 //!
 //! Memory holds only recent writes: the active memtable, and while a flush runs the frozen one before it. Everything
-//! older lives in SSTables (`crates/sstable`) in the range's table area; a read that misses the memtables asks the
-//! tables, newest first ([`Get`]). A write is durable once its log record is; a flush turns a frozen memtable into a
+//! older lives in SSTables (`crates/sstable`) in the range's table area, in levels: L0 holds the flushes' tables
+//! (they overlap), levels 1 to [`MAX_LEVEL`] hold tables that do not overlap, each level about ten times the one
+//! above. A read that misses the memtables asks the tables, newest first ([`Get`]): every L0 table, then in each
+//! deeper level the one table whose key range holds the key. A write is durable once its log record is; a flush turns a frozen memtable into a
 //! table and then moves the log's checkpoint past its records, so the log reuses their sectors.
 //!
 //! # The range (`wal::superblock`)
@@ -41,6 +44,20 @@
 //! and a device flush. Only then is the table read and the log's space before the checkpoint free. A crash at any
 //! step before the commit is durable leaves the extent unnamed by the manifest: recovery frees it.
 //!
+//! # Compaction
+//!
+//! The policy (level targets, picking, the headroom flushes leave free) is in the `levels` module's docs, the merge
+//! in the `compact` module's: [`Engine::begin_compaction`] picks, and the [`Compaction`] step machine reads its
+//! inputs ([`CompactStep::Read`]), merges them newest first (older versions and tombstones nothing below needs are
+//! dropped), writes the outputs, and commits "add the outputs, remove the inputs" as one manifest batch. It runs
+//! alongside a flush; the two commits take turns.
+//!
+//! # Block cache
+//!
+//! [`BlockCache`]: decoded data blocks per core, keyed by table id and page, under a byte budget (sampled LRU). The
+//! engine owns one ([`Engine::set_cache`]) and drops a table's blocks when a commit removes it; reads use it through
+//! [`Get::step_cached`] and [`Get::feed_cached`].
+//!
 //! # Extents
 //!
 //! [`Extents`] is rebuilt from the manifest at recovery. A table's extent is reused only after the commit removing it
@@ -65,15 +82,20 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod cache;
+mod compact;
 mod edit;
 mod engine;
 mod extents;
 mod flush;
+mod levels;
 mod manifest;
 mod recover;
 mod sort;
 mod table;
 
+pub use cache::{BlockCache, CacheAllocError, CacheStats};
+pub use compact::{CompactDone, CompactError, CompactStats, CompactStep, Compaction, Pick};
 pub use edit::{
     Bound, Checkpoint, DecodeError, Edit, Extent, MAX_BOUND, MAX_EDIT, MAX_LEVEL, MIN_TABLE_PAGES, OwnedBound, State,
     StateError, TableEdit, TableMeta, decode, encode, encoded_len,
@@ -81,10 +103,11 @@ pub use edit::{
 pub use engine::{Commit, Config, ConfigError, Engine};
 pub use extents::{ExtentError, Extents, Fragmentation};
 pub use flush::{Flush, FlushDone, FlushError, FlushPlan};
+pub use levels::{LevelConfig, LevelSizes};
 pub use manifest::{CommitError, MAX_GENERATION, Manifest, ManifestError, claimed_generation, half_log_id};
 pub use recover::{ReadDisk, RecoverError, Recovered, Replayed, Resolved, Resolver, recover, replay};
 pub use sort::{RUN, StepSort};
-pub use table::{Found, Get, GetError, GetStats, GetStep, OpenError, OpenTable, Version};
+pub use table::{CachedStep, Found, Get, GetError, GetStats, GetStep, LEVELS, OpenError, OpenTable, Version};
 
 pub use sstable::{Lookup, PAGE};
 

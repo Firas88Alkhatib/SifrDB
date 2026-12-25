@@ -7,7 +7,7 @@ use crc32c::Crc32c;
 use wal::superblock::{Layout, Region, Superblock};
 
 use crate::{
-    Checkpoint, Edit, Extents, Get, Io, Manifest, PAGE,
+    BlockCache, Checkpoint, Edit, Extents, Get, Io, LevelConfig, LevelSizes, Manifest, PAGE,
     manifest::CommitError,
     table::{OpenTable, Version},
 };
@@ -101,6 +101,16 @@ pub struct Engine {
     pub(crate) busy: bool,
     /// The next table id to hand out (at least the manifest's: ids of abandoned flushes are not reused in memory).
     pub(crate) next_id: u64,
+    /// The compaction policy's sizes.
+    pub(crate) levels: LevelConfig,
+    /// A compaction is running (it runs alongside a flush; only one of each).
+    pub(crate) compacting: bool,
+    /// Per level, the bounds and id of the last table compacted out of it: the next is the first table after it in
+    /// the level's order (round-robin; tables whose cut bounds tie are told apart by id). One slot per level, reserved
+    /// at the first compaction (empty before: a `Vec` keeps the engine small, it is moved by value at boot).
+    pub(crate) compact_ptr: Vec<Option<crate::TableMeta>>,
+    /// Decoded data blocks for reads ([`Get::step_cached`]); disabled until [`set_cache`](Self::set_cache).
+    pub(crate) cache: BlockCache,
 }
 
 impl Engine {
@@ -126,9 +136,54 @@ impl Engine {
         let next_id = state.next_table_id;
         let manifest =
             Manifest::new(&cfg, state, current, claimed_generation).map_err(|_| ConfigError::Region("manifest"))?;
-        let mut version = Version { crc: cfg.crc, area: l.tables.start, bpp: l.blocks_per_page(), tables };
-        version.tables.sort_by(|a, b| a.meta().level.cmp(&b.meta().level).then(b.id().cmp(&a.id())));
-        Ok(Engine { cfg, manifest, extents, version: Rc::new(version), reclaim: Vec::new(), busy: false, next_id })
+        let version = Version::new(cfg.crc, l.tables.start, l.blocks_per_page(), tables);
+        Ok(Engine {
+            cfg,
+            manifest,
+            extents,
+            version: Rc::new(version),
+            reclaim: Vec::new(),
+            busy: false,
+            next_id,
+            levels: LevelConfig::for_area(l.table_pages()),
+            compacting: false,
+            compact_ptr: Vec::new(),
+            cache: BlockCache::disabled(),
+        })
+    }
+
+    /// The compaction policy's sizes ([`LevelConfig::for_area`] of the table area unless set).
+    pub fn level_config(&self) -> &LevelConfig {
+        &self.levels
+    }
+
+    /// Replaces the compaction policy's sizes (tests; a tuned kernel).
+    pub fn set_level_config(&mut self, levels: LevelConfig) {
+        self.levels = levels;
+    }
+
+    /// Pages, tables and targets per level of the current version.
+    pub fn level_sizes(&self) -> LevelSizes {
+        LevelSizes::of(&self.levels, &self.version)
+    }
+
+    /// The block cache reads may use.
+    pub fn cache(&self) -> &BlockCache {
+        &self.cache
+    }
+
+    pub fn cache_mut(&mut self) -> &mut BlockCache {
+        &mut self.cache
+    }
+
+    /// Installs a block cache (replacing the current one and its blocks).
+    pub fn set_cache(&mut self, cache: BlockCache) {
+        self.cache = cache;
+    }
+
+    /// Whether a compaction is running.
+    pub fn is_compacting(&self) -> bool {
+        self.compacting
     }
 
     pub fn config(&self) -> &Config {
@@ -173,6 +228,12 @@ impl Engine {
         self.busy
     }
 
+    /// The extents of removed tables still held by a read (an older [`Version`]): in use until
+    /// [`reclaim`](Self::reclaim) finds them let go.
+    pub fn reclaiming(&self) -> impl Iterator<Item = crate::Extent> + '_ {
+        self.reclaim.iter().map(|t| t.extent())
+    }
+
     /// Frees the extents of removed tables no read holds any more; returns the pages freed.
     pub fn reclaim(&mut self) -> u64 {
         let mut freed = 0;
@@ -190,8 +251,9 @@ impl Engine {
         freed
     }
 
-    /// Starts a commit removing the tables `ids` (compaction's last step, 7.4; tests). Their extents are reused
-    /// only once the removal is durable and no read holds them ([`reclaim`](Self::reclaim)).
+    /// Starts a commit removing the tables `ids` (FLUSHALL; tests). Their extents are reused only once the removal
+    /// is durable and no read holds them ([`reclaim`](Self::reclaim)); their cached blocks are dropped then. A
+    /// compaction running over one of them fails at its commit (`CompactError::Stale`).
     pub fn begin_remove(&mut self, ids: &[u64]) -> Result<Commit, CommitError> {
         if self.busy {
             return Err(CommitError::Busy);
@@ -240,6 +302,7 @@ impl Commit {
             for t in old.tables().iter().filter(|t| self.remove.contains(&t.id())) {
                 engine.reclaim.push(t.clone());
             }
+            engine.cache.invalidate(&self.remove);
         } else {
             // No memory for the new list: keep reading the removed tables (their extents stay in use) rather than
             // fail; the manifest on disk no longer has them, so the next recovery frees them.

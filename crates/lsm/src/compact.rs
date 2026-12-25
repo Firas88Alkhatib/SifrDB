@@ -1,0 +1,930 @@
+//! Compaction (roadmap 7.4a): the picker's choice ([`Engine::pick_compaction`], policy in the `levels` module) merged
+//! into new tables of the output level by an I/O-free step machine, like [`Flush`](crate::Flush) and
+//! [`Get`](crate::Get).
+//!
+//! # Steps
+//!
+//! The inputs form *runs*, newest first: each L0 table on its own (L0 tables overlap), then the level-`n` table, then
+//! the output level's overlapping tables as one run (they do not overlap: read one after the other). Each run reads
+//! up to [`LevelConfig::read_pages`](crate::LevelConfig) pages of whole blocks at once ([`CompactStep::Read`], fed
+//! back with [`Compaction::feed`]; CRCs checked), and its entries are copied into the run's buffer. The merge takes
+//! the smallest key; for a key in several runs the newest wins and the others are dropped (shadowed); a tombstone is
+//! dropped too when no level below the output level may hold the key (its bounds, conservatively), so it shadows
+//! nothing any more. Entries go to an [`sstable::Builder`] per output table, each in its own extent; an output ends
+//! at the target table size, at the key count its bloom filter is sized for, where it would overlap more than
+//! `ratio` target tables' pages of the level below the output level (the grandparents), or earlier when its extent
+//! may not hold the next entry (an extent is sized for the target, or for the one entry that starts it if larger: a
+//! table never outgrows it). Pages go out as blocks fill
+//! ([`CompactStep::Io`]: [`Compaction::io`] and [`Compaction::io_done`]), then a device flush, then one manifest
+//! commit: the next table id, every output added, every input removed (a snapshot into the other half when it does
+//! not fit; [`CommitError::Full`] if even that does not), then a device flush. Once durable the outputs replace the
+//! inputs in the [`Version`]; an input's extent is reused once no read holds it ([`Engine::reclaim`]), and its
+//! cached blocks are dropped.
+//!
+//! A compaction runs alongside a flush (only one of each): the merge needs no lock on the engine, and the two
+//! commits take turns ([`CompactStep::Yield`] while a flush's commit is staged; a flush's commit while a
+//! compaction's is staged gets `CommitError::Busy`, which it retries). A crash at any step before the commit is
+//! durable leaves the outputs unnamed by the manifest: recovery frees their extents, the inputs stay.
+
+use alloc::{rc::Rc, vec::Vec};
+
+use sstable::{Block, BuildError, Builder, Footer, Lookup, Options, PAGE};
+
+use crate::{
+    Edit, Engine, Extent, Io, OwnedBound,
+    flush::{FlushError, SinkError, Staging, open_staged, set_bound},
+    levels::{LevelSizes, MAX_LEVEL, overlaps},
+    manifest::CommitError,
+    table::{OpenError, OpenTable, Version},
+};
+
+/// What the picker chose: compact `inputs` (table ids, newest first) of `level` (and the overlapping tables of
+/// `out_level`) into `out_level`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pick {
+    pub level: usize,
+    pub out_level: usize,
+    /// The level's score when picked (per mille; at least 1000 unless forced).
+    pub score: u64,
+    /// Every input table: the level's, then the output level's.
+    pub inputs: Vec<u64>,
+    /// Their pages.
+    pub pages: u64,
+}
+
+/// Why a compaction stopped. After any error but those that say nothing changed, only [`Compaction::abandon`] is
+/// left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactError {
+    /// A compaction is running already (nothing changed).
+    Busy,
+    /// Not enough free pages for the outputs (nothing changed when starting; mid-way, abandon).
+    NoSpace {
+        needed: u64,
+        free: u64,
+    },
+    /// An input block does not decode (bad CRC: damage, or a read from the wrong place).
+    Corrupt {
+        table: u64,
+        err: sstable::Error,
+    },
+    /// An input table was removed meanwhile (FLUSHALL): the compaction is moot.
+    Stale,
+    /// The call does not fit the compaction's state (e.g. `feed` without a read asked for, or of the wrong length).
+    State,
+    /// The manifest refused the commit (`Busy` is never returned: the compaction yields instead).
+    Commit(CommitError),
+    /// An output table did not decode after it was built (a bug).
+    Table(OpenError),
+    OutOfMemory,
+}
+
+/// What a compaction asks for next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompactStep {
+    /// Read `blocks` device blocks from `lba` (from the range's start) and [`feed`](Compaction::feed) them.
+    Read { lba: u64, blocks: u64 },
+    /// An I/O is pending: carry out [`io`](Compaction::io), then call [`io_done`](Compaction::io_done).
+    Io,
+    /// The step budget is used up, or a flush's commit is in flight: call `step` again later.
+    Yield,
+    /// The commit is durable: the outputs replaced the inputs.
+    Done(CompactDone),
+}
+
+/// Counters of one compaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompactStats {
+    pub reads: u64,
+    pub bytes_read: u64,
+    pub entries_read: u64,
+    pub entries_written: u64,
+    /// Older copies of a key a newer run has.
+    pub shadowed: u64,
+    /// Tombstones dropped: nothing below the output level may hold their key.
+    pub tombstones_dropped: u64,
+    pub pages_written: u64,
+}
+
+/// The result of a compaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactDone {
+    pub level: usize,
+    pub out_level: usize,
+    pub inputs: usize,
+    /// The new tables' ids.
+    pub outputs: Vec<u64>,
+    pub stats: CompactStats,
+}
+
+/// One entry of a run's buffer: the key is `arena[start..key_end]` (start: the previous entry's `end`), the value
+/// `arena[key_end..end]`.
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    key_end: u32,
+    end: u32,
+    tombstone: bool,
+}
+
+/// Inputs read one after the other, keys ascending (one L0 table, or tables of a level `>= 1` in key order).
+#[derive(Debug)]
+struct Run {
+    tables: Vec<Rc<OpenTable>>,
+    /// The table being read, and its next block to read.
+    t: usize,
+    block: usize,
+    /// Blocks of the read in flight.
+    want: usize,
+    arena: Vec<u8>,
+    entries: Vec<Entry>,
+    pos: usize,
+}
+
+impl Run {
+    fn new(tables: Vec<Rc<OpenTable>>) -> Run {
+        Run { tables, t: 0, block: 0, want: 0, arena: Vec::new(), entries: Vec::new(), pos: 0 }
+    }
+
+    fn needs_read(&self) -> bool {
+        self.pos >= self.entries.len() && self.t < self.tables.len()
+    }
+
+    fn entry(&self, i: usize) -> Option<(&[u8], Lookup<'_>)> {
+        let e = self.entries.get(i)?;
+        let start = if i == 0 { 0 } else { self.entries[i - 1].end as usize };
+        let key = &self.arena[start..e.key_end as usize];
+        let value =
+            if e.tombstone { Lookup::Deleted } else { Lookup::Value(&self.arena[e.key_end as usize..e.end as usize]) };
+        Some((key, value))
+    }
+
+    fn key(&self) -> Option<&[u8]> {
+        self.entry(self.pos).map(|e| e.0)
+    }
+
+    /// The next read: whole blocks of the current table from `block`, up to `read_pages` (at least one block).
+    fn read(&mut self, v: &Version, read_pages: u64) -> (u64, u64) {
+        let t = &self.tables[self.t];
+        let handles = &t.index.handles;
+        let first = handles[self.block];
+        let mut pages = u64::from(first.pages);
+        let mut n = 1;
+        while self.block + n < handles.len() && pages + u64::from(handles[self.block + n].pages) <= read_pages {
+            pages += u64::from(handles[self.block + n].pages);
+            n += 1;
+        }
+        self.want = n;
+        let page = t.meta.extent.page + u64::from(first.page);
+        (v.area + page * v.bpp, pages * v.bpp)
+    }
+
+    /// Takes the read's bytes: decodes each block (CRC checked) into the buffer.
+    fn feed(&mut self, v: &Version, bytes: &[u8], stats: &mut CompactStats) -> Result<(), CompactError> {
+        let t = self.tables[self.t].clone();
+        let handles = &t.index.handles[self.block..self.block + self.want];
+        let total: usize = handles.iter().map(|h| h.pages as usize * PAGE).sum();
+        if bytes.len() != total {
+            return Err(CompactError::State);
+        }
+        self.arena.clear();
+        self.entries.clear();
+        self.pos = 0;
+        let id = t.meta.id;
+        let corrupt = |err| CompactError::Corrupt { table: id, err };
+        let mut at = 0;
+        for &h in handles {
+            let len = h.pages as usize * PAGE;
+            let b = Block::decode(v.crc, id, h, &bytes[at..at + len]).map_err(corrupt)?;
+            at += len;
+            let mut it = b.iter();
+            it.seek_to_first().map_err(corrupt)?;
+            while let Some(val) = it.value() {
+                let (vb, tombstone) = match val {
+                    Lookup::Value(x) => (x, false),
+                    Lookup::Deleted => (&[][..], true),
+                };
+                let need = it.key().len() + vb.len();
+                self.arena.try_reserve(need).map_err(|_| CompactError::OutOfMemory)?;
+                self.entries.try_reserve(1).map_err(|_| CompactError::OutOfMemory)?;
+                self.arena.extend_from_slice(it.key());
+                let key_end = u32::try_from(self.arena.len()).map_err(|_| CompactError::OutOfMemory)?;
+                self.arena.extend_from_slice(vb);
+                let end = u32::try_from(self.arena.len()).map_err(|_| CompactError::OutOfMemory)?;
+                self.entries.push(Entry { key_end, end, tombstone });
+                it.next().map_err(corrupt)?;
+            }
+        }
+        stats.reads += 1;
+        stats.bytes_read += total as u64;
+        stats.entries_read += self.entries.len() as u64;
+        self.block += self.want;
+        self.want = 0;
+        if self.block >= t.index.handles.len() {
+            self.t += 1;
+            self.block = 0;
+        }
+        Ok(())
+    }
+}
+
+/// The output table being built.
+#[derive(Debug)]
+struct Output {
+    id: u64,
+    extent: Extent,
+    builder: Builder,
+    smallest: OwnedBound,
+    /// Longest key added (for the index bound).
+    max_key: usize,
+    /// Pages the block being built may still take (2 for small entries, a large entry's own pages).
+    open_block: u64,
+    filter_pages: u64,
+    /// Keys its filter is sized for: the output ends there (more would raise its false-positive rate).
+    expected: u64,
+}
+
+/// Pages of an entry's block if it is alone in one (entry, restart, trailer, varints).
+fn entry_pages(key: usize, value: usize) -> u64 {
+    (15 + key + value + 4 + 12).div_ceil(PAGE) as u64
+}
+
+/// Pages of a filter for `keys` keys at `bits` bits per key (as `sstable` sizes it).
+fn filter_pages(keys: u64, bits: u8) -> u64 {
+    let blocks = keys.saturating_mul(u64::from(bits)).div_ceil(512).max(1);
+    blocks.saturating_mul(64).saturating_add(4).div_ceil(PAGE as u64)
+}
+
+/// Pages of an index over at most `data` data pages whose keys are at most `max_key` bytes.
+fn index_pages(data: u64, max_key: usize) -> u64 {
+    // One entry per block (a block is at least a page): separator of at most the key plus a byte, three varints, a
+    // handle of two varints, a restart; then the trailer.
+    data.saturating_mul(max_key as u64 + 1 + 15 + 10 + 4).saturating_add(12).div_ceil(PAGE as u64).max(1)
+}
+
+impl Output {
+    /// Whether the extent holds the table if the entry is added now and the table finished right after (data, index,
+    /// filter and the footer page).
+    fn fits(&self, key: usize, value: usize) -> bool {
+        let data = u64::from(self.builder.pages_written()) + self.open_block + entry_pages(key, value);
+        let index = index_pages(data, self.max_key.max(key));
+        data + index + self.filter_pages < self.extent.pages
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Merging,
+    /// The last output's pages are staged.
+    Writing,
+    TableFlush,
+    /// Staging the commit (yields while another commit is staged).
+    Stage,
+    Commit,
+    Installed,
+    Done,
+    Failed,
+}
+
+/// A running compaction ([`Engine::begin_compaction`]; module docs). Drive it with [`step`](Self::step) until
+/// [`CompactStep::Done`]. It ends there or with [`abandon`](Self::abandon); dropped any other way it leaves its
+/// outputs' extents allocated until a restart (debug builds assert this on drop).
+#[derive(Debug)]
+pub struct Compaction {
+    level: usize,
+    out_level: usize,
+    /// Every input table (removed by the commit).
+    inputs: Vec<Rc<OpenTable>>,
+    runs: Vec<Run>,
+    /// The version when it began: the levels below the output level, for dropping tombstones.
+    version: Rc<Version>,
+    /// The run whose read is asked for.
+    pending: Option<usize>,
+    /// The key being merged (a copy: runs move on while it is compared).
+    cur: Vec<u8>,
+    out: Option<Output>,
+    sink: Staging,
+    /// Table-area page of the extent the staged pages belong to.
+    sink_extent: u64,
+    /// Finished outputs (written or being written), and every extent outputs took (freed on abandon).
+    outputs: Vec<Rc<OpenTable>>,
+    taken: Vec<Extent>,
+    min_lsn: u64,
+    max_lsn: u64,
+    /// Input entries not yet merged (bounds the next output's filter), and the expected keys per output.
+    remaining: u64,
+    per_output: u64,
+    next: Option<Version>,
+    /// The grandparents (the tables of the level below the output level, in the begin's version): the next one the
+    /// merge has not passed yet, the pages of those it passed since the current output began, and whether a key was
+    /// emitted at all (LevelDB's `ShouldStopBefore`).
+    gp: usize,
+    gp_pages: u64,
+    gp_seen: bool,
+    phase: Phase,
+    stats: CompactStats,
+}
+
+impl Engine {
+    /// What a compaction would take now: the level with the highest score at or above 1000 (module docs of
+    /// `levels`), or with `force` the highest positive score (to reclaim space or manifest room: a flush refused
+    /// `NoSpace` or `CommitError::Full`). `None` if there is nothing to do.
+    pub fn pick_compaction(&self, force: bool) -> Option<Pick> {
+        let sizes = LevelSizes::of(&self.levels, &self.version);
+        let (level, score) = sizes.best(&self.levels);
+        if score == 0 || (score < 1000 && !force) {
+            return None;
+        }
+        Some(self.pick_of(&sizes, level, score, false))
+    }
+
+    /// The cheapest compaction that fits `free` pages, among the levels that may compact (score at or above 1000,
+    /// or positive with `force`), highest score first: of L0 its oldest table, of a level its table with the fewest
+    /// pages of its own and of overlapping tables below (`levels` module docs, "Progress").
+    pub fn pick_fitting(&self, force: bool, free: u64) -> Option<Pick> {
+        let sizes = LevelSizes::of(&self.levels, &self.version);
+        let mut levels: [(usize, u64); MAX_LEVEL] = core::array::from_fn(|l| (l, sizes.score(&self.levels, l)));
+        // Highest score first; ties: the lower level (the sort is stable).
+        levels.sort_by_key(|&(_, score)| core::cmp::Reverse(score));
+        levels
+            .iter()
+            .filter(|&&(_, score)| score > 0 && (score >= 1000 || force))
+            .map(|&(level, score)| self.pick_of(&sizes, level, score, true))
+            .find(|p| self.levels.room_for(p.pages) <= free)
+    }
+
+    /// The pick of `level`: all of L0 or the level's next table round-robin, or with `cheapest` L0's oldest table or
+    /// the level's table with the fewest pages of its own and overlapping below; plus the output level's tables that
+    /// overlap them.
+    fn pick_of(&self, sizes: &LevelSizes, level: usize, score: u64, cheapest: bool) -> Pick {
+        let v = &self.version;
+        let out_level = if level == 0 { sizes.l0_output() } else { level + 1 };
+        let below = v.level(out_level);
+        let overlap = |t: &OpenTable| {
+            below.iter().filter(|b| overlaps(&t.meta, &b.meta)).map(|b| b.meta.extent.pages).sum::<u64>()
+        };
+        let mut inputs: Vec<&Rc<OpenTable>> = match (level, cheapest) {
+            (0, false) => v.level(0).iter().collect(),
+            // L0 is newest first: its oldest table may go alone (the newer ones stay above it).
+            (0, true) => Vec::from_iter(v.level(0).last()),
+            (_, false) => {
+                let tables = v.level(level);
+                // The first table after the last one compacted, in the level's order (ties of cut bounds included).
+                let next = self.compact_ptr.get(level).and_then(Option::as_ref).and_then(|ptr| {
+                    tables.iter().find(|t| crate::table::read_order(&t.meta, ptr) == core::cmp::Ordering::Greater)
+                });
+                Vec::from_iter(next.or(tables.first()))
+            }
+            (_, true) => {
+                let cost = |t: &&Rc<OpenTable>| t.meta.extent.pages + overlap(t);
+                Vec::from_iter(v.level(level).iter().min_by_key(cost))
+            }
+        };
+        let upper = inputs.len();
+        for t in below {
+            if inputs[..upper].iter().any(|i| overlaps(&i.meta, &t.meta)) {
+                inputs.push(t);
+            }
+        }
+        let pages = inputs.iter().map(|t| t.meta.extent.pages).sum();
+        Pick { level, out_level, score, inputs: inputs.iter().map(|t| t.id()).collect(), pages }
+    }
+
+    /// Starts the compaction [`pick_compaction`](Self::pick_compaction) gives (`Ok(None)`: nothing to do), or when
+    /// the free pages do not hold its outputs ([`LevelConfig::room_for`](crate::LevelConfig::room_for)) the one
+    /// [`pick_fitting`](Self::pick_fitting) gives. Refused [`CompactError::NoSpace`] (with the first pick's needs)
+    /// when none fits.
+    pub fn begin_compaction(&mut self, force: bool) -> Result<Option<Compaction>, CompactError> {
+        if self.manifest.is_poisoned() {
+            return Err(CompactError::Commit(CommitError::Poisoned));
+        }
+        if self.compacting {
+            return Err(CompactError::Busy);
+        }
+        // Tables no read holds any more give their pages back first.
+        self.reclaim();
+        let Some(best) = self.pick_compaction(force) else { return Ok(None) };
+        let free = self.extents.free_pages();
+        let needed = self.levels.room_for(best.pages);
+        let pick = if needed <= free {
+            best
+        } else {
+            self.pick_fitting(force, free).ok_or(CompactError::NoSpace { needed, free })?
+        };
+        let v = self.version.clone();
+        let find = |id: u64| v.tables.iter().find(|t| t.id() == id).cloned();
+        let mut inputs = Vec::new();
+        inputs.try_reserve_exact(pick.inputs.len()).map_err(|_| CompactError::OutOfMemory)?;
+        inputs.extend(pick.inputs.iter().filter_map(|&id| find(id)));
+        // Runs: each L0 input alone (newest first), then the level's table, then the output level's tables in key
+        // order. Tables whose cut bounds tie may lie in any order in the version: one whose bounds overlap the
+        // previous one's starts a run of its own (tables of one level never share a key, so their runs' order does
+        // not matter).
+        let upper = inputs.iter().filter(|t| usize::from(t.meta.level) == pick.level).count();
+        let mut runs: Vec<Run> = Vec::new();
+        runs.try_reserve_exact(inputs.len()).map_err(|_| CompactError::OutOfMemory)?;
+        for (i, t) in inputs.iter().enumerate() {
+            let joins = i > upper && !overlaps(&inputs[i - 1].meta, &t.meta);
+            if !joins {
+                runs.push(Run::new(Vec::new()));
+            }
+            let Some(r) = runs.last_mut() else { return Err(CompactError::State) };
+            r.tables.try_reserve(1).map_err(|_| CompactError::OutOfMemory)?;
+            r.tables.push(t.clone());
+        }
+        let entries: u64 = inputs.iter().map(|t| t.meta.entries).sum();
+        let data: u64 = inputs.iter().map(|t| u64::from(t.footer().data_pages)).sum();
+        let avg = (data * PAGE as u64 / entries.max(1)).max(1);
+        let per_output = (self.levels.target_table_pages * PAGE as u64 / avg).saturating_mul(5) / 4 + 16;
+        let min_lsn = inputs.iter().map(|t| t.meta.min_lsn).min().unwrap_or(0);
+        let max_lsn = inputs.iter().map(|t| t.meta.max_lsn).max().unwrap_or(0);
+        let mut cur = Vec::new();
+        cur.try_reserve(256).map_err(|_| CompactError::OutOfMemory)?;
+        self.compacting = true;
+        Ok(Some(Compaction {
+            level: pick.level,
+            out_level: pick.out_level,
+            inputs,
+            runs,
+            version: v,
+            pending: None,
+            cur,
+            out: None,
+            sink: Staging { buf: Vec::new(), first: 0, limit: 0 },
+            sink_extent: 0,
+            outputs: Vec::new(),
+            taken: Vec::new(),
+            min_lsn,
+            max_lsn,
+            remaining: entries,
+            per_output,
+            next: None,
+            gp: 0,
+            gp_pages: 0,
+            gp_seen: false,
+            phase: Phase::Merging,
+            stats: CompactStats::default(),
+        }))
+    }
+}
+
+/// What adding one entry did.
+enum Emitted {
+    Added,
+    /// The current output was finished first (its pages are staged): add the entry again after writing them.
+    Split,
+}
+
+fn flush_err(e: FlushError) -> CompactError {
+    match e {
+        FlushError::Table(e) => CompactError::Table(e),
+        FlushError::OutOfMemory => CompactError::OutOfMemory,
+        _ => CompactError::State,
+    }
+}
+
+impl Compaction {
+    /// The level compacted, and the level its outputs go to.
+    pub fn levels(&self) -> (usize, usize) {
+        (self.level, self.out_level)
+    }
+
+    /// The input tables' ids.
+    pub fn inputs(&self) -> impl Iterator<Item = u64> + '_ {
+        self.inputs.iter().map(|t| t.id())
+    }
+
+    pub fn stats(&self) -> CompactStats {
+        self.stats
+    }
+
+    /// The extents its outputs took so far (allocated, not yet named by the manifest; freed by
+    /// [`abandon`](Self::abandon) before the commit, live tables after it).
+    pub fn extents(&self) -> &[Extent] {
+        &self.taken
+    }
+
+    /// The next thing to do, merging up to `budget` entries (at least one) first.
+    pub fn step(&mut self, engine: &mut Engine, budget: usize) -> Result<CompactStep, CompactError> {
+        let r = self.step_inner(engine, budget.max(1));
+        if r.is_err() {
+            self.phase = Phase::Failed;
+        }
+        r
+    }
+
+    fn step_inner(&mut self, engine: &mut Engine, budget: usize) -> Result<CompactStep, CompactError> {
+        match self.phase {
+            Phase::Merging => self.merge(engine, budget),
+            Phase::Writing | Phase::TableFlush | Phase::Commit => Ok(CompactStep::Io),
+            Phase::Stage => self.stage(engine),
+            Phase::Installed => {
+                self.phase = Phase::Done;
+                let outputs = self.outputs.iter().map(|t| t.id()).collect();
+                let done = CompactDone {
+                    level: self.level,
+                    out_level: self.out_level,
+                    inputs: self.inputs.len(),
+                    outputs,
+                    stats: self.stats,
+                };
+                // Let go of the inputs (the old version holds them too) so their extents can be reclaimed now.
+                self.inputs.clear();
+                self.runs.clear();
+                self.outputs.clear();
+                self.version = engine.version.clone();
+                engine.reclaim();
+                Ok(CompactStep::Done(done))
+            }
+            Phase::Done | Phase::Failed => Err(CompactError::State),
+        }
+    }
+
+    fn merge(&mut self, engine: &mut Engine, budget: usize) -> Result<CompactStep, CompactError> {
+        let mut n = 0;
+        loop {
+            if !self.sink.buf.is_empty() {
+                return Ok(CompactStep::Io);
+            }
+            if self.pending.is_some() {
+                return Err(CompactError::State);
+            }
+            if let Some(r) = self.runs.iter().position(Run::needs_read) {
+                let (lba, blocks) = self.runs[r].read(&self.version, engine.levels.read_pages);
+                self.pending = Some(r);
+                return Ok(CompactStep::Read { lba, blocks });
+            }
+            if n >= budget {
+                return Ok(CompactStep::Yield);
+            }
+            // The smallest key; the newest run (lowest index) wins a tie.
+            let mut w: Option<usize> = None;
+            for r in 0..self.runs.len() {
+                if let Some(k) = self.runs[r].key()
+                    && w.is_none_or(|w| k < self.runs[w].key().unwrap_or_default())
+                {
+                    w = Some(r);
+                }
+            }
+            let Some(w) = w else {
+                // Every input is merged.
+                if self.out.is_some() {
+                    self.finish_output(engine)?;
+                }
+                self.phase = if self.sink.buf.is_empty() { Phase::TableFlush } else { Phase::Writing };
+                if self.outputs.is_empty() {
+                    // Nothing left to write (every entry dropped): the commit only removes.
+                    self.phase = Phase::Stage;
+                    return self.stage(engine);
+                }
+                return Ok(CompactStep::Io);
+            };
+            let Compaction { runs, cur, version, out_level, stats, remaining, .. } = self;
+            cur.clear();
+            let key = runs[w].key().unwrap_or_default();
+            cur.try_reserve(key.len()).map_err(|_| CompactError::OutOfMemory)?;
+            cur.extend_from_slice(key);
+            for (r, run) in runs.iter_mut().enumerate() {
+                if r != w && run.key() == Some(cur.as_slice()) {
+                    run.pos += 1;
+                    stats.shadowed += 1;
+                    *remaining = remaining.saturating_sub(1);
+                }
+            }
+            let Some((_, value)) = runs[w].entry(runs[w].pos) else { return Err(CompactError::State) };
+            if value == Lookup::Deleted && !version.deeper_may_hold(*out_level, cur) {
+                runs[w].pos += 1;
+                stats.tombstones_dropped += 1;
+                *remaining = remaining.saturating_sub(1);
+                n += 1;
+                continue;
+            }
+            match self.emit(engine, w)? {
+                Emitted::Added => {
+                    self.runs[w].pos += 1;
+                    self.remaining = self.remaining.saturating_sub(1);
+                    n += 1;
+                }
+                Emitted::Split => {}
+            }
+        }
+    }
+
+    /// Adds the head of run `w` (its key is `cur`) to the current output, starting one if needed; or finishes the
+    /// current output first when it reached the target size or its extent may not hold the entry.
+    fn emit(&mut self, engine: &mut Engine, w: usize) -> Result<Emitted, CompactError> {
+        let vlen = match self.runs[w].entry(self.runs[w].pos) {
+            Some((_, Lookup::Value(v))) => v.len(),
+            _ => 0,
+        };
+        let klen = self.cur.len();
+        let cfg = engine.levels;
+        let gp_full = self.passed_grandparents(cfg.ratio.saturating_mul(cfg.target_table_pages));
+        if let Some(o) = &self.out
+            && o.builder.entries() > 0
+            && (u64::from(o.builder.pages_written()) >= cfg.target_table_pages
+                || o.builder.entries() >= o.expected
+                || gp_full
+                || !o.fits(klen, vlen))
+        {
+            self.finish_output(engine)?;
+            return Ok(Emitted::Split);
+        }
+        if self.out.is_none() {
+            self.start_output(engine, klen, vlen)?;
+        }
+        let Compaction { runs, out, sink, cur, stats, .. } = self;
+        let Some(o) = out.as_mut() else { return Err(CompactError::State) };
+        let Some((_, value)) = runs[w].entry(runs[w].pos) else { return Err(CompactError::State) };
+        let first = o.builder.entries() == 0;
+        match o.builder.add(sink, cur, value) {
+            Ok(()) => {}
+            Err(BuildError::OutOfMemory) => return Err(CompactError::OutOfMemory),
+            // `fits` checked the extent holds it: anything else is a bug.
+            Err(_) => return Err(CompactError::State),
+        }
+        if first {
+            set_bound(&mut o.smallest, cur);
+        }
+        o.max_key = o.max_key.max(klen);
+        let pages = entry_pages(klen, vlen);
+        o.open_block = if pages > 1 { pages } else { sstable::MAX_SMALL_PAGES as u64 };
+        stats.entries_written += 1;
+        Ok(Emitted::Added)
+    }
+
+    /// Moves past the grandparents wholly below the key being merged (`cur`) and adds their pages; true (and the
+    /// count restarts) once the current output would overlap more than `limit` pages of them, so a later compaction
+    /// of one output table into the level below reads at most about `limit` pages there plus the two tables at its
+    /// ends (called once per key: a split adds the same key again and passes nothing more).
+    fn passed_grandparents(&mut self, limit: u64) -> bool {
+        let gp = self.version.level(self.out_level + 1);
+        while let Some(t) = gp.get(self.gp)
+            && t.meta.largest.as_bound().is_below(&self.cur)
+        {
+            if self.gp_seen {
+                self.gp_pages += t.meta.extent.pages;
+            }
+            self.gp += 1;
+        }
+        self.gp_seen = true;
+        if self.gp_pages > limit {
+            self.gp_pages = 0;
+            return true;
+        }
+        false
+    }
+
+    /// A new output for an entry of `klen` and `vlen` bytes: an id, a builder, an extent sized for the target table
+    /// (or for this entry if larger).
+    fn start_output(&mut self, engine: &mut Engine, klen: usize, vlen: usize) -> Result<(), CompactError> {
+        let id = engine.next_id.max(engine.manifest.state().next_table_id);
+        let c = engine.cfg;
+        let bits = c.bits_per_key;
+        let full = self.per_output.min(self.remaining.max(1));
+        let entry = entry_pages(klen, vlen);
+        let data = engine.levels.target_table_pages.max(entry) + 2 * sstable::MAX_SMALL_PAGES as u64;
+        let want = data + index_pages(data, klen.max(64)) + filter_pages(full, bits) + 1;
+        // The least that holds this entry alone: its block (and an open one), an index, a one-page filter, a footer.
+        let alone = |expected: u64| {
+            let data = entry + sstable::MAX_SMALL_PAGES as u64;
+            data + index_pages(data, klen) + filter_pages(expected, bits) + 1
+        };
+        let mut smallest = OwnedBound::default();
+        smallest.key.try_reserve_exact(crate::MAX_BOUND).map_err(|_| CompactError::OutOfMemory)?;
+        self.taken.try_reserve(1).map_err(|_| CompactError::OutOfMemory)?;
+        self.outputs.try_reserve(1).map_err(|_| CompactError::OutOfMemory)?;
+        // The target's extent; with the free space in smaller runs, the largest run (the output then ends sooner,
+        // its filter sized to match).
+        let (extent, expected) = match engine.extents.alloc(want) {
+            Some(e) => (e, full),
+            None => {
+                let largest = engine.extents.largest_free();
+                if largest < alone(1) {
+                    return Err(CompactError::NoSpace { needed: alone(1), free: largest });
+                }
+                let mut expected = (full.saturating_mul(largest) / want).max(1);
+                if alone(expected) > largest {
+                    expected = 1;
+                }
+                (engine.extents.alloc(largest).ok_or(CompactError::State)?, expected)
+            }
+        };
+        let opts = Options {
+            table_id: id,
+            hash_seed: c.hash_seed,
+            expected_keys: expected,
+            bits_per_key: bits,
+            restart_interval: c.restart_interval,
+            crc: c.crc,
+        };
+        let builder = match Builder::new(opts) {
+            Ok(b) => b,
+            Err(_) => {
+                let _ = engine.extents.free(extent);
+                return Err(CompactError::OutOfMemory);
+            }
+        };
+        self.taken.push(extent);
+        // Grandparents passed before this output's first key do not overlap it.
+        self.gp_pages = 0;
+        engine.next_id = id + 1;
+        self.sink = Staging { buf: core::mem::take(&mut self.sink.buf), first: 0, limit: extent.pages };
+        self.sink_extent = extent.page;
+        let filter_pages = filter_pages(expected, bits);
+        self.out = Some(Output { id, extent, builder, smallest, max_key: 0, open_block: 0, filter_pages, expected });
+        Ok(())
+    }
+
+    /// Finishes the current output: stages its last pages, opens it, gives its extent's tail back.
+    fn finish_output(&mut self, engine: &mut Engine) -> Result<(), CompactError> {
+        let Some(mut o) = self.out.take() else { return Err(CompactError::State) };
+        let footer: Footer = match o.builder.finish(&mut self.sink, self.min_lsn, self.max_lsn) {
+            Ok(f) => f,
+            Err(BuildError::Sink(SinkError::OutOfMemory) | BuildError::OutOfMemory) => {
+                return Err(CompactError::OutOfMemory);
+            }
+            Err(_) => return Err(CompactError::State),
+        };
+        let level = self.out_level as u8;
+        let table =
+            open_staged(engine, &self.sink, &footer, o.id, level, o.extent.page, &o.smallest).map_err(flush_err)?;
+        let pages = u64::from(footer.total_pages);
+        let kept = engine.extents.shrink(o.extent, pages).map_err(|_| CompactError::State)?;
+        if let Some(t) = self.taken.iter_mut().find(|e| e.page == kept.page) {
+            *t = kept;
+        }
+        self.sink.limit = pages;
+        self.stats.pages_written += pages;
+        self.outputs.push(Rc::new(table));
+        Ok(())
+    }
+
+    /// Stages the combined commit (yields while another commit is staged).
+    fn stage(&mut self, engine: &mut Engine) -> Result<CompactStep, CompactError> {
+        if engine.manifest.is_busy() {
+            return Ok(CompactStep::Yield);
+        }
+        let live = &engine.version;
+        if !self.inputs.iter().all(|i| live.tables.iter().any(|t| Rc::ptr_eq(t, i))) {
+            return Err(CompactError::Stale);
+        }
+        let mut edits = Vec::new();
+        edits.try_reserve_exact(1 + self.outputs.len() + self.inputs.len()).map_err(|_| CompactError::OutOfMemory)?;
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(self.inputs.len()).map_err(|_| CompactError::OutOfMemory)?;
+        ids.extend(self.inputs.iter().map(|t| t.id()));
+        if let Some(max) = self.outputs.iter().map(|t| t.id()).max() {
+            edits.push(Edit::NextTableId((max + 1).max(engine.manifest.state().next_table_id)));
+        }
+        edits.extend(self.outputs.iter().map(|t| Edit::AddTable(t.meta().as_edit())));
+        edits.extend(ids.iter().map(|&id| Edit::RemoveTable(id)));
+        let next = live.replace(&ids, &self.outputs).ok_or(CompactError::OutOfMemory)?;
+        match engine.stage(&edits) {
+            Ok(()) => {
+                self.next = Some(next);
+                self.phase = Phase::Commit;
+                Ok(CompactStep::Io)
+            }
+            Err(CommitError::Busy) => Ok(CompactStep::Yield),
+            Err(e) => Err(CompactError::Commit(e)),
+        }
+    }
+
+    /// The pending I/O ([`CompactStep::Io`]), `None` if there is none.
+    pub fn io<'a>(&'a self, engine: &'a Engine) -> Option<Io<'a>> {
+        if !self.sink.buf.is_empty() {
+            let l = &engine.cfg.layout;
+            let page = self.sink_extent + self.sink.first;
+            return Some(Io::Write { lba: l.tables.start + page * l.blocks_per_page(), bytes: &self.sink.buf });
+        }
+        match self.phase {
+            Phase::TableFlush => Some(Io::Flush),
+            Phase::Commit => engine.manifest.io(),
+            _ => None,
+        }
+    }
+
+    /// The I/O [`io`](Self::io) gave is done.
+    pub fn io_done(&mut self, engine: &mut Engine) -> Result<(), CompactError> {
+        if !self.sink.buf.is_empty() {
+            self.sink.first += (self.sink.buf.len() / PAGE) as u64;
+            self.sink.buf.clear();
+            if self.phase == Phase::Writing {
+                self.sink.buf.shrink_to_fit();
+                self.phase = Phase::TableFlush;
+            }
+            return Ok(());
+        }
+        match self.phase {
+            Phase::TableFlush => {
+                self.phase = Phase::Stage;
+                Ok(())
+            }
+            Phase::Commit => {
+                if engine.manifest.io_done() {
+                    self.install(engine);
+                }
+                Ok(())
+            }
+            _ => {
+                self.phase = Phase::Failed;
+                Err(CompactError::State)
+            }
+        }
+    }
+
+    /// The commit is durable: the outputs replace the inputs.
+    fn install(&mut self, engine: &mut Engine) {
+        if let Some(v) = self.next.take() {
+            engine.version = Rc::new(v);
+        }
+        let mut ids: Vec<u64> = Vec::new();
+        if ids.try_reserve_exact(self.inputs.len()).is_ok() {
+            ids.extend(self.inputs.iter().map(|t| t.id()));
+            engine.cache.invalidate(&ids);
+        } else {
+            engine.cache.clear();
+        }
+        // Reserved per input: `reclaim` keeps them until no read holds them.
+        if engine.reclaim.try_reserve(self.inputs.len()).is_ok() {
+            engine.reclaim.extend(self.inputs.iter().cloned());
+        }
+        if self.level >= 1 {
+            let last = self.inputs.iter().rfind(|t| usize::from(t.meta.level) == self.level);
+            let ptrs = &mut engine.compact_ptr;
+            if ptrs.is_empty() && ptrs.try_reserve_exact(crate::LEVELS).is_ok() {
+                ptrs.resize_with(crate::LEVELS, || None);
+            }
+            if let (Some(t), Some(ptr)) = (last, ptrs.get_mut(self.level)) {
+                // No memory for the copy: the level starts over at its first table.
+                *ptr = crate::TableMeta::from_edit(&t.meta.as_edit());
+            }
+        }
+        self.taken.clear();
+        engine.compacting = false;
+        self.phase = Phase::Installed;
+    }
+
+    /// The read [`CompactStep::Read`] asked for.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<(), CompactError> {
+        let Some(r) = self.pending.take() else { return Err(CompactError::State) };
+        let Compaction { runs, version, stats, .. } = self;
+        let res = runs[r].feed(version, bytes, stats);
+        if res.is_err() {
+            self.phase = Phase::Failed;
+        }
+        res
+    }
+
+    /// Gives up. Before the commit is staged every output extent goes back (the manifest never named them). Once
+    /// staged, its writes may have reached the disk: the engine refuses further commits until a restart recovers
+    /// the manifest, and the extents stay in use.
+    pub fn abandon(mut self, engine: &mut Engine) {
+        match self.phase {
+            Phase::Done | Phase::Installed => {}
+            Phase::Commit => {
+                engine.manifest.fail();
+                engine.compacting = false;
+            }
+            _ => {
+                for e in self.taken.drain(..) {
+                    let _ = engine.extents.free(e);
+                }
+                engine.compacting = false;
+            }
+        }
+        self.phase = Phase::Done;
+    }
+}
+
+impl Drop for Compaction {
+    fn drop(&mut self) {
+        debug_assert!(
+            matches!(self.phase, Phase::Done | Phase::Installed),
+            "a Compaction dropped without `abandon` or its end ({:?})",
+            self.phase
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_estimates_cover_sstable() {
+        // The filter of `sstable` for these keys takes at most what `filter_pages` says.
+        for keys in [1u64, 10, 100, 5000, 100_000] {
+            let b = sstable::Builder::new(Options::new(1, keys, sstable::Crc32c::SOFTWARE)).unwrap();
+            let mut sink = Vec::new();
+            let mut b = b;
+            b.add(&mut sink, b"k", Lookup::Value(b"v")).unwrap();
+            let f = b.finish(&mut sink, 0, 0).unwrap();
+            assert_eq!(u64::from(f.filter.pages), filter_pages(keys, sstable::DEFAULT_BITS_PER_KEY), "{keys}");
+        }
+        assert_eq!(entry_pages(10, 4100), 2);
+        assert_eq!(entry_pages(10, 4000), 1);
+        assert_eq!(entry_pages(10, 10), 1);
+        assert!(index_pages(0, 0) >= 1);
+    }
+}

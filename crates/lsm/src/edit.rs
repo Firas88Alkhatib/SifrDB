@@ -7,7 +7,7 @@ use wal::Position;
 /// Longest key a table bound keeps; a longer smallest or largest key is cut to this many bytes ([`Bound`]).
 pub const MAX_BOUND: usize = 256;
 
-/// Highest level a table may have (L0 for flushes; compaction, roadmap 7.4, uses the others).
+/// Highest level a table may have: L0 for flushes, compaction's outputs in `1..=MAX_LEVEL` (the bottom level).
 pub const MAX_LEVEL: u8 = 6;
 
 /// Fewest pages of a table (a data block, the index, the filter, the footer).
@@ -691,6 +691,17 @@ mod tests {
         let cut_low =
             TableMeta::from_edit(&TableEdit { smallest: Bound::of(&long), largest: Bound::of(&long), ..ok }).unwrap();
         assert!(cut_low.may_hold(&long[..256]) && !cut_low.may_hold(&long[..255]));
+    }
+
+    /// Every level a compaction writes round-trips; one past the bottom is refused.
+    #[test]
+    fn levels_decode() {
+        for level in 0..=MAX_LEVEL {
+            let e = Edit::AddTable(TableEdit { level, ..table(Bound::of(b"a"), Bound::of(b"z")) });
+            assert_eq!(decode(&enc(&e)), Ok(e));
+        }
+        let e = Edit::AddTable(TableEdit { level: MAX_LEVEL + 1, ..table(Bound::of(b"a"), Bound::of(b"z")) });
+        assert_eq!(decode(&enc(&e)), Err(DecodeError::Field("level")));
     }
 
     #[test]

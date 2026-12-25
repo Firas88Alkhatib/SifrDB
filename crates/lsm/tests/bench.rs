@@ -1,7 +1,8 @@
 //! Micro-benchmarks, logged and not asserted: `cargo test -p lsm --release --test bench -- --ignored --nocapture`.
 //! Flush throughput (entries to pages handed out, the writes themselves discarded), the step sort's cost per key
 //! over a frozen store's random order, and `Get` per table with the pages in memory (a key in the oldest of N
-//! overlapping tables: N - 1 filter probes, then one block decode); and recovery of a full 64 MiB manifest.
+//! overlapping tables: N - 1 filter probes, then one block decode); recovery of a full 64 MiB manifest; compaction
+//! throughput, `Get` with the block cache cold and warm, and a cache hit against a block decode.
 
 mod common;
 
@@ -9,7 +10,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use common::*;
-use lsm::{Checkpoint, Engine, FlushPlan, GetStep, Io, Lookup, StepSort};
+use lsm::{BlockCache, CachedStep, Checkpoint, CompactStep, Engine, FlushPlan, GetStep, Io, Lookup, StepSort};
 use wal::{Crc32c, Position};
 
 fn crc() -> (&'static str, Crc32c) {
@@ -246,4 +247,155 @@ fn recovery_of_a_full_manifest() {
         avg(&commit_us[..100]),
         avg(&commit_us[commit_us.len() - 100..])
     );
+}
+
+/// Compaction of 4 overlapping L0 tables (keys interleaved: key `i` in table `i % 4`, no overwrites, so the merge
+/// alternates between all four runs on every entry) into the bottom level, pages in memory: MB/s of input entries. Then `Get` of random
+/// keys from the result without a cache (a 4 KiB copy and a block decode with its CRC per read) and with a warm block
+/// cache (a hit: no copy, no CRC); and a cache hit (lookup, trailer parse, search) against a block decode and search
+/// of the same block.
+#[test]
+#[ignore = "benchmark"]
+fn compaction_and_block_cache() {
+    let (name, crc) = crc();
+    eprintln!("CRC: {name}");
+    let mut cfg = config(layout(8, 64, 1 << 16));
+    cfg.crc = crc;
+    cfg.restart_interval = 16;
+    let mut disk = FlatDisk(vec![0u8; disk_bytes(&cfg.layout)]);
+    let mut e = Engine::format(cfg).unwrap();
+    let per = 250_000u64;
+    let vlen = 64;
+    for t in 0..4u64 {
+        // Table t: keys t, t + 4, t + 8, ...
+        let write = |io: Io<'_>, disk: &mut FlatDisk| {
+            if let Io::Write { lba, bytes } = io {
+                let at = lba as usize * BLOCK;
+                disk.0[at..at + bytes.len()].copy_from_slice(bytes);
+            }
+        };
+        flush(&mut e, per, |i| bkey(i * 4 + t), vlen, 10 + t, |io| write(io, &mut disk));
+    }
+    let input_bytes = 4.0 * per as f64 * (16 + vlen) as f64;
+    let t0 = Instant::now();
+    let mut c = e.begin_compaction(false).unwrap().expect("L0 at its trigger");
+    let mut buf = Vec::new();
+    let (mut reads, mut writes) = (0u64, 0u64);
+    let done = loop {
+        match c.step(&mut e, 4096).unwrap() {
+            CompactStep::Read { lba, blocks } => {
+                buf.resize(blocks as usize * BLOCK, 0);
+                lsm::ReadDisk::read(&mut disk, lba, &mut buf).unwrap();
+                c.feed(&buf).unwrap();
+                reads += 1;
+            }
+            CompactStep::Io => {
+                if let Some(Io::Write { lba, bytes }) = c.io(&e) {
+                    let at = lba as usize * BLOCK;
+                    disk.0[at..at + bytes.len()].copy_from_slice(bytes);
+                    writes += 1;
+                }
+                c.io_done(&mut e).unwrap();
+            }
+            CompactStep::Yield => {}
+            CompactStep::Done(d) => break d,
+        }
+    };
+    let s = t0.elapsed().as_secs_f64();
+    eprintln!(
+        "compaction of 4 x {per} entries (16 + {vlen} B) into {} tables of level {}: {:.0} ms, {:.0} MB/s of input \
+         entries, {reads} reads, {writes} writes ({} pages)",
+        done.outputs.len(),
+        done.out_level,
+        s * 1e3,
+        input_bytes / s / 1e6,
+        done.stats.pages_written
+    );
+
+    // Get: random keys of the compacted range.
+    let n = 200_000u64;
+    let probes: Vec<[u8; 16]> = order(4 * per).into_iter().take(n as usize).map(bkey).collect();
+    let get = |e: &Engine, disk: &mut FlatDisk, cached: bool| -> f64 {
+        let mut buf = vec![0u8; 4096];
+        let t = Instant::now();
+        let mut found = 0;
+        for k in &probes {
+            let mut g = e.get(k);
+            if cached {
+                match g.step_cached(e.cache()).unwrap() {
+                    CachedStep::Found(_) => found += 1,
+                    other => panic!("a miss in a warm cache: {other:?}"),
+                }
+                continue;
+            }
+            loop {
+                match g.step() {
+                    GetStep::Absent => break,
+                    GetStep::Read { lba, blocks } => {
+                        buf.resize(blocks as usize * BLOCK, 0);
+                        lsm::ReadDisk::read(disk, lba, &mut buf).unwrap();
+                        if g.feed(&buf).unwrap().is_some() {
+                            found += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(found, n);
+        t.elapsed().as_secs_f64() * 1e9 / n as f64
+    };
+    let cold = get(&e, &mut disk, false);
+    // Warm: every block of the result in the cache.
+    e.set_cache(BlockCache::new(256 << 20, None).unwrap());
+    let v = e.version();
+    let mut blocks = 0;
+    for t in 0..v.tables().len() {
+        for b in 0..v.blocks(t) {
+            let (lba, nb) = v.block_read(t, b).unwrap();
+            let mut bytes = vec![0u8; nb as usize * BLOCK];
+            lsm::ReadDisk::read(&mut disk, lba, &mut bytes).unwrap();
+            let page = ((lba - cfg.layout.tables.start) / 8 - v.tables()[t].extent().page) as u32;
+            assert!(e.cache_mut().insert(v.tables()[t].id(), page, &bytes));
+            blocks += 1;
+        }
+    }
+    drop(v);
+    let warm = get(&e, &mut disk, true);
+    eprintln!(
+        "get of a random key, {} tables in level {}: cold (4 KiB copy, decode with CRC) {cold:.0} ns, warm cache \
+         ({blocks} blocks, {} KiB charged) {warm:.0} ns",
+        e.version().tables().len(),
+        done.out_level,
+        e.cache().used() >> 10
+    );
+
+    // One block: a cache hit (lookup, trailer parse, search) against a decode with its CRC and the same search.
+    let v = e.version();
+    let (lba, nb) = v.block_read(0, 3).unwrap();
+    let mut bytes = vec![0u8; nb as usize * BLOCK];
+    lsm::ReadDisk::read(&mut disk, lba, &mut bytes).unwrap();
+    let id = v.tables()[0].id();
+    let page = ((lba - cfg.layout.tables.start) / 8 - v.tables()[0].extent().page) as u32;
+    let handle = sstable::BlockHandle { page, pages: (nb / 8) as u32 };
+    let key = {
+        let mut k = Vec::new();
+        v.for_each_entry(0, 3, &bytes, |key, _| k = key.to_vec()).unwrap();
+        k
+    };
+    let rounds = 1_000_000;
+    let t = Instant::now();
+    for _ in 0..rounds {
+        let b = e.cache().get(black_box(id), black_box(page)).unwrap();
+        let blk = sstable::Block::parse(b).unwrap();
+        black_box(blk.get(black_box(&key)).unwrap());
+    }
+    let hit = t.elapsed().as_secs_f64() * 1e9 / rounds as f64;
+    let t = Instant::now();
+    for _ in 0..rounds / 10 {
+        let blk = sstable::Block::decode(crc, black_box(id), handle, black_box(&bytes)).unwrap();
+        black_box(blk.get(black_box(&key)).unwrap());
+    }
+    let decode = t.elapsed().as_secs_f64() * 1e9 / (rounds / 10) as f64;
+    eprintln!("one block: cache hit and search {hit:.0} ns, decode with CRC and search {decode:.0} ns");
 }

@@ -6,8 +6,9 @@
 use std::collections::BTreeMap;
 
 use lsm::{
-    Checkpoint, Config, Engine, FlushDone, FlushPlan, Found, GetStep, Io, Lookup, ReadDisk, RecoverError, Resolved,
-    StepSort,
+    BlockCache, CachedStep, Checkpoint, CommitError, CompactDone, CompactError, CompactStep, Compaction, Config,
+    Engine, Flush, FlushDone, FlushError, FlushPlan, Found, Get, GetStep, Io, LevelConfig, Lookup, ReadDisk,
+    RecoverError, Resolved, StepSort,
 };
 use wal::{
     AppendError, Crc32c, Resume, SealError, Writer,
@@ -143,8 +144,10 @@ impl SimDisk {
         if self.dead {
             return Err(Dead);
         }
-        self.durable.copy_from_slice(&self.view);
-        self.cache.clear();
+        // The cached writes, in order, are exactly what the view has over the durable image.
+        for (at, bytes) in self.cache.drain(..) {
+            self.durable[at..at + bytes.len()].copy_from_slice(&bytes);
+        }
         self.flushes += 1;
         Ok(())
     }
@@ -284,6 +287,10 @@ pub fn apply(base: Option<Vec<u8>>, op: Op<'_>) -> Option<Vec<u8>> {
     }
 }
 
+/// One entry of a table: its table's index in the version, its level, the key, the value or `None` for a
+/// tombstone.
+pub type TableEntry = (usize, u8, Vec<u8>, Option<Vec<u8>>);
+
 /// The memtable: key to value or tombstone.
 pub type Mem = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
@@ -294,6 +301,85 @@ pub struct Counts {
     pub needs_flush: u64,
     pub wraps: u64,
     pub tables: u64,
+    pub compactions: u64,
+    /// Compactions into each level.
+    pub into: [u64; lsm::LEVELS],
+    pub restarts: u64,
+    /// Flushes refused `NoSpace` that a forced compaction made room for.
+    pub forced: u64,
+    /// Flush commits refused `CommitError::Full` that a forced compaction made room for.
+    pub manifest_full: u64,
+    /// Flush commits refused `CommitError::Busy` (a running compaction's commit staged).
+    pub commit_busy: u64,
+    /// Running compactions a removal made stale.
+    pub stale: u64,
+    /// Compactions refused `NoSpace` and skipped (not forced, or `allow_full`).
+    pub no_room: u64,
+    /// Compactions that took a cheaper pick than the picker's (it did not fit).
+    pub fallbacks: u64,
+}
+
+/// How a test database runs its engine.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Opts {
+    /// Replaces the engine's level config (`None`: `LevelConfig::for_area`, with the headroom on if `compact`).
+    pub levels: Option<LevelConfig>,
+    /// Compact after every flush until the picker has nothing to do.
+    pub compact: bool,
+    /// Block cache budget in bytes (0: none); reads go through it.
+    pub cache: usize,
+    /// Entries a compaction merges per step.
+    pub budget: usize,
+    /// A flush with no room even after a forced compaction sets [`Db::full`] and fails (`Err(Dead)`, nothing
+    /// changed) instead of panicking, and a forced compaction refused `NoSpace` is skipped (else a panic).
+    pub allow_full: bool,
+    /// With `compact`: no compaction after each flush; the caller advances one ([`Db::step_running`]) between
+    /// other ops, and flushes stall at `l0_stop` until compactions caught up.
+    pub interleave: bool,
+}
+
+impl Opts {
+    /// Compaction after every flush, the engine's level config.
+    pub fn compacting() -> Opts {
+        Opts { compact: true, budget: 64, ..Opts::default() }
+    }
+
+    /// Compaction with tiny tables and levels (ratio 2), so a few hundred KiB of data fill several levels, and
+    /// small reads (several per table).
+    pub fn tiny() -> Opts {
+        let levels = LevelConfig {
+            target_table_pages: 6,
+            base_level_pages: 12,
+            ratio: 2,
+            l0_trigger: 2,
+            l0_stop: 6,
+            read_pages: 3,
+            headroom: true,
+        };
+        Opts { levels: Some(levels), compact: true, budget: 16, ..Opts::default() }
+    }
+
+    /// No compaction and no headroom: flushes pile up in L0 (the 7.3a tests).
+    pub fn l0_only(cfg: &Config) -> Opts {
+        let levels = LevelConfig { headroom: false, ..LevelConfig::for_area(cfg.layout.table_pages()) };
+        Opts { levels: Some(levels), ..Opts::default() }
+    }
+}
+
+/// Where [`Db::drive`] left a compaction.
+#[derive(Debug)]
+pub enum Progress {
+    Running,
+    Done(CompactDone),
+    /// A removal took one of its inputs: abandon it.
+    Stale,
+}
+
+/// A read of the tables left open across ops ([`Db::open_get`]).
+pub struct OpenGet {
+    pub key: &'static [u8],
+    pub want: Option<Option<Vec<u8>>>,
+    pub get: Get<'static>,
 }
 
 /// The database: engine, log writer, memtable, over a [`SimDisk`].
@@ -313,6 +399,21 @@ pub struct Db {
     /// The last `write_batch`'s ops appended so far, and the counts at which it sealed a batch.
     pub appended: usize,
     pub sealed: Vec<usize>,
+    pub opts: Opts,
+    /// A flush found no room (only with [`Opts::allow_full`]).
+    pub full: bool,
+    /// The compaction running across ops ([`Opts::interleave`]).
+    pub running: Option<Compaction>,
+    /// Reads left open across ops.
+    pub gets: Vec<OpenGet>,
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        if let Some(c) = self.running.take() {
+            c.abandon(&mut self.engine);
+        }
+    }
 }
 
 fn wal_writer(cfg: &Config, resume: Resume) -> Writer<Vec<u8>> {
@@ -324,6 +425,43 @@ fn wal_writer(cfg: &Config, resume: Resume) -> Writer<Vec<u8>> {
 impl Db {
     /// A freshly formatted disk.
     pub fn format(cfg: Config) -> Db {
+        Self::format_with(cfg, Opts::default())
+    }
+
+    /// Recovers the database from `disk`.
+    pub fn recover(cfg: Config, disk: SimDisk) -> Result<Db, RecoverError<Dead>> {
+        Self::recover_with(cfg, disk, Opts::default())
+    }
+
+    fn apply(&mut self, opts: Opts) {
+        self.opts = opts;
+        if let Some(l) = opts.levels {
+            self.engine.set_level_config(l);
+        } else if opts.compact {
+            // The area's sizes with the headroom on (the engine's default leaves it off until the kernel compacts).
+            let l = LevelConfig { headroom: true, ..*self.engine.level_config() };
+            self.engine.set_level_config(l);
+        }
+        if opts.cache > 0 {
+            self.engine.set_cache(BlockCache::new(opts.cache, None).unwrap());
+        }
+    }
+
+    /// A freshly formatted disk, run as `opts` says.
+    pub fn format_with(cfg: Config, opts: Opts) -> Db {
+        let mut db = Self::format_raw(cfg);
+        db.apply(opts);
+        db
+    }
+
+    /// Recovers the database from `disk`, run as `opts` says.
+    pub fn recover_with(cfg: Config, disk: SimDisk, opts: Opts) -> Result<Db, RecoverError<Dead>> {
+        let mut db = Self::recover_raw(cfg, disk)?;
+        db.apply(opts);
+        Ok(db)
+    }
+
+    fn format_raw(cfg: Config) -> Db {
         let disk = SimDisk::new(disk_bytes(&cfg.layout));
         Db {
             disk,
@@ -337,11 +475,14 @@ impl Db {
             skipped: 0,
             appended: 0,
             sealed: Vec::new(),
+            opts: Opts::default(),
+            full: false,
+            running: None,
+            gets: Vec::new(),
         }
     }
 
-    /// Recovers the database from `disk`.
-    pub fn recover(cfg: Config, mut disk: SimDisk) -> Result<Db, RecoverError<Dead>> {
+    fn recover_raw(cfg: Config, mut disk: SimDisk) -> Result<Db, RecoverError<Dead>> {
         let mut mem = Mem::new();
         let mut mem_min = 0;
         let r = lsm::recover(cfg, WAL_BATCH, &mut disk)?;
@@ -377,6 +518,10 @@ impl Db {
             skipped: rep.skipped,
             appended: 0,
             sealed: Vec::new(),
+            opts: Opts::default(),
+            full: false,
+            running: None,
+            gets: Vec::new(),
         })
     }
 
@@ -502,11 +647,74 @@ impl Db {
         plan: FlushPlan,
         entries: &[(&Vec<u8>, &Option<Vec<u8>>)],
     ) -> Result<FlushDone, Dead> {
-        let mut f = self.engine.begin_flush(plan).expect("begin_flush");
-        let r = (|| {
+        loop {
+            let mut f = match self.engine.begin_flush(plan) {
+                Ok(f) => f,
+                Err(FlushError::NoSpace { .. }) => {
+                    self.make_room()?;
+                    continue;
+                }
+                Err(e) => panic!("begin_flush: {e:?} ({:?})", self.engine.level_sizes()),
+            };
+            match self.build(&mut f, entries) {
+                Ok(Some(done)) => {
+                    self.wal.release(done.checkpoint.position).unwrap();
+                    self.counts.flushes += 1;
+                    self.counts.tables += u64::from(done.table.is_some());
+                    if self.opts.compact && !self.opts.interleave {
+                        self.compact_all()?;
+                    } else if self.opts.compact
+                        && self.engine.version().level(0).len() >= self.engine.level_config().l0_stop
+                    {
+                        // The stall the kernel applies at `l0_stop`: compactions catch up before the next flush.
+                        self.finish_running()?;
+                        self.compact_all()?;
+                    }
+                    return Ok(done);
+                }
+                Ok(None) => {
+                    // A restart found no larger extent: room first, then the flush again.
+                    f.abandon(&mut self.engine);
+                    self.make_room()?;
+                }
+                Err(e) => {
+                    f.abandon(&mut self.engine);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// A flush found no room: a forced compaction makes some (`Err(Dead)` with [`Db::full`] set when none can and
+    /// [`Opts::allow_full`]; a panic otherwise).
+    fn make_room(&mut self) -> Result<(), Dead> {
+        if self.opts.compact && self.compact(true)?.is_some() {
+            self.counts.forced += 1;
+            return Ok(());
+        }
+        if self.opts.allow_full {
+            self.full = true;
+            return Err(Dead);
+        }
+        panic!("no room for a flush and nothing to compact: {:?}", self.engine.level_sizes());
+    }
+
+    /// Adds the entries (again from the first after a restart into a larger extent), writes the table and commits
+    /// it. `Ok(None)`: a restart found no room.
+    fn build(&mut self, f: &mut Flush, entries: &[(&Vec<u8>, &Option<Vec<u8>>)]) -> Result<Option<FlushDone>, Dead> {
+        'build: loop {
             for (k, v) in entries {
                 let value = v.as_deref().map_or(Lookup::Deleted, Lookup::Value);
-                f.add(k, value).expect("add");
+                match f.add(k, value) {
+                    Ok(()) => {}
+                    Err(FlushError::Outgrown) => {
+                        if !self.restart(f) {
+                            return Ok(None);
+                        }
+                        continue 'build;
+                    }
+                    Err(e) => panic!("add: {e:?}"),
+                }
                 while let Some(io) = f.io(&self.engine) {
                     match io {
                         Io::Write { lba, bytes } => self.disk.write(lba, bytes)?,
@@ -515,34 +723,171 @@ impl Db {
                     assert_eq!(f.io_done(&mut self.engine).unwrap(), None);
                 }
             }
-            f.finish(&mut self.engine).expect("finish");
-            loop {
-                match f.io(&self.engine).expect("an I/O before the end") {
-                    Io::Write { lba, bytes } => self.disk.write(lba, bytes)?,
-                    Io::Flush => self.disk.flush()?,
+            match f.finish(&mut self.engine) {
+                Ok(()) => break,
+                Err(FlushError::Outgrown) => {
+                    if !self.restart(f) {
+                        return Ok(None);
+                    }
                 }
-                if let Some(done) = f.io_done(&mut self.engine).expect("io_done") {
-                    return Ok(done);
+                Err(e) => panic!("finish: {e:?}"),
+            }
+        }
+        loop {
+            match f.io(&self.engine) {
+                Some(Io::Write { lba, bytes }) => self.disk.write(lba, bytes)?,
+                Some(Io::Flush) => self.disk.flush()?,
+                // Waiting for the manifest (`Busy`, `Full`): `io_done` retries the commit.
+                None => {}
+            }
+            match f.io_done(&mut self.engine) {
+                Ok(Some(done)) => return Ok(Some(done)),
+                Ok(None) => {}
+                // A compaction's commit is staged: it finishes first.
+                Err(FlushError::Commit(CommitError::Busy)) => {
+                    self.counts.commit_busy += 1;
+                    assert!(self.running.is_some(), "manifest busy without a compaction");
+                    self.finish_running()?;
                 }
-            }
-        })();
-        match r {
-            Ok(done) => {
-                self.wal.release(done.checkpoint.position).unwrap();
-                self.counts.flushes += 1;
-                self.counts.tables += u64::from(done.table.is_some());
-                Ok(done)
-            }
-            Err(e) => {
-                f.abandon(&mut self.engine);
-                Err(e)
+                // The manifest cannot take the table: a compaction removes some first.
+                Err(FlushError::Commit(CommitError::Full)) if self.opts.compact => {
+                    self.counts.manifest_full += 1;
+                    assert!(self.compact(true)?.is_some(), "manifest full and nothing to compact");
+                }
+                Err(e) => panic!("io_done: {e:?}"),
             }
         }
     }
 
-    /// Removes the tables `ids` from the manifest (and so their data).
+    /// Moves an outgrown flush to a larger extent; false if there is none.
+    fn restart(&mut self, f: &mut Flush) -> bool {
+        match f.restart(&mut self.engine) {
+            Ok(()) => {
+                self.counts.restarts += 1;
+                true
+            }
+            Err(FlushError::NoSpace { .. }) => false,
+            Err(e) => panic!("restart: {e:?}"),
+        }
+    }
+
+    /// Drives `c` for up to `steps` steps (`None`: to its end).
+    fn drive(&mut self, c: &mut Compaction, steps: Option<usize>) -> Result<Progress, Dead> {
+        let budget = self.opts.budget.max(1);
+        let mut buf = Vec::new();
+        let mut n = 0;
+        while steps.is_none_or(|s| n < s) {
+            n += 1;
+            match c.step(&mut self.engine, budget) {
+                Ok(CompactStep::Read { lba, blocks }) => {
+                    buf.resize(blocks as usize * BLOCK, 0);
+                    self.disk.read(lba, &mut buf)?;
+                    c.feed(&buf).expect("feed");
+                }
+                Ok(CompactStep::Io) => {
+                    match c.io(&self.engine).expect("an I/O") {
+                        Io::Write { lba, bytes } => self.disk.write(lba, bytes)?,
+                        Io::Flush => self.disk.flush()?,
+                    }
+                    c.io_done(&mut self.engine).expect("io_done");
+                }
+                Ok(CompactStep::Yield) => {}
+                Ok(CompactStep::Done(d)) => {
+                    self.counts.compactions += 1;
+                    self.counts.into[d.out_level] += 1;
+                    return Ok(Progress::Done(d));
+                }
+                // A removal took an input meanwhile.
+                Err(CompactError::Stale) => return Ok(Progress::Stale),
+                Err(e) => panic!("compaction step: {e:?}"),
+            }
+        }
+        Ok(Progress::Running)
+    }
+
+    /// Starts a compaction (`None`: nothing to do). No room: `None` (counted in `no_room`) unless `force` (a flush
+    /// needs room: the headroom must keep a compaction possible), then a panic without [`Opts::allow_full`].
+    fn begin(&mut self, force: bool) -> Option<Compaction> {
+        let best = self.engine.pick_compaction(force);
+        match self.engine.begin_compaction(force) {
+            Ok(c) => {
+                if let (Some(c), Some(best)) = (&c, best)
+                    && !c.inputs().eq(best.inputs.iter().copied())
+                {
+                    self.counts.fallbacks += 1;
+                }
+                c
+            }
+            // Not needed now: it waits for room (flushes go on; a refused flush forces one).
+            Err(CompactError::NoSpace { .. }) if !force || self.opts.allow_full => {
+                self.counts.no_room += 1;
+                None
+            }
+            Err(e) => panic!("begin_compaction: {e:?} ({:?})", self.engine.level_sizes()),
+        }
+    }
+
+    /// Advances the running compaction by `steps` steps, starting one if none runs (and the picker wants one).
+    pub fn step_running(&mut self, steps: usize) -> Result<(), Dead> {
+        if self.running.is_none() {
+            self.running = self.begin(false);
+        }
+        let Some(mut c) = self.running.take() else { return Ok(()) };
+        match self.drive(&mut c, Some(steps)) {
+            Ok(Progress::Running) => self.running = Some(c),
+            Ok(Progress::Done(_)) => c.abandon(&mut self.engine),
+            Ok(Progress::Stale) => {
+                self.counts.stale += 1;
+                c.abandon(&mut self.engine);
+            }
+            Err(e) => {
+                c.abandon(&mut self.engine);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the running compaction (if any) to its end.
+    pub fn finish_running(&mut self) -> Result<(), Dead> {
+        while self.running.is_some() {
+            self.step_running(usize::MAX)?;
+        }
+        Ok(())
+    }
+
+    /// Runs one compaction to its end (`None`: nothing to do), after the running one. A power cut abandons it.
+    pub fn compact(&mut self, force: bool) -> Result<Option<CompactDone>, Dead> {
+        self.finish_running()?;
+        let Some(mut c) = self.begin(force) else { return Ok(None) };
+        let r = self.drive(&mut c, None);
+        c.abandon(&mut self.engine);
+        match r? {
+            Progress::Done(d) => Ok(Some(d)),
+            p => panic!("a compaction alone ended {p:?}"),
+        }
+    }
+
+    /// Compacts until the picker has nothing to do; returns how many ran.
+    pub fn compact_all(&mut self) -> Result<u64, Dead> {
+        let mut n = 0;
+        while self.compact(false)?.is_some() {
+            n += 1;
+            assert!(n < 1000, "compactions do not converge: {:?}", self.engine.level_sizes());
+        }
+        Ok(n)
+    }
+
+    /// Removes the tables `ids` from the manifest (and so their data). A running compaction whose commit is staged
+    /// finishes first; one that is not goes stale at its commit.
     pub fn remove(&mut self, ids: &[u64]) -> Result<(), Dead> {
-        let mut c = self.engine.begin_remove(ids).expect("begin_remove");
+        let mut c = loop {
+            match self.engine.begin_remove(ids) {
+                Ok(c) => break c,
+                Err(CommitError::Busy) if self.running.is_some() => self.finish_running()?,
+                Err(e) => panic!("begin_remove: {e:?}"),
+            }
+        };
         loop {
             match c.io(&self.engine).expect("an I/O") {
                 Io::Write { lba, bytes } => {
@@ -564,8 +909,43 @@ impl Db {
         }
     }
 
+    /// Starts a read of `key` from the tables that stays open across later ops (it keeps its `Version`); `want` is
+    /// what it must find (the tables' answer now).
+    pub fn open_get(&mut self, key: &[u8]) {
+        let want = self.get_tables(key);
+        let key: &'static [u8] = Box::leak(key.to_vec().into_boxed_slice());
+        let get = self.engine.get(key);
+        self.gets.push(OpenGet { key, want, get });
+    }
+
+    /// Finishes every open read: each finds what the tables held when it began.
+    pub fn finish_gets(&mut self) {
+        let mut buf = Vec::new();
+        for mut g in std::mem::take(&mut self.gets) {
+            let got = loop {
+                match g.get.step() {
+                    GetStep::Absent => break None,
+                    GetStep::Read { lba, blocks } => {
+                        buf.resize(blocks as usize * BLOCK, 0);
+                        self.disk.read(lba, &mut buf).unwrap();
+                        match g.get.feed(&buf).expect("feed") {
+                            Some(Found::Value(v)) => break Some(Some(v.to_vec())),
+                            Some(Found::Deleted) => break Some(None),
+                            None => {}
+                        }
+                    }
+                }
+            };
+            assert_eq!(got, g.want, "an open read of {:?}", String::from_utf8_lossy(&g.key[..g.key.len().min(40)]));
+        }
+        self.engine.reclaim();
+    }
+
     /// The tables' answer for `key` (no memtable).
     pub fn get_tables(&mut self, key: &[u8]) -> Option<Option<Vec<u8>>> {
+        if self.opts.cache > 0 {
+            return self.get_cached(key);
+        }
         let mut g = self.engine.get(key);
         let mut buf = Vec::new();
         loop {
@@ -584,6 +964,90 @@ impl Db {
         }
     }
 
+    /// The tables' answer for `key` through the engine's block cache.
+    pub fn get_cached(&mut self, key: &[u8]) -> Option<Option<Vec<u8>>> {
+        let mut g = self.engine.get(key);
+        let mut buf = Vec::new();
+        loop {
+            match g.step_cached(self.engine.cache()).expect("step_cached") {
+                CachedStep::Absent => return None,
+                CachedStep::Found(Found::Value(v)) => return Some(Some(v.to_vec())),
+                CachedStep::Found(Found::Deleted) => return Some(None),
+                CachedStep::Read { lba, blocks } => {
+                    buf.resize(blocks as usize * BLOCK, 0);
+                    self.disk.read(lba, &mut buf).unwrap();
+                    match g.feed_cached(self.engine.cache_mut(), &buf).expect("feed") {
+                        Some(Found::Value(v)) => return Some(Some(v.to_vec())),
+                        Some(Found::Deleted) => return Some(None),
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every table's entries in read order: `(table index, level, key, value)`.
+    pub fn table_entries(&mut self) -> Vec<TableEntry> {
+        let v = self.engine.version();
+        let mut out = Vec::new();
+        let mut buf = Vec::new();
+        for t in 0..v.tables().len() {
+            let level = v.tables()[t].meta().level;
+            for b in 0..v.blocks(t) {
+                let (lba, blocks) = v.block_read(t, b).unwrap();
+                buf.resize(blocks as usize * BLOCK, 0);
+                self.disk.read(lba, &mut buf).unwrap();
+                v.for_each_entry(t, b, &buf, |k, val| {
+                    let val = match val {
+                        Lookup::Value(x) => Some(x.to_vec()),
+                        Lookup::Deleted => None,
+                    };
+                    out.push((t, level, k.to_vec(), val));
+                })
+                .unwrap();
+            }
+        }
+        out
+    }
+
+    /// A full merge scan: the memtable over the tables, newest first (the first table in read order that has a key
+    /// decides); the live keys and values.
+    pub fn scan(&mut self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let mut seen: BTreeMap<Vec<u8>, Option<Vec<u8>>> = self.mem.clone();
+        for (_, _, k, v) in self.table_entries() {
+            seen.entry(k).or_insert(v);
+        }
+        seen.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect()
+    }
+
+    /// Levels below L0 hold tables apart and sorted by key (their actual first and last keys), and every table's
+    /// bounds cover its keys.
+    pub fn check_levels(&mut self) {
+        let v = self.engine.version();
+        let entries = self.table_entries();
+        let mut range: Vec<Option<(Vec<u8>, Vec<u8>)>> = vec![None; v.tables().len()];
+        for (t, _, k, _) in &entries {
+            let r = range[*t].get_or_insert_with(|| (k.clone(), k.clone()));
+            assert!(k >= &r.1, "keys out of order in table {t}");
+            r.1 = k.clone();
+            assert!(v.tables()[*t].meta().may_hold(k), "table {t}'s bounds miss a key");
+        }
+        // Tables whose bounds are cut to the same bytes may lie in any order in the version: sort by actual keys.
+        for l in 1..lsm::LEVELS {
+            let mut ranges: Vec<(&Vec<u8>, &Vec<u8>, u64)> = (0..v.tables().len())
+                .filter(|&t| usize::from(v.tables()[t].meta().level) == l)
+                .map(|t| {
+                    let r = range[t].as_ref().expect("an empty table");
+                    (&r.0, &r.1, v.tables()[t].id())
+                })
+                .collect();
+            ranges.sort();
+            for w in ranges.windows(2) {
+                assert!(w[0].1 < w[1].0, "level {l}: tables {} and {} overlap", w[0].2, w[1].2);
+            }
+        }
+    }
+
     /// The value of `key`: memtable, then tables.
     pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
         if let Some(v) = self.mem.get(key) {
@@ -592,10 +1056,13 @@ impl Db {
         self.get_tables(key).flatten()
     }
 
-    /// The allocator agrees with the live tables: no two overlap, and live pages plus free pages are the area.
+    /// The allocator agrees with the live tables, the removed ones reads still hold and the running compaction's
+    /// outputs: no two overlap, none is free, and their pages plus the free pages are the area.
     pub fn check_extents(&self) {
         let v = self.engine.version();
-        let mut ext: Vec<_> = v.tables().iter().map(|t| t.extent()).collect();
+        let running = self.running.iter().flat_map(|c| c.extents().iter().copied());
+        let mut ext: Vec<_> =
+            v.tables().iter().map(|t| t.extent()).chain(self.engine.reclaiming()).chain(running).collect();
         ext.sort();
         for w in ext.windows(2) {
             assert!(w[0].end() <= w[1].page, "live extents overlap: {:?}", w);
@@ -604,7 +1071,7 @@ impl Db {
         let live: u64 = ext.iter().map(|x| x.pages).sum();
         assert_eq!(live + e.free_pages(), e.total(), "pages leaked or doubly used");
         for f in e.free_runs() {
-            assert!(ext.iter().all(|x| !x.overlaps(&f)), "free run {f:?} overlaps a live table");
+            assert!(ext.iter().all(|x| !x.overlaps(&f)), "free run {f:?} overlaps a live or held table");
         }
         assert_eq!(v.tables().len(), self.engine.manifest().state().tables().len());
     }
@@ -663,8 +1130,13 @@ impl Model {
         let r = db.write_batch(ops);
         self.sealed = db.sealed.clone();
         r?;
-        let pending = std::mem::take(&mut self.pending);
-        self.acked = Self::with(&self.acked, &pending);
+        // Acknowledged: applied in place (no copy of the whole map per write).
+        for (k, op) in std::mem::take(&mut self.pending) {
+            match apply(self.acked.remove(&k), op.as_op()) {
+                Some(v) => self.acked.insert(k, v),
+                None => None,
+            };
+        }
         Ok(())
     }
 

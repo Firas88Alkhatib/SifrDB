@@ -1658,3 +1658,154 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
   - Bench (orchestrator, `cargo xtask bench --net tap --repeat 3`, WAL off so the memory-only path): every case at or
     above the baseline (rps 0 to +42 %, p99 lower except SET c1 P16 +2.6 %); SifrDB/Redis 1.06× to 4.59× (SET c12 P16).
     The durable LSM path (WAL on, flushes, read misses) has no benchmark yet: follow-up for M9 (a `bench --wal on` mode).
+
+### 7.4a Compaction and block cache logic
+
+- [ ] **7.4a Compaction and block cache logic** (host, `crates/lsm`; draft by the implementer). Tests: proptest model
+  check of the whole engine against `BTreeMap` with crashes, space amplification bounds, crash at every write of a
+  compaction.
+  - Done: three modules in `crates/lsm`, no new crate, no on-disk format change (the add-table edit has had a level
+    since 7.3a; `lsm_manifest` seeds and the format version stay; a unit test checks levels 0-6 decode and 7 is
+    refused). `levels.rs`: the policy; `compact.rs`: the picker and the merge step machine; `cache.rs`: the block
+    cache. `Version` keeps levels (`table.rs`), `Get` searches them and the cache.
+  - Levels (dynamic targets, RocksDB's `level_compaction_dynamic_level_bytes`): L0 holds flushes; levels 1-6 hold
+    tables apart and sorted. The bottom level (6) targets the largest level's size (at least the base size), each
+    level above a tenth of the one below, up to the first at or below the base size (the base level); levels above
+    it target nothing (a table there must drain). L0 compacts into the base level, or the first level holding tables
+    if higher (a newer key never sits below an older one). Sizes from the table area `A` in pages: target table
+    `clamp(A/128, 16, 16384)` (1.5 MiB at the tests' 190 MiB, 64 MiB at 1 TiB), base level
+    `clamp(A/16, 4T, max(4T, 65536))` (11.9 MiB, 256 MiB), ratio 10, L0 trigger 4, L0 stop 12 (a hint for the
+    kernel), reads of 32 pages per input (`LevelConfig::for_area`, `Engine::set_level_config`).
+  - Picking (scores in per mille): L0 its table count over the trigger, a level its pages over its target, the
+    bottom never; the highest at or above 1000 (ties: the lower level), or with `force` the highest positive (for a
+    flush refused `NoSpace` or `CommitError::Full`). L0: all its tables plus the output level's tables that overlap
+    any of them; level n: one table, round-robin in the level's order (LevelDB's compact pointer, in memory only:
+    the last table's bounds and id, so tables whose cut bounds tie are not skipped), plus the overlapping tables of
+    n + 1. When that does not fit the free pages, `pick_fitting` takes the cheapest that does (below,
+    "Progress"). Overlap and lookups use the cut bounds conservatively: `Version` sorts a level by
+    (smallest bound, largest bound) with a cut bound after the uncut one of the same bytes, and a lookup takes every
+    table from the last whose smallest bound is `<= key` back to the first whose largest bound is below it (proof
+    sketch in `Version::level_candidates`); tables whose bounds cut to the same 256 bytes may lie in any order, so
+    the merge puts a table whose bounds overlap the previous one's into a run of its own (found by the model test:
+    a run's keys went backwards).
+  - The merge (`Compaction`, like `Flush`/`Get`, no I/O): runs newest first (each L0 table, the level's table, the
+    output level's tables in key order), each reads up to `read_pages` of whole blocks (`CompactStep::Read`, CRC
+    checked, entries copied into the run's buffer); the smallest key wins, a tie goes to the newest run, older
+    copies are dropped (`shadowed`), a tombstone is dropped when no level below the output level may hold its key
+    (`Version::deeper_may_hold`). Outputs through `sstable::Builder`, one extent each, sized for the target table
+    (or the one entry that starts it if larger; with the free space in smaller runs, the largest run, the filter
+    sized to match: found by the fill test, an output wanted 39 contiguous pages with 38 the longest free run); an
+    output ends at the target size, at the key count its filter is sized for (outputs of entries smaller than the
+    inputs' average stay at the filter's false-positive rate), where it would overlap more than `ratio T` pages of
+    the level below its own (LevelDB's grandparent limit: bounds the next compaction of one of its tables), or when
+    its extent may not hold the next entry (a conservative page count of data, index, filter, footer), so a table
+    never outgrows its extent. Then a device flush and one manifest commit:
+    next table id, every output added, every input removed (a snapshot into the other half when it does not fit;
+    `Commit(Full)` if even that does not). Once durable the outputs replace the inputs in the `Version`, the inputs
+    go to `reclaim` (reused once no read holds them) and their cached blocks are dropped. A compaction runs
+    alongside a flush (one of each): it yields while a flush's commit is staged; a flush's commit while the
+    compaction's is staged gets `Commit(Busy)`, which changes nothing and is retried (`io_done` again). A removal
+    of an input meanwhile (FLUSHALL) makes it `Stale` at its commit; `abandon` frees the outputs.
+  - Headroom (`LevelConfig::headroom`, off by default until 7.4b runs compactions in the kernel: without them it
+    only brought disk full at about half the area, and made `Outgrown` likelier near full): a flush is refused
+    `NoSpace` when it would leave less free than the next L0 compaction's room (all of L0 with the new table, plus
+    the output level, through `room_for`: input + 1/8 + 8 pages per output) or a deep compaction's
+    (`(ratio + 2) T`), capped at half the area. Compactions check `room_for` their inputs at begin, after giving
+    back the pages of removed tables no read holds (a review finding: counted before, they made a spurious
+    `NoSpace`). Stated: with the live data (as one table) at 40 % of the area overwrites never meet "disk full"
+    (tested, no compaction refused for room); disk full came at 78 % of new unique keys.
+  - Progress (`levels` module docs state it): `begin_compaction` falls back to `pick_fitting`, the cheapest pick of
+    each level that may compact, highest score first (L0's oldest table alone with what it overlaps below; a
+    level's table with the fewest pages of its own and overlapping below), so compaction waits for room only when
+    none fits. Bound: the cheapest table of level n with what it overlaps takes at most `T' (pages(n+1)/pages(n) +
+    2)` (each table of n + 1 counted once per table of n it overlaps, so the overlaps add up to `pages(n+1)` plus a
+    table per boundary); for the deepest level over its target the level below is at or under its own target, so
+    `pages(n+1) <= ratio pages(n)` and the pick fits the reserve's `(ratio + 2) T`. L0's term holds while it is
+    under half the area (the caller stalls flushes at `l0_stop`). Not covered: a level above the base level left
+    holding tables after the data shrank (it drains into whatever it overlaps). Before this a pick that did not fit
+    stopped compactions, and with the flushes refused for room the core was stuck (review finding).
+  - Flush changes (7.3a follow-ups): a table that outgrows its extent is `FlushError::Outgrown`; `restart` frees the
+    extent and starts over in one at least twice as large (and at least the plan's upper bound), and the caller
+    adds every entry again (`NoSpace` if no run holds it). `Commit(Busy)` and `Commit(Full)` leave the flush in a
+    wait phase (`io` gives `None`, `io_done` retries). A builder's `TableFull` (past 2^32 pages) is `TooLarge`.
+  - Kernel (forced by the API, `kernel/src/kv/lsm.rs`): the table build moved into `build_table`; `Outgrown` moves
+    the flush to a larger extent (`restart`, the gathered pages of the old extent dropped, every entry again from
+    the sorted store; `LsmStats::flush_restarts`), a `restart` without room is the disk-full path like every
+    `NoSpace` (FLUSHALL clears it), never `broke()`; `flush_io` returns `FlushFail`: `Commit(Busy)` yields and
+    retries, `Commit(Full)` is disk full (abandoning frees the extent), anything else breaks as before. `Engine`
+    grew (level config, compact pointers, cache: 832 bytes) and debug builds moved it through enough temporaries
+    to put `wal::start_core` over the 16 KiB frame budget: the engine's format/recovery moved to its own
+    `#[inline(never)] open_engine`.
+  - Block cache (`BlockCache`, per core, single-threaded): blocks after their CRC check, keyed by (table id, block
+    page), in one open-addressing table (linear probing, at most half full; a hit reads one entry, then the block,
+    and re-parses the trailer with `Block::parse`). Budget in bytes: each block charges the caller's footprint of
+    its bytes (the kernel passes `heap::footprint`) plus two table entries; a large entry's block (more than two
+    pages) above an eighth of the budget is not cached. The table's slots past the two charged per block (its size
+    rounds up to a power of two) are outside the budget: at most 96 bytes per 4 KiB of budget (about 2 %), counted
+    by `fixed_memory`. Eviction: sampled LRU (an insert or hit stamps the entry;
+    an insert that needs room evicts the oldest of the next 16 held entries from a rotating hand); CLOCK was tried
+    first and evicted fresh inserts that hashed just ahead of the hand. No allocation on a hit (the table is
+    allocated by `new`); an insert allocates the block's copy. The engine owns it (`set_cache`, disabled by default)
+    and invalidates a table's blocks when a commit removes it (`Commit::io_done`, compaction's install). `Get`
+    gained `step_cached` (borrows the cache immutably, so a value can borrow it) and `feed_cached` (inserts).
+  - Tests (host): unit (cache: hits, misses, budget never passed, a footprint with rounding, eviction keeps
+    recently read blocks, invalidation over long and wrapping probe runs against a model, invalidation sees every
+    entry; level sizes per area; size estimates against `sstable`'s filter; levels decode); `tests/model.rs`: a
+    second proptest (96 cases, up to 300 ops) of the whole engine with compaction after every flush, forced
+    compactions, overwrite runs, full merge scans and power cuts inside flushes and compactions, in the area's
+    config with a block cache or in tiny levels (ratio 2) so several levels hold tables; every get and scan matches
+    the model, extents agree, levels apart (by actual keys), L0 within trigger + 1; the fixed 3000-op run with
+    compaction (172 flushes, 161 recoveries, 39 compactions, at most 6 tables and 3 in L0; tiny levels: 236
+    compactions into L3-L6, at most 17 tables, 1 in L0); the old run without compaction kept (159 L0 tables).
+    Fix round (review): the model proptest also runs interleaved (a parameter): no compaction after each flush,
+    `Step` ops advance a running compaction between writes, flushes (whose commits then wait for its staged one),
+    FLUSHALL (a flush, then a removal of every table: a running compaction goes stale), forced compactions and
+    reads left open across ops (`OpenGet`/`FinishGets`: each finds what the tables held when it began); flushes
+    stall at `l0_stop`; tiny levels get a block cache; a compaction refused `NoSpace` fails the run; the extent
+    check counts the extents of removed tables reads hold (`Engine::reclaiming`) and of the running compaction
+    (`Compaction::extents`) and checks none is free. A fixed interleaved run: 150 open reads, 1 + 5 flush commits
+    that waited, 1 + 2 stale compactions, L0 at most 10 of 12 (area, tiny). The tiny-levels long run sees tables of
+    a level whose cut bounds tie (asserted). Unit test of `level_candidates` with tables whose bounds cut to the
+    same 256 bytes (id order between them), keys between, after, before and in them: exactly the tables whose
+    bounds may hold the key. `tests/compact.rs` also: a table overlapping 105 bottom tables at 40 % fill (built
+    with a huge target): its compaction does not fit, 10 cheaper picks and 17 forced compactions keep writes
+    going; outputs split at the grandparent limit (sparse keys over many bottom tables: 4 outputs, each within the
+    limit plus two tables); a tombstone kept while only a deeper table's cut bound may hold its key, one past
+    every bound dropped; a read holding its version across a compaction (old answer from the old tables, no held
+    extent reused by five later flushes, all freed once it drops); a compaction that fits only with the pages a
+    read just let go starts (mutation-checked: counting before `reclaim` fails it, as does dropping the
+    grandparent split for its test).
+    `tests/crash.rs`: crash at every write of an L0 compaction into the bottom (14 cut points: outputs' pages, the
+    device flush, the commit), a level compaction (6), a compaction committed as a manifest snapshot (5), each under
+    the 5 crash modes, then writes, a flush, a forced compaction, a restart and a merge scan. `tests/compact.rs`:
+    space amplification (2000 keys, 60k overwrites and 10 % deletes in a 16 MiB area: worst 1.22x outside L0 over
+    20 checks, bound 1.5x plus two target tables; L0 at most 3; 407 compactions), the 40 % fill and disk full
+    beyond it (refused flush changes nothing, every key reads back, FLUSHALL frees the area), the picker (trigger,
+    forced score, base level moving up, round-robin per level), a compaction alongside flushes (yield, `Busy`
+    retried, a flush's table during the merge stays in L0), a removal making a compaction stale (all extents
+    freed), a full manifest relieved by a forced compaction (the flush's commit retried), reads through the cache
+    (a hit reads nothing, a compacted table's blocks gone). `tests/engine.rs`: a table outgrowing its extent
+    restarts and reads back after a restart; the outgrown path ends in `NoSpace` when no run is larger. The test
+    disk's flush now applies its cached writes instead of copying the whole image, and the test model applies
+    acknowledged writes in place (the space tests went from 160 s to 6 s in debug).
+  - Measured (host, release, SSE4.2; `cargo test -p lsm --release --test bench -- --ignored --nocapture`,
+    `compaction_and_block_cache`): compaction of 4 L0 tables of 250k entries (16 B keys, 64 B values) into 34
+    bottom tables, pages in memory: 111-130 ms, 616-721 MB/s of input entries. `Get` of a random key over the 34
+    tables: cold 1.02-1.05 us (a 4 KiB copy and a decode with CRC per read), warm cache 1.06-1.17 us: in memory a hit
+    is not faster, since it reads the block straight from DRAM in several scattered lines while the cold path copies
+    it into a hot buffer; against a device read (136 us in 7.3b-ii) a hit saves the read. One block: cache hit and
+    search 68-81 ns against decode with CRC and search 367-383 ns.
+  - Follow-ups for 7.4b: a compaction task per core (`begin_compaction` after each flush, forced on `NoSpace` or
+    `Commit(Full)`; `Read` over the NVMe queue in up to 128 KiB; yield on `Yield`), with `headroom: true`; once it
+    runs, `Commit(Full)` in the flusher should force a compaction and retry instead of reporting disk full; stall
+    flushes at `l0_stop`; the cache on the read path (`set_cache` with `heap::footprint`,
+    `step_cached` inside the engine borrow, a budget counted against the core's memory); disk full: deletes cannot
+    land once full (the memtable holding them cannot flush), FLUSHALL is the only way out: admit a mostly-delete
+    flush into the headroom or keep deletes possible otherwise; flushes need one contiguous run of up to three times
+    the memtable (fragmentation can refuse one with free space): split a large flush into several L0 tables. Cache
+    speed (review): benchmark hits against NVMe reads (`bench --wal on`), prefetch the entry and the block while
+    probing, and keep the restart array's offset in the entry so a hit skips `Block::parse`.
+  - Left (later): trivial moves (a table with nothing below moved by a manifest edit, not rewritten); the compact pointer is not persisted (after a restart a level starts at its first
+    table); `Version::replace` sorts the table list per compaction commit (`O(n log n)`); 7.2's in-memory index of
+    fixed-width key prefixes and the 3-way CRC; 7.3a's durable end pointer (damage to a half's newest commit still
+    reads as a torn write); prefetching a cached block on a hit.
