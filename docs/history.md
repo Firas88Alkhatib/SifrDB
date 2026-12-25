@@ -1911,3 +1911,13 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
   - For 7.5b: one device flush per round for all cores (QEMU's flush covers the whole image) should take a commit from
     ~10 ms to ~write + one flush (~3 ms) at c12 and carry ~4x the records per host fdatasync. Follow-up: wal-on GET
     cases at full request counts (or ~4 s each) for figures without the tick bias.
+  - Test run split (after 7.5a): the lib test binary runs as 2 shards (fw_cfg `opt/sifrdb/test-shard` = `i/n`, test k
+    in shard k % n; `qemu-test --shards <n>`) in `check` and `ci`'s unfiltered QEMU stages; xtask requires the shards'
+    counts to add up to one total. Per shard (one `ci`, 24 CPUs, miri over every crate alongside): debug 80/84 s
+    (93-111 s whole before), xapic 38/45 s, release 52/52 s; alone 46/54 s. The split exposed one order dependence
+    (`wal_boot_decides_...` now blanks the victim's manifest too) and two load-sensitive reactor timing checks
+    (`reactor/tests.rs:1664`, `:2433`; each failed once under load and passed alone: a follow-up for `validator`).
+    The gate's second run, debug 33/45 s per shard. Its first run failed a host test,
+    `e2e_crash::...a_reply_read_after_the_crash_flag...` (2 of 80 under 16 parallel copies): the fake server closed
+    both directions with commands unread, so the reset could discard its `+OK`; it now closes only its side and
+    reads until the writer closes (0 of 160).

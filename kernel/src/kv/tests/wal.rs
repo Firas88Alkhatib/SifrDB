@@ -498,9 +498,11 @@ fn wal_boot_decides_from_the_superblocks_and_a_refusal_writes_nothing() {
     write_super_page(victim, &foreign);
     refused("another seed");
     // Blank next to formatted ones: a format to finish, with their seed (deciding writes nothing).
-    // (Its log region's first sector blank too, as after a format: earlier tests wrote logs there.)
+    // (Its log region's first sector and its manifest blank too, as after a format: earlier tests wrote logs and
+    // committed flushes there.)
     let blank = vec![0u8; superblock::SUPER_BYTES];
     log_sector(victim, 0, &mut vec![0u8; 4096], true);
+    blank_manifest(victim);
     write_super_page(victim, &blank);
     let p = wal::prepare(true).expect("prepare");
     let Prepared::On { seed: got, .. } = &p else { panic!("off") };

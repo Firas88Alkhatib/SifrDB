@@ -2083,7 +2083,12 @@ mod tests {
                             drop(m);
                             crashed.store(true, Ordering::Release);
                             s.write_all(b"+OK\r\n").unwrap();
-                            let _ = s.shutdown(std::net::Shutdown::Both);
+                            // FIN, then read until the writer closes: closing with its later commands unread would
+                            // send a reset, which may discard the `+OK` before the writer reads it (a flake under
+                            // load).
+                            let _ = s.shutdown(std::net::Shutdown::Write);
+                            let mut sink = [0u8; 4096];
+                            while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
                             return;
                         }
                         let reply = exec(&mut m, &args);

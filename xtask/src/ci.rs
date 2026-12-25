@@ -91,6 +91,9 @@ const MIRI_RUNS: usize = 3;
 /// one that checks the filter arrived through fw_cfg.
 const CI_FILTER: &str = "testing::";
 
+/// Shards of the lib's unit-test executable in the unfiltered QEMU stages (`Stage::shards`).
+const LIB_SHARDS: u32 = 2;
+
 /// A stage of `ci` or `check`. The order of `CI_STAGES` / `CHECK_STAGES` is the summary's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
@@ -164,6 +167,15 @@ impl Stage {
             Stage::QemuTestsXapic => Some((Build::Debug, QemuOptions { no_x2apic: true, ..QemuOptions::default() })),
             Stage::HarnessSelftest => Some((Build::Selftest, x2apic)),
             _ => None,
+        }
+    }
+
+    /// How many VMs a QEMU stage splits the lib's unit-test executable into (the debug run alone takes most of the
+    /// 120 s timeout under `ci`'s load); the filtered run and the self-test stay whole.
+    fn shards(self) -> u32 {
+        match self {
+            Stage::QemuTests | Stage::QemuTestsRelease | Stage::QemuTestsXapic => LIB_SHARDS,
+            _ => 1,
         }
     }
 
@@ -571,7 +583,8 @@ pub fn check_gate(filter: Option<&str>, timeout: Duration, jobs: usize) -> bool 
     });
     sequential("check", &board, Stage::QemuTests, |_| {
         let (build, qemu_opts) = Stage::QemuTests.qemu().expect("qemu-tests is a QEMU stage");
-        let report = qemu_test::run(&build.options(), qemu_opts, filter, timeout, sched::vm_slots(jobs, 0))
+        let shards = Stage::QemuTests.shards();
+        let report = qemu_test::run(&build.options(), qemu_opts, filter, shards, timeout, sched::vm_slots(jobs, 0))
             .map_err(|e| e.to_string())?;
         qemu_verdict(&report)
     });
@@ -628,7 +641,7 @@ fn kernel_stages(board: &Board, timeout: Duration, vm_slots: usize) {
     let mut jobs: Vec<(usize, Job)> = Vec::new();
     for (i, (stage, qemu, tests)) in qemu_stages.iter().enumerate() {
         let (boot, _) = qemu_test::select(tests, stage.filter());
-        jobs.extend(boot.into_iter().map(|test| (i, Job { test, qemu: *qemu, filter: stage.filter() })));
+        jobs.extend(qemu_test::jobs(&boot, *qemu, stage.filter(), stage.shards()).into_iter().map(|job| (i, job)));
     }
     jobs.sort_by_key(|(_, job)| !job.test.lib_unit_tests);
     let (owners, jobs): (Vec<usize>, Vec<Job>) = jobs.into_iter().unzip();
@@ -653,16 +666,14 @@ fn kernel_stages(board: &Board, timeout: Duration, vm_slots: usize) {
     for (owner, f) in owners.into_iter().zip(finished) {
         per_stage[owner].push(f);
     }
-    // The unfiltered debug lib run's total, which the filtered run's counts must add up to.
-    let unfiltered_total = qemu_stages
-        .iter()
-        .zip(&per_stage)
-        .find(|((stage, ..), _)| *stage == Stage::QemuTests)
-        .and_then(|(_, finished)| finished.iter().find(|f| f.run.lib_unit_tests && f.run.succeeded()))
-        .and_then(|f| f.run.counts)
-        .map(|c| c.total);
+    // Judged in order, so `qemu-tests` (before `qemu-tests-filter` in `CI_STAGES`) gives the unfiltered debug lib
+    // total (its shards' sum) that the filtered run's counts must add up to.
+    let mut unfiltered_total = None;
     for ((stage, ..), finished) in qemu_stages.iter().zip(per_stage) {
-        qemu_stage_report(board, *stage, finished, timeout, unfiltered_total);
+        let lib_total = qemu_stage_report(board, *stage, finished, timeout, unfiltered_total);
+        if *stage == Stage::QemuTests {
+            unfiltered_total = lib_total;
+        }
     }
 }
 
@@ -739,26 +750,28 @@ fn run_pool(
             (false, true) => "failed (the self-test expects a failure here)",
             (false, false) => "FAILED",
         };
-        let name = f.run.executable.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        println!("xtask: [{}] {name}: {verdict} ({:.1} s)", stage.name(), f.run.elapsed.as_secs_f64());
+        println!("xtask: [{}] {}: {verdict} ({:.1} s)", stage.name(), f.run.name(), f.run.elapsed.as_secs_f64());
     })
 }
 
-/// Writes a QEMU stage's runs and summary to its log, judges it, then prints and records it.
+/// Writes a QEMU stage's runs and summary to its log, judges it, then prints and records it. Returns the lib
+/// executable's total from a passing report (`Report::lib_total`).
 fn qemu_stage_report(
     board: &Board,
     stage: Stage,
     finished: Vec<qemu_test::Finished>,
     timeout: Duration,
     unfiltered_total: Option<u32>,
-) {
-    let Some(log) = stage_log(board, stage) else { return };
+) -> Option<u32> {
+    let log = stage_log(board, stage);
     let elapsed = match (finished.iter().map(|f| f.start).min(), finished.iter().map(|f| f.end).max()) {
         (Some(first), Some(last)) => last - first,
         _ => Duration::ZERO,
     };
-    for f in &finished {
-        log.block(&f.block());
+    if let Some(log) = &log {
+        for f in &finished {
+            log.block(&f.block());
+        }
     }
     let report = qemu_test::Report {
         runs: finished.into_iter().map(|f| f.run).collect(),
@@ -766,6 +779,8 @@ fn qemu_stage_report(
         filter: stage.filter().map(str::to_owned),
         timeout,
     };
+    let lib_total = report.lib_total();
+    let Some(log) = log else { return lib_total };
     let summary = report.summary();
     log.block(summary.as_bytes());
     let result = match stage {
@@ -774,6 +789,7 @@ fn qemu_stage_report(
         _ => qemu_verdict(&report),
     };
     finish_captured(board, stage, &log, result, elapsed, &summary);
+    lib_total
 }
 
 /// Host unit tests: `cargo test` for every workspace member except the kernel, in one Cargo command. The kernel is
@@ -923,6 +939,8 @@ fn filter_verdict(report: &qemu_test::Report, unfiltered_total: Option<u32>) -> 
 fn qemu_verdict(report: &qemu_test::Report) -> StageResult {
     if report.passed() {
         Ok(())
+    } else if let Some(problem) = report.shard_problem() {
+        Err(format!("the lib shards do not add up: {problem}"))
     } else if report.runs.iter().all(qemu_test::Run::succeeded) {
         Err("the filter matched no test".to_owned())
     } else {
@@ -1349,6 +1367,49 @@ mod tests {
         assert!(filter_verdict(&with(None), Some(104)).unwrap_err().contains("no counts"));
         assert_eq!(Stage::QemuTestsFilter.filter(), Some(CI_FILTER));
         assert!(CI_STAGES.iter().filter(|s| **s != Stage::QemuTestsFilter).all(|s| s.filter().is_none()));
+    }
+
+    /// The unfiltered QEMU stages split the lib run in two (also `check`'s, which is `qemu-tests`); the filtered run
+    /// and the self-test stay whole, so their single-run verdicts still hold.
+    #[test]
+    fn the_unfiltered_qemu_stages_split_the_lib_run() {
+        let shards: Vec<_> = CI_STAGES.iter().filter(|s| s.qemu().is_some()).map(|s| (s.name(), s.shards())).collect();
+        assert_eq!(
+            shards,
+            [
+                ("qemu-tests", 2),
+                ("qemu-tests-filter", 1),
+                ("qemu-tests-release", 2),
+                ("qemu-tests-xapic", 2),
+                ("harness-selftest", 1)
+            ]
+        );
+    }
+
+    /// A stage whose shards all passed but do not add up says so; a failed shard is a failed executable.
+    #[test]
+    fn qemu_verdict_names_shards_that_do_not_add_up() {
+        let shard = |index, c: qemu_test::Counts| {
+            let mut r = report(OK, &[]).runs.remove(0);
+            r.shard = Some(qemu_test::Shard { index, count: 2 });
+            r.counts = Some(c);
+            r
+        };
+        let c = |passed, other, total| qemu_test::Counts { passed, filtered: 0, other, total };
+        let mut r = report(OK, &[OK]);
+        r.runs[0] = shard(0, c(5, 4, 9));
+        r.runs.insert(1, shard(1, c(4, 5, 9)));
+        assert_eq!(qemu_verdict(&r), Ok(()));
+        assert_eq!(r.lib_total(), Some(9));
+        r.runs[1] = shard(1, c(5, 5, 10));
+        assert_eq!(
+            qemu_verdict(&r),
+            Err("the lib shards do not add up: the shards report different totals: 9, 10".to_owned())
+        );
+        r.runs[1] = shard(1, c(4, 5, 9));
+        r.runs[1].result = Ok(FAILED);
+        assert!(qemu_verdict(&r).unwrap_err().contains("did not report success"));
+        assert_eq!(r.lib_total(), None);
     }
 
     #[test]

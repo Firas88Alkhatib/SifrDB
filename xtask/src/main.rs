@@ -104,6 +104,8 @@ options:
   --filter <substr>   qemu-test, check: run only the kernel tests whose full name contains <substr> (e.g.
                       `time::tests`), without rebuilding (passed through QEMU fw_cfg). A kernel/tests/*.rs executable
                       runs only if its name (e.g. `page_fault`) contains <substr>. Fails if nothing matches.
+  --shards <n>        qemu-test: split the lib's unit tests over <n> VMs at once (1-16, default 1; test k runs in
+                      shard k % n, passed through fw_cfg); ci and check split them in 2
 
 environment:
   SIFRDB_ACCEL=kvm|tcg  force the QEMU accelerator (default: KVM if /dev/kvm is usable, else TCG)
@@ -143,7 +145,8 @@ enum Command {
     Build(BuildOptions),
     Run(BuildOptions, QemuOptions),
     Test,
-    QemuTest(BuildOptions, QemuOptions, Option<String>, Duration),
+    /// The build, the VM options, the filter, the lib executable's shards, the timeout per run.
+    QemuTest(BuildOptions, QemuOptions, Option<String>, u32, Duration),
     Check(Option<String>, Duration),
     /// The boot timeout, the network, the crash loop (`iterations`: only the loop, that many times; else the default
     /// inside the full run).
@@ -182,9 +185,9 @@ fn execute(command: Command) -> Result<ExitCode> {
             qemu::run(&image, qemu_opts)
         }
         Command::Test => Ok(exit_code(ci::host_tests(&workspace::members()?, &output::Log::Terminal)?)),
-        Command::QemuTest(opts, qemu_opts, filter, timeout) => {
+        Command::QemuTest(opts, qemu_opts, filter, shards, timeout) => {
             let workers = sched::vm_slots(sched::jobs()?, 0);
-            Ok(exit_code(qemu_test::run(&opts, qemu_opts, filter.as_deref(), timeout, workers)?.passed()))
+            Ok(exit_code(qemu_test::run(&opts, qemu_opts, filter.as_deref(), shards, timeout, workers)?.passed()))
         }
         Command::E2e(timeout, Net::Tap, _) => {
             let n = e2e_tap::run(timeout, &output::Log::Terminal)?;
@@ -233,6 +236,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
     let mut timeout = None;
     let mut qemu_opts = QemuOptions::default();
     let mut filter = None;
+    let mut shards = 1;
     let mut full = false;
     let mut repeat = 1;
     let mut strict = false;
@@ -323,6 +327,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
                     value.parse().map_err(|_| format!("`--seed` needs an unsigned 64-bit number, got `{value}`"))?,
                 );
             }
+            "--shards" => {
+                let value = args.next().ok_or_else(|| format!("`--shards` needs a value\n\n{USAGE}"))?;
+                let max = qemu_test::MAX_SHARDS;
+                shards = value
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=max).contains(n))
+                    .ok_or_else(|| format!("`--shards` needs a number 1-{max}, got `{value}`"))?;
+            }
             "--filter" => {
                 let value = args.next().ok_or_else(|| format!("`--filter` needs a value\n\n{USAGE}"))?;
                 qemu_test::check_filter(&value)?;
@@ -361,8 +374,18 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
         }
         "test" => (Command::Test, &[]),
         "qemu-test" => (
-            Command::QemuTest(opts, qemu_opts, filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)),
-            &["--release", "--features", "--timeout", "--no-x2apic", "--filter", "--wal", "--memtable", "--cache"],
+            Command::QemuTest(opts, qemu_opts, filter, shards, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)),
+            &[
+                "--release",
+                "--features",
+                "--timeout",
+                "--no-x2apic",
+                "--filter",
+                "--shards",
+                "--wal",
+                "--memtable",
+                "--cache",
+            ],
         ),
         "check" => (Command::Check(filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout", "--filter"]),
         "ci" => (Command::Ci(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT), full), &["--timeout", "--full"]),
@@ -429,7 +452,7 @@ mod tests {
         assert_eq!(parse("test").unwrap(), Command::Test);
         assert_eq!(
             parse("qemu-test").unwrap(),
-            Command::QemuTest(DEBUG, QemuOptions::default(), None, DEFAULT_TEST_TIMEOUT)
+            Command::QemuTest(DEBUG, QemuOptions::default(), None, 1, DEFAULT_TEST_TIMEOUT)
         );
         assert_eq!(parse("check").unwrap(), Command::Check(None, DEFAULT_TEST_TIMEOUT));
         assert_eq!(parse("ci").unwrap(), Command::Ci(DEFAULT_TEST_TIMEOUT, false));
@@ -489,7 +512,7 @@ mod tests {
         let opts = BuildOptions { profile: Profile::Release, features: Some("a,b".to_owned()) };
         assert_eq!(
             parse("qemu-test --release --features a,b --timeout 30").unwrap(),
-            Command::QemuTest(opts, QemuOptions::default(), None, Duration::from_secs(30))
+            Command::QemuTest(opts, QemuOptions::default(), None, 1, Duration::from_secs(30))
         );
         let no_x2apic = QemuOptions { no_x2apic: true, ..QemuOptions::default() };
         assert_eq!(parse("run --no-x2apic").unwrap(), Command::Run(DEBUG, no_x2apic));
@@ -506,7 +529,7 @@ mod tests {
         assert!(parse("qemu-test --redis 6380").unwrap_err().contains("does not apply to `qemu-test`"));
         assert_eq!(
             parse("qemu-test --no-x2apic").unwrap(),
-            Command::QemuTest(DEBUG, no_x2apic, None, DEFAULT_TEST_TIMEOUT)
+            Command::QemuTest(DEBUG, no_x2apic, None, 1, DEFAULT_TEST_TIMEOUT)
         );
         assert_eq!(parse("ci --timeout 9").unwrap(), Command::Ci(Duration::from_secs(9), false));
     }
@@ -516,7 +539,7 @@ mod tests {
         let off = QemuOptions { wal: Wal::Off, ..QemuOptions::default() };
         assert_eq!(parse("run --wal off").unwrap(), Command::Run(DEBUG, off));
         assert_eq!(parse("run --wal on").unwrap(), Command::Run(DEBUG, QemuOptions::default()));
-        assert_eq!(parse("qemu-test --wal off").unwrap(), Command::QemuTest(DEBUG, off, None, DEFAULT_TEST_TIMEOUT));
+        assert_eq!(parse("qemu-test --wal off").unwrap(), Command::QemuTest(DEBUG, off, None, 1, DEFAULT_TEST_TIMEOUT));
         assert!(parse("run --wal").unwrap_err().contains("`--wal` needs `on` or `off`"));
         assert!(parse("run --wal maybe").unwrap_err().contains("got `maybe`"));
         // bench: off unless `--wal` is given (unlike run and qemu-test).
@@ -537,7 +560,7 @@ mod tests {
         assert_eq!(parse("run --memtable 2").unwrap(), Command::Run(DEBUG, small));
         assert_eq!(
             parse("qemu-test --memtable 2").unwrap(),
-            Command::QemuTest(DEBUG, small, None, DEFAULT_TEST_TIMEOUT)
+            Command::QemuTest(DEBUG, small, None, 1, DEFAULT_TEST_TIMEOUT)
         );
         let crash = E2eCrash { memtable: Some(3), ..E2eCrash::default() };
         assert_eq!(parse("e2e --memtable 3").unwrap(), Command::E2e(DEFAULT_TEST_TIMEOUT, Net::User, crash));
@@ -552,7 +575,10 @@ mod tests {
         let off = QemuOptions { cache: Some(0), ..QemuOptions::default() };
         assert_eq!(parse("run --cache 0").unwrap(), Command::Run(DEBUG, off));
         let big = QemuOptions { cache: Some(256), ..QemuOptions::default() };
-        assert_eq!(parse("qemu-test --cache 256").unwrap(), Command::QemuTest(DEBUG, big, None, DEFAULT_TEST_TIMEOUT));
+        assert_eq!(
+            parse("qemu-test --cache 256").unwrap(),
+            Command::QemuTest(DEBUG, big, None, 1, DEFAULT_TEST_TIMEOUT)
+        );
         let crash = E2eCrash { cache: Some(8), ..E2eCrash::default() };
         assert_eq!(parse("e2e --cache 8").unwrap(), Command::E2e(DEFAULT_TEST_TIMEOUT, Net::User, crash));
         assert!(parse("run --cache").unwrap_err().contains("`--cache` needs a size in MiB"));
@@ -620,9 +646,24 @@ mod tests {
                 BuildOptions { profile: Profile::Release, ..DEBUG },
                 QemuOptions::default(),
                 Some("time::tests".to_owned()),
+                1,
                 DEFAULT_TEST_TIMEOUT
             )
         );
+        assert_eq!(
+            parse("qemu-test --shards 2 --filter lsm").unwrap(),
+            Command::QemuTest(DEBUG, QemuOptions::default(), Some("lsm".to_owned()), 2, DEFAULT_TEST_TIMEOUT)
+        );
+        assert_eq!(
+            parse("qemu-test --shards 16").unwrap(),
+            Command::QemuTest(DEBUG, QemuOptions::default(), None, 16, DEFAULT_TEST_TIMEOUT)
+        );
+        for bad in ["0", "17", "x", "-1"] {
+            let e = parse(&format!("qemu-test --shards {bad}")).unwrap_err();
+            assert!(e.contains("`--shards` needs a number 1-16"), "{e}");
+        }
+        assert!(parse("qemu-test --shards").unwrap_err().contains("`--shards` needs a value"));
+        assert!(parse("check --shards 2").unwrap_err().contains("`--shards` does not apply to `check`"));
         assert_eq!(
             parse("check --timeout 9 --filter mesh").unwrap(),
             Command::Check(Some("mesh".to_owned()), Duration::from_secs(9))

@@ -491,6 +491,9 @@ fn run_watching_firmware(vm: &mut Vm) -> Result<ExitStatus> {
 /// fw_cfg file that carries `qemu-test --filter` to the kernel (`kernel/src/testing.rs`, `TEST_FILTER_FILE`).
 pub const TEST_FILTER_FW_CFG: &str = "opt/sifrdb/test-filter";
 
+/// fw_cfg file that carries a lib run's shard (`<i>/<n>`) to the kernel (`TEST_SHARD_FILE`).
+pub const TEST_SHARD_FW_CFG: &str = "opt/sifrdb/test-shard";
+
 /// fw_cfg file passed to every test run, telling the kernel whether a filter was passed (`TEST_PROBE_FILE`).
 pub const TEST_PROBE_FW_CFG: &str = "opt/sifrdb/test-probe";
 
@@ -1700,7 +1703,7 @@ mod tests {
         );
         assert_eq!(fw_cfg_string_args("opt/x", "a,b,,c")[1], "name=opt/x,string=a,,b,,,,c");
         // QEMU warns about fw_cfg names outside `opt/`, and limits them to 55 bytes plus a NUL.
-        for name in [TEST_FILTER_FW_CFG, TEST_PROBE_FW_CFG] {
+        for name in [TEST_FILTER_FW_CFG, TEST_PROBE_FW_CFG, TEST_SHARD_FW_CFG] {
             assert!(name.starts_with("opt/") && name.len() <= 55, "{name}");
         }
         assert_eq!(
@@ -1718,6 +1721,8 @@ mod tests {
         for line in [
             format!("pub const TEST_FILTER_FILE: &str = \"{TEST_FILTER_FW_CFG}\";"),
             format!("pub const TEST_PROBE_FILE: &str = \"{TEST_PROBE_FW_CFG}\";"),
+            format!("pub const TEST_SHARD_FILE: &str = \"{TEST_SHARD_FW_CFG}\";"),
+            format!("pub const MAX_SHARDS: u32 = {};", crate::qemu_test::MAX_SHARDS),
             format!("pub const MAX_FILTER_LEN: usize = {};", crate::qemu_test::MAX_FILTER_LEN),
             format!("\"{}\" => false,", probe_value(false)),
             format!("\"{}\" => true,", probe_value(true)),
