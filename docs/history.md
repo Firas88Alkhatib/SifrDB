@@ -1196,7 +1196,9 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     3` (WAL off) against the 4.3c baseline: every case 0 to +55 % throughput, p99 −5 to −50 %; SifrDB at or above
     Redis in all 18 cases, SET c12 P16 5.01×.
   - Follow-ups: the 44 remote heads share cache lines (contention between classes); kv `tests/redo.rs` takes 164 s
-    under miri (a coarser cap step under miri); `MAX_VALUE` may rise; real LLFree exhaustion is simulated only.
+    under miri (a coarser cap step under miri); `MAX_VALUE` may rise; real LLFree exhaustion is simulated only; a
+    core collects its remote frees only when it goes to sleep, so frees that arrive after it fell asleep wait for its
+    next wakeup (found by 7.3b-ii's test-engineer).
 
 ### 7.2 SSTable
 
@@ -1547,3 +1549,112 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     c8 −10.6 %, not a store path: noise). User networking caps the sensitivity; a tap run comes with 7.3b-ii.
   - Orchestrator's decision on the replay cap: `set_replay_stores(n)` (default 1 cap, today's refusal); 7.3b-ii sets
     `1 + MAX_FROZEN` so the unflushed frozen stores of a crash replay without refusing the boot.
+
+### 7.3b-ii LSM in the kernel
+
+- [ ] **7.3b-ii LSM in the kernel** (draft by the implementer; numbers from this change's runs on KVM under WSL2).
+  - Decisions (orchestrator): replay holds `1 + MAX_FROZEN` caps; `--wal off` stays memory-only (no tables, the cap
+    answers `-OOM`; `bench` runs that way); test knob fw_cfg `opt/sifrdb/memtable` (MiB, 1-1024) with xtask
+    `--memtable <MiB>` for `run`, `qemu-test` and `e2e`.
+  - Module `kernel/src/kv/lsm.rs` (docs at its top). Boot: format writes the superblock and an in-memory
+    `lsm::Engine` (the manifest stays blank until the first flush); recovery is `lsm::recover` (blocking reads in
+    `block_on`, 256 KiB at a time), `lsm::replay` into new memtables (APPEND bases through `lsm::Resolver`), a
+    replayed FLUSHALL removes the tables before serving, and an over-cap replay is frozen and flushed after
+    `install` spawns the flusher and `READERS` = 8 reader tasks. Refusals (`Stale`, corrupt, I/O) are logged per core
+    and keep the service down. Finishing an interrupted format also requires both manifest halves' first pages blank
+    on the blank cores, and a formatted core with a manifest commit (generation > 0) or tables is `NotEmpty` (a page
+    of an earlier format claims a generation but does not decode with the new log id: ignored).
+  - Freezing (`admit`, before every write in the same synchronous step): at the freeze size (16 MiB default, or the
+    fw_cfg size, at most a third of the log), before the hard cap (`MEMORY_CAP`), when the active store's records
+    take `log_share` of the log (a third, or twice the freeze size if less: an overwrite-heavy store that does not
+    grow still flushes, so the log is reused and replay stays short), or when the log has no room. Memory budget:
+    `BUDGET` = 2 x `MEMORY_CAP` over the active and frozen stores. Back-pressure: no room in the log, over budget, or
+    a full store that cannot freeze (`MAX_FROZEN` waiting, or a FLUSHALL's table removal not durable yet) park the
+    write through the log's `Busy` path (the new `LogRefusal::NeedsFlush` maps the writer's `NeedsFlush` there);
+    only no room in the table area (`-ERR disk full: no room to flush, write refused`) or a broken table write
+    (`-ERR table read failed`) refuse. `-ERR WAL full` remains only for a log the flushes cannot free. A full check
+    takes about six borrows (store, log, this state), so it leaves a window: the store bytes and log sectors (a
+    record's sectors plus one of padding) later writes may add before any limit can be reached; a write inside it
+    pays one borrow. A freeze, a FLUSHALL or a test hook closes the window.
+  - Deviation: no seal at freeze. The checkpoint is the start of the pending batch (the sectors after the batch in
+    flight, or after the durable position) and the last appended LSN; records of the frozen store in that batch are skipped at replay by LSN.
+    The flusher waits until that LSN is durable, so `release_to(checkpoint)` is always behind the durable position.
+  - Flush (one task per core, oldest frozen first): sort in steps of 4096 (`FlushOrder`), `lsm::Flush` adds in
+    steps of 512 entries; staged table pages are copied into up to 64 contiguous DMA pages (`Batch`) and written as
+    one command (the first version wrote each 4 KiB block on its own: 10 MB/s per core; batched: ~105 MB/s per core
+    with all 4 flushing at once), then the device flush, the manifest commit, `Memtables::flushed` once the table is
+    in the current `Version`, the log released to the checkpoint. The line `kv: CPU <c>: flushed <n> entries (<k>
+    KiB) into table <id> (<p> pages) in <t> us` follows each commit, after `flush of table <id> begins` (after
+    `begin_flush`) and `flush of table <id> commits` (the table built; the last pages, the device flush and the
+    manifest write follow): the crash loop anchors kills on these lines and counts the kills that land inside a
+    flush. A failed log stops the flusher (`may_flush`), which then sleeps. Pages of a removed table go back
+    (`reclaim`) when the last read or scan holding its `Version` ends, not only after the removal. FLUSHALL:
+    the frozen stores go, the flusher commits the tables' removal before any further flush, a flush of a dropped
+    store is abandoned before its commit, and no freeze happens until the removal is durable (no read can see a
+    dropped table).
+  - Reads that miss memory: `Exec::Read` becomes a job (`MAX_JOBS` = 64 per core, preallocated; the sequencer has
+    the same capacity); its arguments stay lent (a remote request's lent memory, or a local request placed in the
+    connection's arena like a forwarded one). Readers run `lsm::Get` over the core's NVMe queue (one cached DMA page
+    for one-page blocks) and rerun the command with `Known`; multi-key commands read their missing local keys one
+    after another (not batched yet). The sequencer holds later commands on the key; replies keep connection order
+    and wait for durability like any reply (remote ones held until durable). `Exec::Scan` (DBSIZE with tables, and
+    the new KEYS: `Op::Keys`, `Cmd::Keys`, routed to all cores, glob from 7.3b-i) runs as a scan job (`SCANS` = 4),
+    retried after a flush on `Busy`; KEYS parts are RESP-encoded per core and lent to the connection's core, which
+    writes the array header and the parts. `Sequencer::cancel` withdraws a registered command that could not be
+    placed. A remote job keeps its slot until its answer is out, so `held` (allocated for `MAX_JOBS`) never grows.
+  - Retries and what wakes them (review blocker): a command refused for want of a job (a remote one waits as a log
+    stalled request), a scan refused for want of a slot (`retry_q`) and a remote answer that met a full ring
+    (`held`) used to run again only after a log batch or a flush, so a core serving only reads could hang. A retrier
+    task per core now runs `held`, the log's stalled requests and `retry_q` whenever a job or a scan slot comes free
+    or an answer met a full ring (`want_retry`; each queue's doc names its wakers). A fan-out's local part parked
+    for room (`submit_retry`) now holds its keys in the sequencer, so a later command on them from another
+    connection queues behind it instead of overtaking it when room frees (its own connection parses nothing until a
+    fan-out is answered, so it cannot overtake there).
+  - Tests: QEMU `kernel/src/kv/tests/lsm.rs` (20, in WAL sessions with a 32 KiB freeze size; the test-engineer's
+    hardening and the fix round included): writes of several
+    memtables per core flush into tables and read back (overwrites, deletes) before and after restarts, also from
+    tables only; every command on table-only keys, local and remote (DEL counts, EXISTS, INCR, APPEND, GETSET, SET
+    NX/XX, STRLEN, DECRBY's error, multi-key EXISTS/DEL across cores), surviving restarts; DBSIZE and KEYS exact over
+    tables with shadowed, deleted and new keys (patterns), after a restart too; back-pressure with the flusher held:
+    `MAX_FROZEN` stores, writes parked without a reply, reads answer (a remote read queues behind the parked writes
+    of the same source core: requests forwarded from one core run in order), all writes run once released; a full
+    table area (test hook) answers `-ERR disk full`, acknowledged keys and reads stay, writes resume with room;
+    FLUSHALL with tables (removed in the manifest, generation up, a frozen store held across FLUSHALL never
+    committed, gone after a restart); flush throughput and recovery time (logged). Fix round: more remote misses than
+    jobs and more DBSIZE scans than slots on one core with its readers held and no write anywhere, all answered once
+    the readers go on; a remote answer to a full ring kept with its job and sent again; a parked multi-key DEL not
+    overtaken by a SET of its key from another connection (the SET queues behind it; mutation-checked); FLUSHALL
+    while a flush waits before its commit I/O; read latency at queue depth 1 (logged). Test hooks `READ_HOLD`,
+    `COMMIT_HOLD`. Mutation checks: no wakeup from `want_retry` fails the jobs and ring tests; no sequencer hold in
+    `submit_retry` fails the ordering test. The WAL tests adapted: the
+    interrupted-format test blanks the manifest pages too, the replay-over-cap test uses a 600-byte cap (5 caps now).
+    Host: `Sequencer::cancel`, `Op::Keys` is a scan, not a write. xtask: `--memtable` parsing and fw_cfg, the
+    recovery and flush lines parsed, `KEYS` and `COMMAND COUNT` 20 in the redis-cli transcript.
+  - E2E: the restart check runs at a 1 MiB memtable and adds 6144 keys of 1 KiB (some overwritten, some deleted);
+    every core must recover tables (seen: 6654 keys, 10 tables, reboot to marker 3.3-3.8 s). The crash loop runs at
+    a 1 MiB memtable with up to 8 big values per writer and iteration (was 1): every iteration flushes (seen: 30-50
+    flushes in 3 iterations, 243 in 20); half the write kills wait for the next flush line and kill within that
+    flush's duration after it (lands in the next flush or its commit); disks rotate at two laps of a log (was an
+    eighth) and runs of `LONG_RUN` must show a log wrap and a flush-anchored kill. 3 iterations: 20-27 s (was ~20 s);
+    20 iterations: 114 s, busiest log at sector 27036 (1.65 laps), every key verified. Fix round: anchored kills wait
+    for the next `begins` line (was: the next `flushed` line) and each write kill is classed from the killed boot's
+    lines (inside a flush, in its commit); long runs must show a kill inside a flush. 6 iterations: 31 s, 5 anchored,
+    3 inside a flush (2 in the commit), every key verified after each.
+  - Numbers (release, `qemu-test --release --filter lsm_`, KVM): flush 8 MiB of 1 KiB values per core at a 4 MiB
+    freeze size, all 4 cores at once: 74-85 ms (100-114 MB/s per core), slowest flush 38-41 ms for 2.8 MiB / 785
+    pages. Read miss (one 4 KiB block, 8 readers per core, 32 GETs pipelined): mean 0.62-0.76 ms, max 1.3-2.2 ms
+    (QEMU's NVMe on a WSL2 file; the core polls while I/O is in flight). Recovery of 3 tables and a 2 MiB log tail
+    (2048 records) per core: 186-281 ms per core (sequential 256 KiB reads to the torn tail). e2e release: server pass
+    max 13.8 ms once (not investigated). Fix round: at queue depth 1 (one GET at a time, keys only in tables of the
+    boot CPU) a table read takes 136 us on average (max 218 us), 1.00 block per read, against ~0.29 ms for one device
+    read measured elsewhere; the 0.6-0.7 ms above is per read at a queue depth of up to 8 per core with all 4 cores
+    reading. `blocks_read` counts only reads that succeeded. Flush rate in this run: 73-87 MB/s per core.
+  - Follow-ups (7.4 and later): compaction (tables pile up: 243 L0 tables after 20 crash-loop iterations; a miss
+    checks every table's filter); batch a multi-key command's reads and pipeline a scan's block reads; recovery reads
+    synchronously at boot (overlap reads); a block cache; `heap_allocator::an_idle_core_collects_remote_frees` failed
+    once in three full runs after the LSM tests ("the fill took only 512 frames"; the test-engineer reworked the test);
+    KEYS over a large keyspace builds each core's whole reply in memory (Redis does too). CLAUDE.md documents
+    `--memtable`.
+  - Bench (orchestrator, `cargo xtask bench --net tap --repeat 3`, WAL off so the memory-only path): every case at or
+    above the baseline (rps 0 to +42 %, p99 lower except SET c1 P16 +2.6 %); SifrDB/Redis 1.06× to 4.59× (SET c12 P16).
+    The durable LSM path (WAL on, flushes, read misses) has no benchmark yet: follow-up for M9 (a `bench --wal on` mode).

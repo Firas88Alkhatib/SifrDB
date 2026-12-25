@@ -2,9 +2,10 @@
 //! boots on a private NVMe image of its own (`qemu::NvmeDisk::Persistent`: written for real, created blank for this
 //! run and deleted after it), formats its write-ahead log, and takes writes from redis-cli and a raw client: SET,
 //! SET NX, GETSET, INCR, DECRBY, APPEND, a multi-key DEL, FLUSHALL (after which more writes come), hundreds of keys
-//! (so every core owns some) and a 1 MiB value. QEMU is then killed with SIGKILL (`qemu::Service::crash`: no shutdown),
-//! the same image boots again, recovers every core's log, and every key must read back exactly as acknowledged, the
-//! deleted and flushed ones absent.
+//! (so every core owns some), a 1 MiB value, and `BULK` keys of 1 KiB, several times the guest's small memtable
+//! (`--memtable`, 1 MiB by default) so every core flushes SSTables. QEMU is then killed with SIGKILL
+//! (`qemu::Service::crash`: no shutdown), the same image boots again, recovers every core's tables and log, and every
+//! key must read back exactly as acknowledged (from memory and from tables), the deleted and flushed ones absent.
 
 use std::{
     collections::BTreeMap,
@@ -28,6 +29,10 @@ const SPREAD: usize = 400;
 const FLUSHED: usize = 100;
 /// The large value.
 const BIG: usize = 1 << 20;
+/// Keys of `BULK_VALUE` bytes written in pipelines of `BULK_PIPELINE`: 6 MiB, over a MiB per core.
+const BULK: usize = 6144;
+const BULK_VALUE: usize = 1024;
+const BULK_PIPELINE: usize = 256;
 /// What the kernel prints when its key-value server listens (`kernel/src/net/echo.rs`).
 const KV_LISTENING: &str = "kv: listening on ";
 /// The kernel's line per core after its log was recovered (`kernel/src/kv/wal.rs`, `start`).
@@ -43,15 +48,18 @@ pub struct RestartNumbers {
     pub cores: usize,
     /// From the second boot's start to its marker.
     pub reboot: Duration,
+    /// Tables the second boot recovered, summed over the cores.
+    pub tables: usize,
 }
 
 /// The expected state: each key's value, or `None` for a key that must be absent.
 type Model = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 /// Runs the check (module docs) on `image` (the release kernel).
-pub fn run(image: &Path, boot_timeout: Duration, log: &Tagged) -> Result<RestartNumbers> {
+/// `memtable`: the guests' memtable size in MiB.
+pub fn run(image: &Path, boot_timeout: Duration, memtable: u32, log: &Tagged) -> Result<RestartNumbers> {
     let disk = PersistentImage::create()?;
-    let base = QemuOptions { disk: disk.disk(), ..QemuOptions::default() };
+    let base = QemuOptions { disk: disk.disk(), memtable: Some(memtable), ..QemuOptions::default() };
     let lifetime = boot_timeout + BUDGET;
 
     let (first, _, port) = e2e::boot(image, base, boot_timeout, lifetime, log)?;
@@ -80,11 +88,14 @@ pub fn run(image: &Path, boot_timeout: Duration, log: &Tagged) -> Result<Restart
     if let Err(e) = checked {
         return fail(e);
     }
-    let (replayed, cores) = recovered(&String::from_utf8_lossy(&output));
+    let (replayed, cores, tables) = recovered(&String::from_utf8_lossy(&output));
     if cores != qemu::VM_SMP as usize || replayed == 0 {
         return fail(format!("{cores} cores reported a recovery, {replayed} records replayed"));
     }
-    Ok(RestartNumbers { keys: model.len(), replayed, cores, reboot })
+    if tables.len() != cores || tables.contains(&0) {
+        return fail(format!("tables recovered per core {tables:?}: every core should have flushed"));
+    }
+    Ok(RestartNumbers { keys: model.len(), replayed, cores, reboot, tables: tables.iter().sum() })
 }
 
 /// The key-value server listens (the kernel refuses to serve if its log could not start).
@@ -96,15 +107,13 @@ fn served(output: &[u8]) -> Check<()> {
     }
 }
 
-/// Records replayed per the second boot's log lines (`kv: CPU <c>: WAL recovered <n> records ...`), and how many cores
-/// reported.
-fn recovered(output: &str) -> (u64, usize) {
-    let counts: Vec<u64> = output
-        .lines()
-        .filter_map(|l| l.split(RECOVERED).nth(1))
-        .filter_map(|rest| rest.split(' ').next()?.parse().ok())
-        .collect();
-    (counts.iter().sum(), counts.len())
+/// Records replayed per the second boot's log lines (`kv: CPU <c>: WAL recovered <n> records ...; <t> tables, ...`),
+/// how many cores reported, and the tables of each.
+fn recovered(output: &str) -> (u64, usize, Vec<usize>) {
+    let lines: Vec<&str> = output.lines().filter_map(|l| l.split(RECOVERED).nth(1)).collect();
+    let counts: Vec<u64> = lines.iter().filter_map(|rest| rest.split(' ').next()?.parse().ok()).collect();
+    let tables = lines.iter().filter_map(|rest| rest.split(" tables, ").next()?.rsplit(' ').next()?.parse().ok());
+    (counts.iter().sum(), counts.len(), tables.collect())
 }
 
 /// `redis-cli` with `args` must print `want`.
@@ -183,6 +192,37 @@ fn write(port: u16) -> Check<Model> {
     expect_cli(port, &["APPEND", "big", "-tail"], &format!("(integer) {}", BIG + 5))?;
     big.extend_from_slice(b"-tail");
     model.insert(key("big"), Some(big));
+    // More than the memtables hold: every core flushes tables; some keys are then overwritten and deleted.
+    let bulk = |i: usize, round: u8| {
+        let mut v = format!("bulk:{i}:{round}:").into_bytes();
+        v.resize(BULK_VALUE, b'a' + round);
+        v
+    };
+    for chunk in (0..BULK).collect::<Vec<_>>().chunks(BULK_PIPELINE) {
+        let input: Vec<u8> =
+            chunk.iter().flat_map(|&i| resp(&[b"SET", format!("b:{i}").as_bytes(), &bulk(i, 0)])).collect();
+        expect_raw(addr, &input, &b"+OK\r\n".repeat(chunk.len()))?;
+    }
+    let input: Vec<u8> = (0..BULK / 8)
+        .flat_map(|i| {
+            if i % 2 == 0 {
+                resp(&[b"SET", format!("b:{}", i * 8).as_bytes(), &bulk(i * 8, 1)])
+            } else {
+                resp(&[b"DEL", format!("b:{}", i * 8).as_bytes()])
+            }
+        })
+        .collect();
+    let want: Vec<u8> =
+        (0..BULK / 8).flat_map(|i| if i % 2 == 0 { b"+OK\r\n".to_vec() } else { b":1\r\n".to_vec() }).collect();
+    expect_raw(addr, &input, &want)?;
+    for i in 0..BULK {
+        let v = match (i % 8, (i / 8) % 2) {
+            (0, 0) => Some(bulk(i, 1)),
+            (0, _) => None,
+            _ => Some(bulk(i, 0)),
+        };
+        model.insert(format!("b:{i}").into_bytes(), v);
+    }
     // The last acknowledged write.
     expect_cli(port, &["SET", "last", "1"], "OK")?;
     model.insert(key("last"), Some(key("1")));
@@ -223,11 +263,13 @@ mod tests {
 
     #[test]
     fn recovery_lines_are_summed_per_core() {
-        let out = "[INFO] kv: CPU 0: WAL recovered 12 records in 3 batches in 4 ms; next sector 9, LSN 13\n\
-                   [INFO] kv: CPU 1: WAL recovered 0 records in 0 batches in 1 ms; next sector 0, LSN 1\n\
+        let out = "[INFO] kv: CPU 0: WAL recovered 12 records (0 skipped: in tables) in 3 batches in 4 ms; 3 tables, \
+                   manifest generation 3; next sector 9, LSN 13\n\
+                   [INFO] kv: CPU 1: WAL recovered 0 records (2 skipped: in tables) in 0 batches in 1 ms; 0 tables, \
+                   manifest generation 0; next sector 0, LSN 1\n\
                    noise\n";
-        assert_eq!(recovered(out), (12, 2));
-        assert_eq!(recovered(""), (0, 0));
+        assert_eq!(recovered(out), (12, 2, vec![3, 0]));
+        assert_eq!(recovered(""), (0, 0, vec![]));
         // The kernel's line has the words this parses.
         let kernel = std::fs::read_to_string(crate::workspace_root().join("kernel/src/kv/wal.rs")).unwrap();
         assert!(kernel.contains("\"kv: CPU {c}: WAL recovered {} records"));

@@ -17,6 +17,7 @@ use core::{
 use smoltcp::storage::RingBuffer;
 
 mod hardening;
+mod lsm;
 mod wal;
 
 use super::{
@@ -486,7 +487,7 @@ fn every_command_and_its_errors() {
         (&[b"SELECT", b"9999999999"], b"-ERR value is out of range\r\n"),
         (&[b"COMMAND"], b"*0\r\n"),
         (&[b"COMMAND", b"DOCS"], b"*0\r\n"),
-        (&[b"COMMAND", b"COUNT"], b":19\r\n"),
+        (&[b"COMMAND", b"COUNT"], b":20\r\n"),
         (&[b"COMMAND", b"INFO"], b"-ERR unknown subcommand 'INFO'. Try COMMAND HELP.\r\n"),
         (&[b"HELLO", b"3"], b"-NOPROTO unsupported protocol version\r\n"),
         (&[b"HELLO", b"x"], b"-ERR Protocol version is not an integer or out of range\r\n"),

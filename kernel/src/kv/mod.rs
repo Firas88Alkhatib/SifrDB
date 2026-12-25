@@ -45,6 +45,7 @@
 //! docs). `init` recovers the logs into the stores before anything is served; the key hash's seed then comes from the
 //! disk.
 
+pub mod lsm;
 pub mod server;
 pub mod wal;
 
@@ -58,9 +59,11 @@ use core::{
     sync::atomic::{AtomicPtr, AtomicU64, Ordering},
 };
 
+use alloc::vec::Vec;
+
 use kvstore::{
     KvError, Loan, Memtables,
-    exec::{self, NoTables},
+    exec::{self, Known, NoTables},
     logged::NoLog,
 };
 use shard::KeyHasher;
@@ -91,8 +94,8 @@ pub fn hasher() -> KeyHasher {
     *HASHER.get().unwrap_or(&KeyHasher::new(0))
 }
 
-/// One core's memtables (`kvstore::Memtables`: the store; no tables exist yet, roadmap 7.3b-ii), used only by that
-/// core. `lent` refuses a nested borrow (a handler re-entering the server's own use of the store, which cannot happen
+/// One core's memtables (`kvstore::Memtables`: the active store and, with the WAL on, the frozen ones being flushed:
+/// `lsm`), used only by that core. `lent` refuses a nested borrow (a handler re-entering the server's own use of the store, which cannot happen
 /// today: the device poll and the mesh poll never nest).
 struct OwnedStore {
     lent: Cell<bool>,
@@ -139,7 +142,11 @@ pub(crate) fn seed() -> u64 {
 fn init_once(wal_on: impl FnOnce() -> bool) -> Result<(), &'static str> {
     static DONE: Once<Result<(), &'static str>> = Once::new();
     *DONE.call_once(|| {
-        let prepared = wal::prepare(wal_on())?;
+        let on = wal_on();
+        if on {
+            lsm::read_fw_cfg();
+        }
+        let prepared = wal::prepare(on)?;
         let seed = match &prepared {
             wal::Prepared::Off => crate::net::random_seed(),
             wal::Prepared::On { seed, .. } => *seed,
@@ -173,7 +180,7 @@ fn setup_store(cap: usize) -> u64 {
 
 /// Runs `f` on this core's memtables; `None` before `init` (or on a core without one).
 #[inline]
-fn with_store<R>(f: impl FnOnce(&mut Memtables) -> R) -> Option<R> {
+pub(crate) fn with_store<R>(f: impl FnOnce(&mut Memtables) -> R) -> Option<R> {
     let p = STORES.get(get_cpu_id())?.load(Ordering::Acquire);
     // SAFETY: a non-null pointer is this core's leaked `OwnedStore`, never freed; only this core uses it.
     let owned = unsafe { p.as_ref() }?;
@@ -203,7 +210,7 @@ pub(crate) fn set_memory_cap(cpu: usize, cap: usize) -> usize {
 pub(crate) use kvstore::exec::Op;
 
 /// The op of a request message's flags.
-fn op_from_flags(flags: u32) -> Option<Op> {
+pub(crate) fn op_from_flags(flags: u32) -> Option<Op> {
     Op::from_code((flags & 0xFF) as u8)
 }
 
@@ -253,6 +260,10 @@ pub(crate) enum Fail {
     WalFull,
     /// The owner's write-ahead log failed an I/O (`wal`).
     WalIo,
+    /// The owner's table area has no room for a flush (`lsm`).
+    DiskFull,
+    /// A read of the owner's tables failed, or a table write broke its engine (`lsm`).
+    TableIo,
 }
 
 impl Fail {
@@ -263,6 +274,8 @@ impl Fail {
             3 => Fail::Oom,
             5 => Fail::WalFull,
             6 => Fail::WalIo,
+            7 => Fail::DiskFull,
+            8 => Fail::TableIo,
             _ => Fail::Internal,
         }
     }
@@ -276,6 +289,8 @@ impl Fail {
             Fail::Internal => b"ERR internal error",
             Fail::WalFull => shard::command::ERR_WAL_FULL,
             Fail::WalIo => shard::command::ERR_WAL_IO,
+            Fail::DiskFull => shard::command::ERR_DISK_FULL,
+            Fail::TableIo => shard::command::ERR_TABLE_IO,
         }
     }
 }
@@ -309,6 +324,15 @@ pub(crate) enum Outcome {
         raw: usize,
         core: usize,
     },
+    /// KEYS's part of one core: `count` keys, encoded as RESP bulk strings back to back in a lent value (`raw` 0
+    /// and `len` 0 when there are none).
+    Keys {
+        ptr: *const u8,
+        len: usize,
+        raw: usize,
+        core: usize,
+        count: u64,
+    },
 }
 
 const R_OK: u64 = 0;
@@ -317,6 +341,7 @@ const R_INT: u64 = 2;
 const R_ERR: u64 = 3;
 const R_SMALL: u64 = 4;
 const R_LOAN: u64 = 5;
+const R_KEYS: u64 = 6;
 
 impl Outcome {
     /// A value's reply: copied if small, else lent.
@@ -367,6 +392,13 @@ impl Outcome {
                 p[2] = len as u64;
                 p[3] = raw as u64;
             }
+            Outcome::Keys { ptr, len, raw, core: _, count } => {
+                p[0] = R_KEYS;
+                p[1] = ptr as u64;
+                p[2] = len as u64;
+                p[3] = raw as u64;
+                p[4] = count;
+            }
         }
         p
     }
@@ -387,6 +419,9 @@ impl Outcome {
                 Outcome::Small { len: (p[1] as usize).min(SMALL) as u8, bytes }
             }
             R_LOAN => Outcome::Loan { ptr: p[1] as *const u8, len: p[2] as usize, raw: p[3] as usize, core: src },
+            R_KEYS => {
+                Outcome::Keys { ptr: p[1] as *const u8, len: p[2] as usize, raw: p[3] as usize, core: src, count: p[4] }
+            }
             _ => Outcome::Err(Fail::Internal),
         }
     }
@@ -394,40 +429,257 @@ impl Outcome {
 
 const _: () = assert!(SMALL == 4 * 8, "a small value fills payload[2..6]");
 
-/// A write that cannot run now for want of room in its owner's log batch (`wal`, backpressure): run it again later,
-/// after the batch in flight completes. Nothing changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Busy;
+/// What running a command on its owner did ([`execute`]).
+#[derive(Debug)]
+pub(crate) enum Ran {
+    /// Its outcome. The reply must wait for [`wal::tag`] to be durable.
+    Done(Outcome),
+    /// No room now (the log's batch, or `lsm`'s back-pressure): run it again later. Nothing changed.
+    Busy,
+    /// Deferred to a job of the LSM engine (a table read, a scan, or an earlier command on its key): give the job
+    /// its request with owned arguments (`lsm::submit`), or `lsm::cancel` it. Nothing changed yet.
+    Defer(lsm::Pending),
+}
 
-/// Runs `op` on this core's store (through its write-ahead log when that is on: `wal`). Shared by the requester's
-/// local path and the owner's handler. The reply it gives must wait for [`wal::tag`] to be durable.
-pub(crate) fn execute(op: Op, args: Args<'_>) -> Result<Outcome, Busy> {
+/// What [`run`] did with a command.
+enum Step {
+    Done(Outcome),
+    Busy,
+    /// An earlier deferred command holds one of its keys.
+    Wait,
+    /// A key must be read from the tables.
+    Read,
+    /// A merge scan was begun.
+    Scan(kvstore::scan::Scan),
+}
+
+/// What [`run_job`] did with a deferred command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JobRun {
+    /// Answered, or handed to a scan.
+    Done,
+    /// No room: run it again later (`lsm::retry`).
+    Busy,
+    /// A key must still be read from the tables (`lsm::to_read`).
+    Read,
+}
+
+/// Runs `op` on this core's store (through its write-ahead log and LSM engine when the log is on: `wal`, `lsm`).
+/// Shared by the requester's local path and the owner's handler.
+pub(crate) fn execute(op: Op, args: Args<'_>) -> Ran {
     let me = get_cpu_id();
-    let out = if wal::on() {
-        let bound = record_bound(op, &args, me);
-        let room = if bound == 0 { Ok(()) } else { wal::reserve(bound) };
-        match room {
-            Ok(()) => with_store(|m| {
-                wal::with_log(|log, scratch| {
-                    with_args(args, me, |a| outcome(exec::execute(m, Some(log), op, a, &NoTables, scratch)))
-                })
-            })
-            .flatten(),
-            Err(wal::Room::Busy) => return Err(Busy),
-            Err(wal::Room::Fail(f)) => Some(Outcome::Err(f)),
-        }
-    } else {
-        // Without a log no record is built: an empty scratch that never allocates.
-        with_store(|m| {
-            with_args(args, me, |a| {
-                outcome(exec::execute::<NoLog>(m, None, op, a, &NoTables, &mut alloc::vec::Vec::new()))
-            })
-        })
-    };
-    if let Some(c) = EXECUTED.get(me) {
+    let step = run(op, args, &NoTables, true);
+    if !matches!(step, Step::Busy)
+        && let Some(c) = EXECUTED.get(me)
+    {
         c.0.store(c.0.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
-    Ok(out.unwrap_or(Outcome::Err(Fail::Internal)))
+    let need = match step {
+        Step::Done(o) => return Ran::Done(o),
+        Step::Busy => return Ran::Busy,
+        Step::Wait => lsm::Need::Wait,
+        Step::Read => lsm::Need::Read,
+        Step::Scan(s) => lsm::Need::Scan(s),
+    };
+    lsm::reserve(&seq_keys(op, &args, me), need).map_or(Ran::Busy, Ran::Defer)
+}
+
+/// Runs a deferred command (job `id` of `lsm`) again, with the table states read for it (`known`): its keys are
+/// held, so it does not check the order again.
+pub(crate) fn run_job(id: u16, known: &dyn Known) -> JobRun {
+    let Some(m) = lsm::job_msg(id) else { return JobRun::Done };
+    let step =
+        with_request(&m, |op, args| run(op, args, known, false)).unwrap_or(Step::Done(Outcome::Err(Fail::Internal)));
+    match step {
+        Step::Done(o) => {
+            lsm::complete(id, o);
+            JobRun::Done
+        }
+        Step::Busy | Step::Wait => JobRun::Busy,
+        Step::Read => JobRun::Read,
+        Step::Scan(s) => {
+            if lsm::to_scan(id, s) {
+                JobRun::Done
+            } else {
+                JobRun::Busy
+            }
+        }
+    }
+}
+
+/// Runs `op` once (module docs of `lsm`): `fresh` commands first check the per-key order; writes make room first.
+fn run(op: Op, args: Args<'_>, known: &dyn Known, fresh: bool) -> Step {
+    let me = get_cpu_id();
+    if !wal::on() {
+        // Without a log no record is built (an empty scratch that never allocates) and no table exists.
+        let r = with_store(|m| {
+            with_args(args, me, |a| classify(exec::execute::<NoLog>(m, None, op, a, known, &mut Vec::new())))
+        });
+        return match r {
+            Some(Classified::Done(o)) => Step::Done(o),
+            Some(Classified::Scan) if op == Op::Keys => Step::Done(list_keys(pattern_of(&args))),
+            _ => Step::Done(Outcome::Err(Fail::Internal)),
+        };
+    }
+    if fresh && !lsm::idle() && lsm::conflicts(&seq_keys(op, &args, me)) {
+        return Step::Wait;
+    }
+    let bound = record_bound(op, &args, me);
+    if op.writes() {
+        match lsm::admit(mem_growth(op, &args), bound) {
+            Ok(()) => {}
+            Err(wal::Room::Busy) => return Step::Busy,
+            Err(wal::Room::Fail(f)) => return Step::Done(Outcome::Err(f)),
+        }
+    }
+    match if bound == 0 { Ok(()) } else { wal::reserve(bound) } {
+        Ok(()) => {}
+        Err(wal::Room::Busy) => return Step::Busy,
+        Err(wal::Room::Fail(f)) => return Step::Done(Outcome::Err(f)),
+    }
+    let r = with_store(|m| {
+        wal::with_log(|log, scratch| {
+            with_args(args, me, |a| classify(exec::execute(m, Some(log), op, a, known, scratch)))
+        })
+    })
+    .flatten();
+    match r {
+        None => Step::Done(Outcome::Err(Fail::Internal)),
+        Some(Classified::Done(o)) => {
+            if op == Op::FlushAll && matches!(o, Outcome::Ok) {
+                lsm::after_flush_all();
+            }
+            Step::Done(o)
+        }
+        Some(Classified::Busy) => Step::Busy,
+        Some(Classified::Read) => Step::Read,
+        Some(Classified::Scan) => {
+            let older = with_store(|m| m.has_older()).unwrap_or(false);
+            if op == Op::Keys && !older {
+                return Step::Done(list_keys(pattern_of(&args)));
+            }
+            let pattern = if op == Op::Keys { Some(pattern_of(&args)) } else { None };
+            match lsm::begin_scan(pattern) {
+                Ok(scan) => Step::Scan(scan),
+                Err(wal::Room::Busy) => Step::Busy,
+                Err(wal::Room::Fail(f)) => Step::Done(Outcome::Err(f)),
+            }
+        }
+    }
+}
+
+/// KEYS's pattern (its key argument).
+fn pattern_of<'a>(args: &Args<'a>) -> &'a [u8] {
+    match args {
+        Args::Key { key, .. } => key,
+        _ => b"*",
+    }
+}
+
+/// The keys the sequencer orders `op` by on core `me`.
+pub(crate) fn seq_keys(op: Op, args: &Args<'_>, me: usize) -> lsm::SeqKeys {
+    match (op, args) {
+        (Op::DbSize | Op::FlushAll | Op::Keys, _) => lsm::SeqKeys::ALL,
+        (_, Args::Key { hash, .. }) => lsm::SeqKeys::one(*hash),
+        (_, Args::Keys { keys, cores }) => {
+            let mut k = lsm::SeqKeys::NONE;
+            for key in keys.iter().filter(|k| shard::owner(k.hash, *cores) == me) {
+                k.push(key.hash);
+            }
+            k
+        }
+        _ => lsm::SeqKeys::ALL,
+    }
+}
+
+/// How much a write may grow the active store (an estimate for `lsm::admit`; the store's cap is the real check).
+fn mem_growth(op: Op, args: &Args<'_>) -> usize {
+    use kvstore::{entry_cost, value::HEADER};
+    match (op, args) {
+        (Op::Set | Op::SetNx | Op::SetXx | Op::GetSet | Op::Append, Args::Key { key, value, .. }) => {
+            entry_cost(key.len(), value.len() + HEADER)
+        }
+        (Op::IncrBy, Args::Key { key, .. }) => entry_cost(key.len(), 20 + HEADER),
+        (Op::Del, Args::Key { key, .. }) => entry_cost(key.len(), 0),
+        (Op::DelMany, Args::Keys { keys, .. }) => keys.iter().map(|k| entry_cost(k.len, 0)).sum(),
+        _ => 0,
+    }
+}
+
+/// KEYS over the active store alone (nothing lies below it): its matching keys, encoded.
+fn list_keys(pattern: &[u8]) -> Outcome {
+    let r = with_store(|m| {
+        let all = pattern == b"*";
+        let mut out = Vec::new();
+        let mut count = 0u64;
+        for (k, _) in m.active().iter() {
+            if all || kvstore::glob::keys_match(pattern, k) {
+                count += 1;
+                if !encode_bulk(&mut out, k) {
+                    return None;
+                }
+            }
+        }
+        Some((count, out))
+    })
+    .flatten();
+    match r {
+        Some((count, out)) => keys_value(count, &out),
+        None => Outcome::Err(Fail::Oom),
+    }
+}
+
+/// KEYS's part of a core from a scan's keys.
+pub(crate) fn keys_outcome<'a>(count: u64, keys: impl Iterator<Item = &'a [u8]>) -> Outcome {
+    let mut out = Vec::new();
+    for k in keys {
+        if !encode_bulk(&mut out, k) {
+            return Outcome::Err(Fail::Oom);
+        }
+    }
+    keys_value(count, &out)
+}
+
+/// Appends `$<len>\r\n<key>\r\n`; `false` without memory.
+fn encode_bulk(out: &mut Vec<u8>, key: &[u8]) -> bool {
+    let mut digits = [0u8; 20];
+    let mut n = key.len();
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let need = 1 + (digits.len() - at) + 2 + key.len() + 2;
+    if out.try_reserve(need).is_err() {
+        return false;
+    }
+    out.push(b'$');
+    out.extend_from_slice(&digits[at..]);
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(key);
+    out.extend_from_slice(b"\r\n");
+    true
+}
+
+/// KEYS's part as a lent value.
+fn keys_value(count: u64, encoded: &[u8]) -> Outcome {
+    let core = get_cpu_id();
+    if encoded.is_empty() {
+        return Outcome::Keys { ptr: core::ptr::null(), len: 0, raw: 0, core, count };
+    }
+    match kvstore::Value::try_from_slice(encoded) {
+        Ok(v) => {
+            let len = v.len();
+            let loan = v.into_loan();
+            let ptr = loan.as_slice().as_ptr();
+            Outcome::Keys { ptr, len, raw: loan.into_raw(), core, count }
+        }
+        Err(_) => Outcome::Err(Fail::Oom),
+    }
 }
 
 /// The keys of a multi-key command that core `me` owns (of `cores`), lent by the requester.
@@ -460,15 +712,24 @@ fn with_args<R>(args: Args<'_>, me: usize, f: impl FnOnce(exec::Args<'_>) -> R) 
     }
 }
 
-/// A command's result as it travels back (copied if small, else lent). A table read or a merge scan cannot be asked
-/// for: no tables exist yet (roadmap 7.3b-ii).
+/// What `kvstore::exec` did, as the kernel handles it.
+enum Classified {
+    Done(Outcome),
+    /// The log had no room before its checkpoint (back-pressure; `lsm::admit` normally sees it first).
+    Busy,
+    Read,
+    Scan,
+}
+
+/// A command's result as it travels back (copied if small, else lent), or what it needs first.
 #[inline]
-fn outcome<E: Into<Fail>>(e: exec::Exec<'_, E>) -> Outcome {
+fn classify<E: Into<Fail> + IsNeedsFlush>(e: exec::Exec<'_, E>) -> Classified {
     let o = match e {
         exec::Exec::Done(o) => o,
-        exec::Exec::Read(_) | exec::Exec::Scan => return Outcome::Err(Fail::Internal),
+        exec::Exec::Read(_) => return Classified::Read,
+        exec::Exec::Scan => return Classified::Scan,
     };
-    match o {
+    Classified::Done(match o {
         exec::Outcome::Ok => Outcome::Ok,
         exec::Outcome::Nil => Outcome::Nil,
         exec::Outcome::Int(v) => Outcome::Int(v),
@@ -487,7 +748,25 @@ fn outcome<E: Into<Fail>>(e: exec::Exec<'_, E>) -> Outcome {
             Err(_) => Outcome::Err(Fail::Oom),
         },
         exec::Outcome::Err(exec::Error::Kv(e)) => Outcome::Err(e.into()),
+        exec::Outcome::Err(exec::Error::Log(e)) if e.is_needs_flush() => return Classified::Busy,
         exec::Outcome::Err(exec::Error::Log(e)) => Outcome::Err(e.into()),
+    })
+}
+
+/// Whether a log refusal is back-pressure.
+trait IsNeedsFlush {
+    fn is_needs_flush(&self) -> bool;
+}
+
+impl IsNeedsFlush for core::convert::Infallible {
+    fn is_needs_flush(&self) -> bool {
+        match *self {}
+    }
+}
+
+impl IsNeedsFlush for wal::LogRefusal {
+    fn is_needs_flush(&self) -> bool {
+        *self == wal::LogRefusal::NeedsFlush
     }
 }
 
@@ -589,8 +868,12 @@ pub(crate) fn handle_request(src: usize, m: &Message) -> Reply {
     if wal::on() {
         return wal::on_request(src, m);
     }
-    // Without the log nothing is ever busy.
-    Reply::Now(reply_message(run_request(m).unwrap_or(Outcome::Err(Fail::Internal))))
+    // Without the log nothing is ever busy or deferred.
+    let outcome = match run_request(m) {
+        Ran::Done(o) => o,
+        _ => Outcome::Err(Fail::Internal),
+    };
+    Reply::Now(reply_message(outcome))
 }
 
 /// The reply message of `outcome` (the executing core goes into the flags).
@@ -602,17 +885,22 @@ pub(crate) fn reply_message(outcome: Outcome) -> Message {
 }
 
 /// Decodes a `KV` request and runs it here (`execute`).
-pub(crate) fn run_request(m: &Message) -> Result<Outcome, Busy> {
+pub(crate) fn run_request(m: &Message) -> Ran {
+    with_request(m, execute).unwrap_or(Ran::Done(Outcome::Err(Fail::Internal)))
+}
+
+/// Decodes a `KV` request and calls `f` with its op and arguments; `None` for an unknown op.
+fn with_request<R>(m: &Message, f: impl FnOnce(Op, Args<'_>) -> R) -> Option<R> {
     let p = &m.payload;
     match op_from_flags(m.flags) {
-        None => Ok(Outcome::Err(Fail::Internal)),
+        None => None,
         Some(op @ (Op::DelMany | Op::ExistsMany)) => {
             // SAFETY: the key list (`p[0]`, `p[1]` entries) and every key in it are memory the requester owns and
             // lends until it has read this request's answer (module docs).
             let keys = unsafe { slice::from_raw_parts(p[0] as *const KeyRef, p[1] as usize) };
-            execute(op, Args::Keys { keys, cores: p[2] as usize })
+            Some(f(op, Args::Keys { keys, cores: p[2] as usize }))
         }
-        Some(op @ (Op::DbSize | Op::FlushAll)) => execute(op, Args::None),
+        Some(op @ (Op::DbSize | Op::FlushAll)) => Some(f(op, Args::None)),
         Some(op) => {
             let inline = (m.flags >> INLINE_SHIFT & 0xFF) as usize;
             let mut bytes = [0u8; INLINE_KEY];
@@ -638,7 +926,65 @@ pub(crate) fn run_request(m: &Message) -> Result<Outcome, Busy> {
                     slice::from_raw_parts(nonnull(l.ptr as u64), l.len)
                 }
             };
-            execute(op, Args::Key { hash, key, value, n })
+            Some(f(op, Args::Key { hash, key, value, n }))
+        }
+    }
+}
+
+/// A request's key, for a table read: copied out of the message (an inline key) or lent by the requester.
+pub(crate) struct KeyBuf {
+    inline: [u8; INLINE_KEY],
+    ptr: *const u8,
+    len: usize,
+}
+
+impl KeyBuf {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        if self.ptr.is_null() {
+            &self.inline[..self.len.min(INLINE_KEY)]
+        } else {
+            // SAFETY: a lent key: memory the requester owns and lends until its request is answered (module docs);
+            // the job that reads it answers it only after its last use.
+            unsafe { slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+}
+
+/// The keys of a deferred request, for its table reads.
+pub(crate) enum ReqKeys {
+    One {
+        key: KeyBuf,
+    },
+    /// A lent key list (`n` entries; the keys of `cores` owners).
+    Many {
+        keys: *const KeyRef,
+        n: usize,
+        cores: usize,
+    },
+    None,
+}
+
+/// The keys of request `m` (`with_request`'s decoding).
+pub(crate) fn request_keys(m: &Message) -> ReqKeys {
+    let p = &m.payload;
+    match op_from_flags(m.flags) {
+        None | Some(Op::DbSize | Op::FlushAll) => ReqKeys::None,
+        Some(Op::DelMany | Op::ExistsMany) => {
+            ReqKeys::Many { keys: p[0] as *const KeyRef, n: p[1] as usize, cores: p[2] as usize }
+        }
+        Some(_) => {
+            let inline = (m.flags >> INLINE_SHIFT & 0xFF) as usize;
+            let mut key = KeyBuf { inline: [0; INLINE_KEY], ptr: core::ptr::null(), len: 0 };
+            if inline != 0 {
+                for (chunk, w) in key.inline.as_chunks_mut::<8>().0.iter_mut().zip(&p[..5]) {
+                    *chunk = w.to_le_bytes();
+                }
+                key.len = (inline - 1).min(INLINE_KEY);
+            } else {
+                key.ptr = nonnull(p[1]);
+                key.len = p[2] as usize;
+            }
+            ReqKeys::One { key }
         }
     }
 }

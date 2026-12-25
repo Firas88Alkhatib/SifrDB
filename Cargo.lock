@@ -13,6 +13,7 @@ dependencies = [
  "heap",
  "kv",
  "llfree",
+ "lsm",
  "netcfg",
  "nvme-core",
  "pci",

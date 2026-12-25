@@ -328,31 +328,67 @@ fn memory_returns_to_llfree_after_a_burst() {
 }
 
 /// A remote free lands on the owner's stack and the owner's next sleep collects it (the reactor calls `collect`): an
-/// AP's chunk filled by it, freed from here, goes back to LLFree without that AP allocating again.
+/// AP's chunks filled by it, freed from here, go back to LLFree without that AP allocating again.
+///
+/// The fill runs until the AP took `NEW` chunks of its own, not for a fixed byte count, and that count is the AP's own
+/// (not LLFree's free frames, which any core may move): a trimmed heap still holds chunks pinned by long-lived blocks
+/// (per-core cells allocated once and never freed, e.g. `kv::lsm`'s engine cell, allocated while that core's heap was
+/// full of store data), and their free units serve the first megabytes of a fill without a new frame. A fixed 4 MiB
+/// fill (one pinned chunk nearly empty: it fits in that chunk and about one new one) took only 512 frames once, and the
+/// collection check would then hold without any collection. The vector of pointers is this core's, so the AP's frees
+/// are blocks only.
 #[test_case]
 fn an_idle_core_collects_remote_frees() {
-    fn fill(_: usize) -> u64 {
-        // ~4 MiB of 2 KiB blocks: a couple of chunks of this core's own.
-        let v: Vec<Box<[u8; 2048]>> = (0..2048).map(|_| Box::new([7u8; 2048])).collect();
-        Box::into_raw(Box::new(v)) as u64
+    /// New chunks the fill takes: the collection check lets the AP keep two (its spare and its current span's).
+    const NEW: usize = 4;
+    /// 32 MiB of 2 KiB blocks at most (a fill that never takes `NEW` chunks fails instead of looping).
+    const MAX_BLOCKS: usize = 16 * 1024;
+    fn fill(arg: usize) -> u64 {
+        // SAFETY: `arg` is the caller's vector, untouched by it until `run_on` returned.
+        let v = unsafe { &mut *(arg as *mut Vec<Box<[u8; 2048]>>) };
+        let start = super::stats();
+        while super::stats().chunks < start.chunks + NEW {
+            assert!(v.len() < MAX_BLOCKS, "{} blocks took fewer than {NEW} chunks: {start:?}", v.len());
+            v.push(Box::new([7u8; 2048]));
+        }
+        info!(
+            "heap test: the fill took {} blocks for {NEW} new chunks; the trimmed AP held {} chunks, {} units in spans",
+            v.len(),
+            start.chunks,
+            start.units_in_spans
+        );
+        start.chunks as u64
+    }
+    fn chunks_here(_: usize) -> u64 {
+        super::stats().chunks as u64
     }
     let frames = get_frame_allocator();
     let ap = 1 % cpu_count();
     assert_ne!(ap, 0, "needs an AP");
+    let chunk_frames = CHUNK_SIZE / PAGE_SIZE;
+    let mut v: Vec<Box<[u8; 2048]>> = Vec::with_capacity(MAX_BLOCKS);
     trim_every_core();
     let before = frames.free_frames();
-    let p = crate::run_on(ap, fill, 0).expect("run_on") as *mut Vec<Box<[u8; 2048]>>;
-    let filled = frames.free_frames();
-    // SAFETY: the AP leaked the vector and handed it over.
-    drop(unsafe { Box::from_raw(p) });
-    // The AP sleeps (nothing to do) and collects: its chunks but the spare (and the current span's) go back.
+    let start = crate::run_on(ap, fill, &mut v as *mut Vec<Box<[u8; 2048]>> as usize).expect("run_on") as usize;
+    let filled = crate::run_on(ap, chunks_here, 0).expect("run_on") as usize;
+    assert_eq!(filled, start + NEW, "the AP's heap changed after the fill");
+    info!("heap test: LLFree gave the fill {} frames", before.saturating_sub(frames.free_frames()));
+    drop(v);
+    // The AP collects when it goes to sleep, not while it sleeps: frees that land after it fell asleep wait for its
+    // next wakeup (a long drop outlasts its idle spin). Each look at its chunk count (a call that allocates nothing)
+    // wakes it once after the last free; then it sleeps (nothing to do) and collects: its chunks but the spare (and the
+    // current span's) go back.
     let deadline = crate::time::now() + Duration::from_secs(5);
-    let chunk_frames = CHUNK_SIZE / PAGE_SIZE;
-    while frames.free_frames() + 2 * chunk_frames < before {
-        assert!(crate::time::now() < deadline, "the AP never collected: {} frames held", before - frames.free_frames());
+    let mut held = crate::run_on(ap, chunks_here, 0).expect("run_on") as usize;
+    while held > start + 2 || frames.free_frames() + 2 * chunk_frames < before {
+        assert!(
+            crate::time::now() < deadline,
+            "the AP never collected: it holds {held} chunks ({start} before the fill), LLFree lacks {} frames",
+            before.saturating_sub(frames.free_frames())
+        );
         core::hint::spin_loop();
+        held = crate::run_on(ap, chunks_here, 0).expect("run_on") as usize;
     }
-    assert!(before - filled >= 2048 * 2048 / PAGE_SIZE, "the fill took only {} frames", before - filled);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

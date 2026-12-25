@@ -100,6 +100,35 @@ fn barriers_wait_for_everything_and_hold_everything() {
     s.finish(t);
 }
 
+/// `cancel` withdraws a waiting or an active command as if it never arrived: its slot is free, later commands on its
+/// keys no longer wait for it; a stale ticket (finished, or cancelled twice) changes nothing.
+#[test]
+fn cancel_withdraws_a_waiting_or_active_command() {
+    let mut s: Sequencer<u32> = Sequencer::new(3).unwrap();
+    let active = s.hold(Keys::One(1), 0).unwrap();
+    let Ok(Admit::Wait(waiting)) = s.admit(Keys::One(1), 1) else { panic!() };
+    let Ok(Admit::Wait(later)) = s.admit(Keys::Many(&[1, 2]), 2) else { panic!() };
+    assert_eq!(s.admit(Keys::One(3), 3).and_then(|_| s.hold(Keys::One(3), 3)), Err(Full));
+    s.cancel(waiting);
+    assert_eq!(s.len(), 2, "the waiting command's slot is free");
+    assert_eq!(s.next_ready(), None, "the later one still waits for the active one");
+    s.cancel(active);
+    assert_eq!(s.next_ready(), Some((later, 2)), "nothing earlier holds key 1 any more");
+    s.cancel(waiting);
+    s.cancel(active);
+    assert_eq!(s.len(), 1, "stale tickets change nothing");
+    s.finish(later);
+    s.cancel(later);
+    assert!(s.is_idle());
+    // A slot freed by `cancel` is reused, and the reused slot's ticket is not the stale one.
+    let t = s.hold(Keys::One(4), 4).unwrap();
+    s.cancel(waiting);
+    s.cancel(active);
+    assert!(s.conflicts(Keys::One(4)));
+    s.finish(t);
+    assert!(s.is_idle());
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The ordering check
 

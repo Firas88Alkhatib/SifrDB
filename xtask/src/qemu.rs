@@ -67,6 +67,9 @@ pub struct QemuOptions {
     pub user_mq: bool,
     /// The durability switch passed to the kernel (`--wal`; fw_cfg `WAL_FW_CFG`).
     pub wal: Wal,
+    /// The memtable size in MiB at which a core freezes its store and flushes it (`--memtable`; fw_cfg
+    /// `MEMTABLE_FW_CFG`; `None`: the kernel's default).
+    pub memtable: Option<u32>,
     /// Which NVMe image backs the controller.
     pub disk: NvmeDisk,
 }
@@ -101,6 +104,20 @@ impl Wal {
 
 /// fw_cfg file with the durability switch (`kernel/src/kv/wal.rs`, `WAL_FILE`).
 pub const WAL_FW_CFG: &str = "opt/sifrdb/wal";
+
+/// fw_cfg file with the memtable size in MiB (`kernel/src/kv/lsm.rs`, `MEMTABLE_FILE`).
+pub const MEMTABLE_FW_CFG: &str = "opt/sifrdb/memtable";
+/// The largest `--memtable` the kernel accepts, in MiB.
+pub const MAX_MEMTABLE_MIB: u32 = 1024;
+
+/// `--memtable`'s value: MiB in `1..=MAX_MEMTABLE_MIB`.
+pub fn parse_memtable(value: &str) -> std::result::Result<u32, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|m| (1..=MAX_MEMTABLE_MIB).contains(m))
+        .ok_or_else(|| format!("`--memtable` needs MiB in 1-{MAX_MEMTABLE_MIB}, got `{value}`"))
+}
 
 /// The NVMe controller's backing image.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -800,6 +817,9 @@ fn qemu_args(
         .map(str::to_owned),
     );
     args.extend(fw_cfg_string_args(WAL_FW_CFG, opts.wal.name()));
+    if let Some(mib) = opts.memtable {
+        args.extend(fw_cfg_string_args(MEMTABLE_FW_CFG, &mib.to_string()));
+    }
     match opts.net {
         Net::User => {
             args.extend(["-netdev".to_owned(), netdev(opts.hostfwd, opts.redis_fwd)]);
@@ -1211,6 +1231,7 @@ mod tests {
                 net: Net::User,
                 user_mq: false,
                 wal: Wal::On,
+                memtable: None,
                 disk: NvmeDisk::Scratch,
             },
             false,
@@ -1322,6 +1343,26 @@ mod tests {
         let kernel = fs::read_to_string(crate::workspace_root().join("kernel/src/kv/wal.rs")).unwrap();
         assert!(kernel.contains(&format!("pub const WAL_FILE: &str = \"{WAL_FW_CFG}\";")));
         assert!(kernel.contains("None | Some(\"on\") => true,") && kernel.contains("Some(\"off\") => false,"));
+    }
+
+    /// `--memtable` reaches the kernel through fw_cfg only when given; the kernel reads the same file and range.
+    #[test]
+    fn the_memtable_size() {
+        let line = |opts| {
+            qemu_args(Accel::Kvm, opts, false, Path::new("c"), Path::new("v"), Path::new("i"), Path::new("/t/n.img"))
+                .join(" ")
+        };
+        assert!(!line(QemuOptions::default()).contains(MEMTABLE_FW_CFG));
+        let small = QemuOptions { memtable: Some(2), ..QemuOptions::default() };
+        assert!(line(small).contains(" -fw_cfg name=opt/sifrdb/memtable,string=2 "));
+        assert_eq!(parse_memtable("1"), Ok(1));
+        assert_eq!(parse_memtable("1024"), Ok(1024));
+        for bad in ["0", "1025", "-1", "x", ""] {
+            assert!(parse_memtable(bad).unwrap_err().contains("1-1024"), "{bad}");
+        }
+        let kernel = fs::read_to_string(crate::workspace_root().join("kernel/src/kv/lsm.rs")).unwrap();
+        assert!(kernel.contains(&format!("pub const MEMTABLE_FILE: &str = \"{MEMTABLE_FW_CFG}\";")));
+        assert!(kernel.contains(&format!("Ok(mib @ 1..={MAX_MEMTABLE_MIB})")));
     }
 
     /// A persistent image is created blank at the full size, private to this process and number, and removed.

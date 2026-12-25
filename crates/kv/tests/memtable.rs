@@ -209,6 +209,15 @@ fn multi_key_commands_ask_per_key_and_apply_at_once() {
         exec::execute::<NoLog>(&mut mem, None, Op::DbSize, Args::None, &NoTables, &mut scratch),
         Exec::Scan
     ));
+    // KEYS is always a scan (the caller lists memory alone when nothing is older), writes nothing, and has its code.
+    let before = (mem.active().entries(), log.0.len());
+    assert!(matches!(
+        exec::execute(&mut mem, Some(&mut log), Op::Keys, key_args(b"*", b"", 0), &NoTables, &mut scratch),
+        Exec::Scan
+    ));
+    assert_eq!((mem.active().entries(), log.0.len()), before);
+    assert!(!Op::Keys.writes());
+    assert_eq!(Op::from_code(Op::Keys.code()), Some(Op::Keys));
 }
 
 /// With older data, a delete of a key in memory leaves a tombstone, charged as an entry with an empty value; the

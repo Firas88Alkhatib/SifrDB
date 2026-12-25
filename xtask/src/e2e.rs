@@ -153,13 +153,14 @@ pub fn run_images(
         let restart = release.map(|image| {
             let log = Tagged::new(log, "restart");
             s.spawn(move || {
-                let n = e2e_restart::run(image, boot_timeout, &log).map_err(|e| e.to_string())?;
+                let n = e2e_restart::run(image, boot_timeout, crash.memtable, &log).map_err(|e| e.to_string())?;
                 log.line(&format!(
-                    "e2e: ok: {} keys read back after SIGKILL and reboot; {} records replayed on {} cores; reboot to \
-                     marker {:.1} s",
+                    "e2e: ok: {} keys read back after SIGKILL and reboot; {} records replayed on {} cores, {} tables; \
+                     reboot to marker {:.1} s",
                     n.keys,
                     n.replayed,
                     n.cores,
+                    n.tables,
                     secs(n.reboot)
                 ));
                 Ok(n)

@@ -200,6 +200,19 @@ impl<T: Copy> Sequencer<T> {
         }
     }
 
+    /// Withdraws the command of `t`, waiting or active (a caller that registered it and then could not keep it, e.g.
+    /// no memory to hold its arguments): as if it never arrived. A stale ticket is ignored.
+    pub fn cancel(&mut self, t: Ticket) {
+        if let Some(s) = self.slots.get_mut(t.slot as usize)
+            && s.state != State::Free
+            && s.seq == t.seq
+        {
+            s.state = State::Free;
+            s.item = None;
+            self.used -= 1;
+        }
+    }
+
     /// The earliest waiting command that may run now (no earlier active or waiting command shares a key): it becomes
     /// active, holding its keys until [`finish`](Self::finish). Call until `None` after each `finish`.
     pub fn next_ready(&mut self) -> Option<(Ticket, T)> {

@@ -91,8 +91,8 @@ use smoltcp::{
 };
 
 use super::{
-    Args, Fail, INLINE_KEY, KeyArg, KeyRef, Lent, Op, Outcome, RELEASE_BATCH, bare_message, execute, key_message,
-    keys_message, release_local,
+    Args, Fail, INLINE_KEY, KeyArg, KeyRef, Lent, Op, Outcome, RELEASE_BATCH, Ran, bare_message, execute, key_message,
+    keys_message, lsm, release_local,
 };
 use crate::{
     cpu::{cpu_count, get_cpu_id, smp::call::MAX_CPUS},
@@ -364,6 +364,8 @@ enum Reply {
     Buf,
     /// A bulk string streamed from lent bytes (a value's loan, or the request's own copy of ECHO/PING's argument).
     Bulk { ptr: *const u8, len: usize, loan: Option<(usize, usize)> },
+    /// KEYS's array of `count` keys: the parts the connection's fan-out collected (`Fan::keys`), streamed in order.
+    Keys { count: u64 },
 }
 
 /// The owned memory a request's lent arguments live in until its slot retires (module docs).
@@ -399,6 +401,8 @@ enum SlotState {
     },
     /// The connection's fan-out (`Fan`) answers it.
     Fan,
+    /// Deferred on this core (`lsm`: a table read, a scan, an earlier command on its key): the job answers it.
+    Job(lsm::Pending),
 }
 
 /// One request in flight on a connection.
@@ -482,6 +486,8 @@ impl Slot {
                 self.reply = Reply::Bulk { ptr, len, loan: Some((core, raw)) };
                 self.state = SlotState::Ready;
             }
+            // Only a fan-out collects KEYS's parts (`Fan::take`).
+            Outcome::Keys { .. } => self.error(b"ERR internal error"),
         }
     }
 
@@ -506,6 +512,8 @@ impl Slot {
                 debug_assert_eq!(n, self.buf_len);
                 true
             }
+            // Written by `Conn::retire` with its fan-out's parts.
+            Reply::Keys { .. } => false,
             Reply::Bulk { ptr, len, .. } => {
                 let mut hdr = [0u8; 24];
                 let mut e = Encoder::new(&mut hdr, Proto::Resp2);
@@ -650,10 +658,31 @@ enum Dispatch {
 enum Part {
     Idle,
     Waiting(Message),
-    Sent { msg: Message, req: Request },
+    Sent {
+        msg: Message,
+        req: Request,
+    },
+    /// This core's part, deferred (`lsm`).
+    Local(lsm::Pending),
 }
 
-/// A command run on several cores at once (multi-key DEL/EXISTS, DBSIZE, FLUSHALL), at most one per connection.
+/// A fan-out's local part as it ran.
+enum LocalPart {
+    Done(Outcome),
+    Job(lsm::Pending),
+}
+
+/// A KEYS part: a lent value (`ptr`, `len`) of `core`, its loan `raw`.
+#[derive(Clone, Copy)]
+struct KeysPart {
+    ptr: *const u8,
+    len: usize,
+    raw: usize,
+    core: usize,
+}
+
+/// A command run on several cores at once (multi-key DEL/EXISTS, DBSIZE, FLUSHALL, KEYS), at most one per
+/// connection.
 struct Fan {
     parts: Box<[Part]>,
     /// Parts not answered yet.
@@ -662,6 +691,84 @@ struct Fan {
     sum: i64,
     op: Op,
     fail: Option<Fail>,
+    /// The log tag of a deferred local part (the reply waits for it).
+    lsn: u64,
+    /// KEYS: keys counted, and each core's part (kept until the reply is written).
+    count: u64,
+    keys: Box<[Option<KeysPart>]>,
+}
+
+impl Fan {
+    /// Takes core `core`'s outcome into the result.
+    fn take(&mut self, core: usize, o: Outcome) {
+        match o {
+            Outcome::Int(v) => self.sum += v,
+            Outcome::Ok => {}
+            Outcome::Err(f) => self.fail = Some(f),
+            Outcome::Keys { ptr, len, raw, core: owner, count } => {
+                self.count += count;
+                if raw != 0
+                    && let Some(k) = self.keys.get_mut(core)
+                {
+                    *k = Some(KeysPart { ptr, len, raw, core: owner });
+                }
+            }
+            _ => self.fail = Some(Fail::Internal),
+        }
+    }
+
+    /// Gives KEYS's loans back (queued for their owners); `false` if the release queue had no room for all (the rest
+    /// stays, retry later).
+    fn release_keys(&mut self, sh: &mut Shared) -> bool {
+        for k in self.keys.iter_mut() {
+            if let Some(part) = *k {
+                if !sh.release_room(part.core) {
+                    return false;
+                }
+                sh.release(part.core, part.raw);
+                *k = None;
+            }
+        }
+        true
+    }
+}
+
+/// Writes as much of KEYS's reply (`*count`, then each part's bulk strings) as fits; whether all of it is queued.
+fn write_keys(sent: &mut usize, count: u64, parts: &[Option<KeysPart>], pipe: &mut impl Pipe) -> bool {
+    let mut hdr = [0u8; 24];
+    let mut e = Encoder::new(&mut hdr, Proto::Resp2);
+    // 24 bytes hold `*` + 20 digits + CRLF.
+    let _ = e.array(count as usize);
+    let h = e.len();
+    let total = h + parts.iter().flatten().map(|p| p.len).sum::<usize>();
+    while *sent < total {
+        let room = pipe.tx_room();
+        if room == 0 {
+            return false;
+        }
+        let piece: &[u8] = if *sent < h {
+            &hdr[*sent..h]
+        } else {
+            let mut at = *sent - h;
+            let mut piece: &[u8] = &[];
+            for p in parts.iter().flatten() {
+                if at < p.len {
+                    // SAFETY: a KEYS part's lent value: its owner changes and frees nothing it lent until the loan
+                    // goes back, after the reply is written.
+                    piece = unsafe { slice::from_raw_parts(p.ptr.add(at), p.len - at) };
+                    break;
+                }
+                at -= p.len;
+            }
+            piece
+        };
+        let n = pipe.tx_write(&piece[..piece.len().min(room)]);
+        if n == 0 {
+            return false;
+        }
+        *sent += n;
+    }
+    true
 }
 
 /// Cores a pass must not send to any more on this connection (an earlier request to them is still unsent).
@@ -738,7 +845,16 @@ impl Conn {
             arena: None,
             lent: 0,
             keys: vec![KeyRef::default(); MAX_ARGS].into_boxed_slice(),
-            fan: Fan { parts: (0..cores).map(|_| Part::Idle).collect(), open: 0, sum: 0, op: Op::DbSize, fail: None },
+            fan: Fan {
+                parts: (0..cores).map(|_| Part::Idle).collect(),
+                open: 0,
+                sum: 0,
+                op: Op::DbSize,
+                fail: None,
+                lsn: 0,
+                count: 0,
+                keys: (0..cores).map(|_| None).collect(),
+            },
             inflight: vec![0; cores].into_boxed_slice(),
             id: 0,
             wal_wait: false,
@@ -857,19 +973,35 @@ impl Conn {
             let idx = self.slot_index(i);
             if matches!(self.slots[idx].state, SlotState::Fan) {
                 if self.fan_progress(sh, &mut blocked) {
+                    if self.fan.fail.is_some() && !self.fan.release_keys(sh) {
+                        // KEYS's other parts go back first (next pass if the release queue is full).
+                        continue;
+                    }
                     let fan = &self.fan;
-                    let o = match (fan.fail, fan.op) {
-                        // A core refused its part (e.g. its WAL is full): the client gets that error, though the
+                    let slot = &mut self.slots[idx];
+                    slot.lsn = slot.lsn.max(fan.lsn);
+                    match (fan.fail, fan.op) {
+                        // A core refused its part (e.g. its disk is full): the client gets that error, though the
                         // other cores applied theirs (atomic per core only: `wal`'s module docs, "Writes").
-                        (Some(f), _) => Outcome::Err(f),
-                        (None, Op::FlushAll) => Outcome::Ok,
-                        (None, _) => Outcome::Int(fan.sum),
-                    };
-                    self.slots[idx].outcome(o);
+                        (Some(f), _) => slot.outcome(Outcome::Err(f)),
+                        (None, Op::FlushAll) => slot.outcome(Outcome::Ok),
+                        (None, Op::Keys) => {
+                            slot.reply = Reply::Keys { count: fan.count };
+                            slot.state = SlotState::Ready;
+                        }
+                        (None, _) => slot.outcome(Outcome::Int(fan.sum)),
+                    }
                 }
                 continue;
             }
             let slot = &mut self.slots[idx];
+            if let SlotState::Job(p) = slot.state {
+                if let Some((o, lsn)) = lsm::take(p) {
+                    slot.outcome(o);
+                    slot.lsn = lsn;
+                }
+                continue;
+            }
             if let SlotState::Waiting { dst, msg } = slot.state {
                 if self.dead {
                     continue;
@@ -912,7 +1044,17 @@ impl Conn {
     /// Advances the fan-out; whether it is complete.
     fn fan_progress(&mut self, sh: &mut Shared, blocked: &mut Blocked) -> bool {
         let (fan, inflight, dead) = (&mut self.fan, &mut self.inflight, self.dead);
-        for (dst, part) in fan.parts.iter_mut().enumerate() {
+        for dst in 0..fan.parts.len() {
+            if let Part::Local(p) = fan.parts[dst] {
+                if let Some((o, lsn)) = lsm::take(p) {
+                    fan.lsn = fan.lsn.max(lsn);
+                    fan.take(dst, o);
+                    fan.parts[dst] = Part::Idle;
+                    fan.open -= 1;
+                }
+                continue;
+            }
+            let part = &mut fan.parts[dst];
             if let Part::Waiting(msg) = *part {
                 if dead {
                     continue;
@@ -934,14 +1076,9 @@ impl Conn {
                 match polled {
                     Poll::Ready(Ok(reply)) => {
                         sh.return_credit(inflight, dst);
-                        match Outcome::from_reply(dst, &reply) {
-                            Outcome::Int(v) => fan.sum += v,
-                            Outcome::Ok => {}
-                            Outcome::Err(f) => fan.fail = Some(f),
-                            _ => fan.fail = Some(Fail::Internal),
-                        }
                         *part = Part::Idle;
                         fan.open -= 1;
+                        fan.take(dst, Outcome::from_reply(dst, &reply));
                     }
                     Poll::Ready(Err(RequestError::Busy)) => {
                         sh.return_credit(inflight, dst);
@@ -977,14 +1114,26 @@ impl Conn {
                 if !super::wal::failed() {
                     break;
                 }
+                if matches!(slot.reply, Reply::Keys { .. }) && !self.fan.release_keys(sh) {
+                    break;
+                }
                 slot.fail_wal(sh);
             }
             let before = slot.sent;
             if let Some(p) = pipe.as_deref_mut()
                 && !self.dead
-                && !slot.write(p)
             {
-                worked |= slot.sent != before;
+                let all = match slot.reply {
+                    Reply::Keys { count } => write_keys(&mut slot.sent, count, &self.fan.keys, p),
+                    _ => slot.write(p),
+                };
+                if !all {
+                    worked |= slot.sent != before;
+                    break;
+                }
+            }
+            if matches!(slot.reply, Reply::Keys { .. }) && !self.fan.release_keys(sh) {
+                // Retire later (`sent` stays: nothing is written twice).
                 break;
             }
             if let Reply::Bulk { loan: Some((core, raw)), .. } = slot.reply {
@@ -1411,12 +1560,13 @@ impl Conn {
             },
             Cmd::Append => Some((Op::Append, a(2), 0)),
             Cmd::Strlen => Some((Op::Strlen, NONE, 0)),
-            Cmd::DbSize => return self.fan_all(sh, idx, Op::DbSize),
+            Cmd::DbSize => return self.fan_all(sh, idx, Op::DbSize, None, lin, scratch_used),
+            Cmd::Keys => return self.fan_all(sh, idx, Op::Keys, Some(a(1)), lin, scratch_used),
             Cmd::FlushAll => {
                 let ok = argc == 1
                     || (argc == 2 && (a(1).eq_ignore_ascii_case(b"sync") || a(1).eq_ignore_ascii_case(b"async")));
                 if ok {
-                    return self.fan_all(sh, idx, Op::FlushAll);
+                    return self.fan_all(sh, idx, Op::FlushAll, None, lin, scratch_used);
                 }
                 slot.error(command::ERR_SYNTAX);
                 None
@@ -1429,20 +1579,61 @@ impl Conn {
         let owner = shard::owner(hash, sh.cores);
         if owner == sh.me {
             // Runs now, on the request's bytes where they are.
-            let Ok(outcome) = execute(op, Args::Key { hash, key, value, n }) else { return self.wal_busy(sh) };
-            self.slots[idx].outcome(outcome);
-            self.slots[idx].lsn = super::wal::tag();
-            return Dispatch::Done;
+            match execute(op, Args::Key { hash, key, value, n }) {
+                Ran::Done(outcome) => {
+                    self.slots[idx].outcome(outcome);
+                    self.slots[idx].lsn = super::wal::tag();
+                    return Dispatch::Done;
+                }
+                Ran::Busy => return self.wal_busy(sh),
+                Ran::Defer(p) => {
+                    // Deferred: its arguments must outlive the request's bytes in the socket, as a remote one's.
+                    return match self.key_request(sh, idx, op, hash, key, value, n, lin, scratch_used) {
+                        Ok((msg, took)) => {
+                            lsm::submit(p, msg, lsm::Target::Local);
+                            self.slots[idx].state = SlotState::Job(p);
+                            if took { Dispatch::TookLin } else { Dispatch::Done }
+                        }
+                        Err(d) => {
+                            lsm::cancel(p);
+                            d
+                        }
+                    };
+                }
+            }
         }
+        match self.key_request(sh, idx, op, hash, key, value, n, lin, scratch_used) {
+            Ok((msg, took)) => {
+                self.slots[idx].state = SlotState::Waiting { dst: owner, msg };
+                if took { Dispatch::TookLin } else { Dispatch::Done }
+            }
+            Err(d) => d,
+        }
+    }
+
+    /// The request message of a one-key command, its lent arguments placed in slot `idx`'s home (module docs), and
+    /// whether the linearization buffer was handed over. `Err`: the arena is full (the slot is given back: `Retry`)
+    /// or memory ran out (the slot answers `-OOM`).
+    #[allow(clippy::too_many_arguments)]
+    fn key_request(
+        &mut self,
+        sh: &mut Shared,
+        idx: usize,
+        op: Op,
+        hash: u64,
+        key: &[u8],
+        value: &[u8],
+        n: i64,
+        lin: Option<LinBuf>,
+        scratch_used: bool,
+    ) -> Result<(Message, bool), Dispatch> {
         let long_key = key.len() > INLINE_KEY;
         let records = if value.is_empty() { 0 } else { size_of::<Lent>() + 8 };
         let need = records
             + if long_key { lent_size(key.len()) } else { 0 }
             + if value.is_empty() { 0 } else { lent_size(value.len()) };
         if need == 0 {
-            let msg = key_message(op, hash, KeyArg::Inline(key), ptr::null(), n);
-            self.slots[idx].state = SlotState::Waiting { dst: owner, msg };
-            return Dispatch::Done;
+            return Ok((key_message(op, hash, KeyArg::Inline(key), ptr::null(), n), false));
         }
         match self.place(need, records, lin, scratch_used) {
             Placed::At(mut w, home, took) => {
@@ -1457,17 +1648,16 @@ impl Conn {
                     unsafe { r.write(Lent { ptr, len: value.len() }) };
                     r.cast_const()
                 };
-                self.slots[idx].state = SlotState::Waiting { dst: owner, msg: key_message(op, hash, karg, record, n) };
                 self.set_home(idx, home);
-                if took { Dispatch::TookLin } else { Dispatch::Done }
+                Ok((key_message(op, hash, karg, record, n), took))
             }
             Placed::Full => {
                 self.unpush_slot(sh);
-                Dispatch::Retry
+                Err(Dispatch::Retry)
             }
             Placed::Oom => {
                 self.slot_oom(idx);
-                Dispatch::Done
+                Err(Dispatch::Done)
             }
         }
     }
@@ -1535,22 +1725,32 @@ impl Conn {
         }
         if !any_remote {
             // Only this core's keys: run here and now, from the request's bytes.
-            let Ok(local) = execute(op, Args::Keys { keys: &self.keys[..n], cores: sh.cores }) else {
-                return self.wal_busy(sh);
-            };
-            self.slots[idx].outcome(local);
-            self.slots[idx].lsn = super::wal::tag();
-            return Dispatch::Done;
+            match execute(op, Args::Keys { keys: &self.keys[..n], cores: sh.cores }) {
+                Ran::Done(local) => {
+                    self.slots[idx].outcome(local);
+                    self.slots[idx].lsn = super::wal::tag();
+                    return Dispatch::Done;
+                }
+                Ran::Busy => return self.wal_busy(sh),
+                // Deferred: it runs again below on keys placed in its home (nothing changed so far).
+                Ran::Defer(p) => lsm::cancel(p),
+            }
         }
-        // The local part runs below, after its home is taken: room in the WAL first, so it cannot be busy then.
-        if op == Op::DelMany && super::wal::on() {
-            // 0: no key here, nothing to log (and nothing to refuse).
-            let bound = super::del_many_bound(&self.keys[..n], sh.cores, sh.me);
-            match if bound == 0 { Ok(()) } else { super::wal::reserve(bound) } {
-                Ok(()) => {}
-                Err(super::wal::Room::Busy) => return self.wal_busy(sh),
-                // `execute` refuses it again below, with this error.
-                Err(super::wal::Room::Fail(_)) => {}
+        // The local part runs below, after its home is taken: room in the WAL first, and a job for it should it be
+        // deferred or find no room, so nothing placed has to be taken back.
+        if super::wal::on() {
+            if !lsm::job_free() {
+                return self.wal_busy(sh);
+            }
+            if op == Op::DelMany {
+                // 0: no key here, nothing to log (and nothing to refuse).
+                let bound = super::del_many_bound(&self.keys[..n], sh.cores, sh.me);
+                match if bound == 0 { Ok(()) } else { super::wal::reserve(bound) } {
+                    Ok(()) => {}
+                    Err(super::wal::Room::Busy) => return self.wal_busy(sh),
+                    // `execute` refuses it again below, with this error.
+                    Err(super::wal::Room::Fail(_)) => {}
+                }
             }
         }
         let records = n * size_of::<KeyRef>() + 8;
@@ -1575,26 +1775,85 @@ impl Conn {
         // SAFETY: the `n` entries were just written; from here they are only read (here and by the owners) until the
         // slot retires.
         let keys = unsafe { slice::from_raw_parts(list.cast_const(), n) };
-        // Room was reserved above: never busy here.
-        let local = execute(op, Args::Keys { keys, cores: sh.cores }).unwrap_or(Outcome::Err(Fail::Internal));
-        self.slots[idx].lsn = super::wal::tag();
         let msg = keys_message(op, list.cast_const(), n, sh.cores);
+        let args = Args::Keys { keys, cores: sh.cores };
+        let seq = super::seq_keys(op, &args, sh.me);
+        let local = self.local_part(execute(op, args), msg, &seq);
+        self.slots[idx].lsn = super::wal::tag();
         self.set_home(idx, home);
         self.start_fan(idx, op, local, |c| remote.has(c), msg);
         if took { Dispatch::TookLin } else { Dispatch::Done }
     }
 
-    /// DBSIZE / FLUSHALL: this core's part at once, every other core's by request.
-    fn fan_all(&mut self, sh: &mut Shared, idx: usize, op: Op) -> Dispatch {
-        let Ok(local) = execute(op, Args::None) else { return self.wal_busy(sh) };
-        self.slots[idx].lsn = super::wal::tag();
-        if sh.cores == 1 {
-            self.slots[idx].outcome(local);
-            return Dispatch::Done;
+    /// A fan-out's local part as `execute` ran it (`msg`: its request with owned arguments, `keys` the keys it holds
+    /// in the sequencer): a job if deferred, or queued to run again when room frees (`lsm::submit_retry`, which holds
+    /// its keys so that no later command on them overtakes it; the caller made sure a job is free).
+    fn local_part(&mut self, ran: Ran, msg: Message, keys: &lsm::SeqKeys) -> LocalPart {
+        match ran {
+            Ran::Done(o) => LocalPart::Done(o),
+            Ran::Defer(p) => {
+                lsm::submit(p, msg, lsm::Target::Local);
+                LocalPart::Job(p)
+            }
+            Ran::Busy => match lsm::submit_retry(keys, msg, lsm::Target::Local) {
+                Some(p) => LocalPart::Job(p),
+                None => LocalPart::Done(Outcome::Err(Fail::Internal)),
+            },
         }
+    }
+
+    /// DBSIZE / FLUSHALL / KEYS of `pattern`: this core's part at once (or deferred), every other core's by request.
+    fn fan_all(
+        &mut self,
+        sh: &mut Shared,
+        idx: usize,
+        op: Op,
+        pattern: Option<&[u8]>,
+        lin: Option<LinBuf>,
+        scratch_used: bool,
+    ) -> Dispatch {
+        let args = match pattern {
+            Some(p) => Args::Key { hash: 0, key: p, value: &[], n: 0 },
+            None => Args::None,
+        };
+        let ran = execute(op, args);
+        if matches!(ran, Ran::Busy) {
+            return self.wal_busy(sh);
+        }
+        let cancel = |ran: &Ran| {
+            if let Ran::Defer(p) = *ran {
+                lsm::cancel(p);
+            }
+        };
+        // KEYS's pattern travels inline or is lent from the request's home.
+        let mut took = false;
+        let msg = match pattern {
+            None => bare_message(op),
+            Some(p) if p.len() <= INLINE_KEY => key_message(op, 0, KeyArg::Inline(p), ptr::null(), 0),
+            Some(p) => match self.place(lent_size(p.len()), 0, lin, scratch_used) {
+                Placed::At(mut w, home, t) => {
+                    let ptr = w.bytes(p);
+                    self.set_home(idx, home);
+                    took = t;
+                    key_message(op, 0, KeyArg::Lent { ptr, len: p.len() }, ptr::null(), 0)
+                }
+                Placed::Full => {
+                    cancel(&ran);
+                    self.unpush_slot(sh);
+                    return Dispatch::Retry;
+                }
+                Placed::Oom => {
+                    cancel(&ran);
+                    self.slot_oom(idx);
+                    return Dispatch::Done;
+                }
+            },
+        };
+        self.slots[idx].lsn = super::wal::tag();
+        let local = self.local_part(ran, msg, &lsm::SeqKeys::ALL);
         let me = sh.me;
-        self.start_fan(idx, op, local, |c| c != me, bare_message(op));
-        Dispatch::Done
+        self.start_fan(idx, op, local, |c| c != me, msg);
+        if took { Dispatch::TookLin } else { Dispatch::Done }
     }
 
     /// The request just taken found no room in the WAL (`kv::Busy`): its slot is given back and it is parsed again on
@@ -1608,19 +1867,27 @@ impl Conn {
         Dispatch::Retry
     }
 
-    fn start_fan(&mut self, idx: usize, op: Op, local: Outcome, to: impl Fn(usize) -> bool, msg: Message) {
+    fn start_fan(&mut self, idx: usize, op: Op, local: LocalPart, to: impl Fn(usize) -> bool, msg: Message) {
+        let me = get_cpu_id();
         let fan = &mut self.fan;
         fan.op = op;
         fan.fail = None;
         fan.sum = 0;
         fan.open = 0;
+        fan.lsn = 0;
+        fan.count = 0;
+        fan.keys.iter_mut().for_each(|k| *k = None);
         match local {
-            Outcome::Int(v) => fan.sum = v,
-            Outcome::Err(f) => fan.fail = Some(f),
-            _ => {}
+            LocalPart::Done(o) => fan.take(me, o),
+            LocalPart::Job(p) => {
+                if let Some(part) = fan.parts.get_mut(me) {
+                    *part = Part::Local(p);
+                    fan.open += 1;
+                }
+            }
         }
         for (c, part) in fan.parts.iter_mut().enumerate() {
-            if to(c) {
+            if c != me && to(c) {
                 *part = Part::Waiting(msg);
                 fan.open += 1;
             }

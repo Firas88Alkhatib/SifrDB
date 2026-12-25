@@ -88,6 +88,9 @@ options:
   --wal on|off        run, qemu-test: the key-value service's durability (default on): `on` acknowledges a write only
                       once its write-ahead log record is on the NVMe disk; `off` keeps no log (bench always boots with
                       it off, like its Redis baseline without persistence)
+  --memtable <MiB>    run, qemu-test, e2e: the memtable size at which a core freezes its store and flushes it to an
+                      SSTable (1-1024; default 16, at most a third of a core's log); e2e's restart check and crash
+                      loop default to 1 so that every run flushes
   --time <secs>       fuzz: seconds per target (default 60)
   --jobs <n>          fuzz: targets at once (default: all, up to the CPUs)
   --list              fuzz: print the targets
@@ -123,6 +126,8 @@ pub struct BuildOptions {
 struct E2eCrash {
     iterations: Option<usize>,
     seed: Option<u64>,
+    /// `--memtable` for the restart check and the crash loop (`None`: `e2e_crash::E2E_MEMTABLE_MIB`).
+    memtable: Option<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -178,14 +183,16 @@ fn execute(command: Command) -> Result<ExitCode> {
             println!("e2e (tap): ok: {}", e2e_tap::summary(&n));
             Ok(ExitCode::SUCCESS)
         }
-        Command::E2e(timeout, Net::User, E2eCrash { iterations: Some(iterations), seed }) => {
-            let opts = e2e_crash::CrashOptions { iterations, seed };
+        Command::E2e(timeout, Net::User, E2eCrash { iterations: Some(iterations), seed, memtable }) => {
+            let memtable = memtable.unwrap_or(e2e_crash::E2E_MEMTABLE_MIB);
+            let opts = e2e_crash::CrashOptions { iterations, seed, memtable };
             let n = e2e_crash::run_standalone(timeout, opts, &output::Log::Terminal)?;
             println!("e2e (crash): ok: {}", e2e_crash::summary(&n));
             Ok(ExitCode::SUCCESS)
         }
-        Command::E2e(timeout, Net::User, E2eCrash { iterations: None, seed }) => {
-            let crash = e2e_crash::CrashOptions { seed, ..e2e_crash::CrashOptions::default() };
+        Command::E2e(timeout, Net::User, E2eCrash { iterations: None, seed, memtable }) => {
+            let memtable = memtable.unwrap_or(e2e_crash::E2E_MEMTABLE_MIB);
+            let crash = e2e_crash::CrashOptions { seed, memtable, ..e2e_crash::CrashOptions::default() };
             for (profile, n) in e2e::run(timeout, crash, &output::Log::Terminal)? {
                 println!("e2e ({}): ok: {}", e2e::profile_name(profile), e2e::summary(&n));
             }
@@ -279,6 +286,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
                 let value = args.next().ok_or_else(|| format!("`--wal` needs `on` or `off`\n\n{USAGE}"))?;
                 qemu_opts.wal = Wal::parse(&value)?;
             }
+            "--memtable" => {
+                let value = args.next().ok_or_else(|| format!("`--memtable` needs a size in MiB\n\n{USAGE}"))?;
+                let mib = qemu::parse_memtable(&value)?;
+                qemu_opts.memtable = Some(mib);
+                crash.memtable = Some(mib);
+            }
             "--crash-iterations" => {
                 let value = args.next().ok_or_else(|| format!("`--crash-iterations` needs a value\n\n{USAGE}"))?;
                 let max = e2e_crash::MAX_ITERATIONS;
@@ -319,25 +332,26 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
             }
             (
                 Command::Run(opts, qemu_opts),
-                &["--release", "--features", "--no-x2apic", "--hostfwd", "--redis", "--net", "--wal"],
+                &["--release", "--features", "--no-x2apic", "--hostfwd", "--redis", "--net", "--wal", "--memtable"],
             )
         }
         "test" => (Command::Test, &[]),
         "qemu-test" => (
             Command::QemuTest(opts, qemu_opts, filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)),
-            &["--release", "--features", "--timeout", "--no-x2apic", "--filter", "--wal"],
+            &["--release", "--features", "--timeout", "--no-x2apic", "--filter", "--wal", "--memtable"],
         ),
         "check" => (Command::Check(filter, timeout.unwrap_or(DEFAULT_TEST_TIMEOUT)), &["--timeout", "--filter"]),
         "ci" => (Command::Ci(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT), full), &["--timeout", "--full"]),
         "e2e" => {
             if qemu_opts.net == Net::Tap && crash != E2eCrash::default() {
-                return Err("`--crash-iterations` and `--seed` are for the crash loop, which runs on the user network"
+                return Err("`--crash-iterations`, `--seed` and `--memtable` are for the crash loop and the restart \
+                            check, which run on the user network"
                     .to_owned()
                     .into());
             }
             (
                 Command::E2e(timeout.unwrap_or(DEFAULT_TEST_TIMEOUT), qemu_opts.net, crash),
-                &["--timeout", "--net", "--crash-iterations", "--seed"],
+                &["--timeout", "--net", "--crash-iterations", "--seed", "--memtable"],
             )
         }
         "bench" => (
@@ -482,8 +496,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_memtable_size() {
+        let small = QemuOptions { memtable: Some(2), ..QemuOptions::default() };
+        assert_eq!(parse("run --memtable 2").unwrap(), Command::Run(DEBUG, small));
+        assert_eq!(
+            parse("qemu-test --memtable 2").unwrap(),
+            Command::QemuTest(DEBUG, small, None, DEFAULT_TEST_TIMEOUT)
+        );
+        let crash = E2eCrash { memtable: Some(3), ..E2eCrash::default() };
+        assert_eq!(parse("e2e --memtable 3").unwrap(), Command::E2e(DEFAULT_TEST_TIMEOUT, Net::User, crash));
+        assert!(parse("run --memtable").unwrap_err().contains("`--memtable` needs a size in MiB"));
+        assert!(parse("run --memtable 0").unwrap_err().contains("got `0`"));
+        assert!(parse("bench --memtable 1").unwrap_err().contains("`--memtable` does not apply to `bench`"));
+        assert!(parse("e2e --net tap --memtable 1").unwrap_err().contains("`--memtable`"));
+    }
+
+    #[test]
     fn parses_the_crash_loop_options() {
-        let e2e = |iterations, seed| Command::E2e(DEFAULT_TEST_TIMEOUT, Net::User, E2eCrash { iterations, seed });
+        let e2e = |iterations, seed| {
+            Command::E2e(DEFAULT_TEST_TIMEOUT, Net::User, E2eCrash { iterations, seed, memtable: None })
+        };
         assert_eq!(parse("e2e --crash-iterations 40").unwrap(), e2e(Some(40), None));
         assert_eq!(parse("e2e --seed 18446744073709551615").unwrap(), e2e(None, Some(u64::MAX)));
         assert_eq!(parse("e2e --crash-iterations 1 --seed 7").unwrap(), e2e(Some(1), Some(7)));

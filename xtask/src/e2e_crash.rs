@@ -18,12 +18,17 @@
 //!    time (`WRITE_MS`); then QEMU gets SIGKILL (`qemu::Service::crash`) while they are writing. The state carries on
 //!    into the next iteration, which writes on top of it.
 //!
-//! After the last iteration one more boot verifies. A disk whose busiest log passed `ROTATE_AT` sectors (an eighth of
-//! a core's log; until M7's checkpoints a full log refuses writes, and recovery reads the whole log at every boot) is
-//! replaced by a fresh one after its verification: its first boot is killed mid-format (`format_kill`), and the
-//! writers start from an empty model. So a log never fills, and a `-ERR WAL full` reply is a failure of this check.
-//! Format kills also run when the schedule kills the very first boot (always, in runs of `LONG_RUN` iterations or
-//! more).
+//! After the last iteration one more boot verifies. The guests run with a small memtable (`CrashOptions::memtable`,
+//! 1 MiB by default, fw_cfg `opt/sifrdb/memtable`): every core freezes its store and flushes it into an SSTable again
+//! and again (the big values alone are several memtables), so write kills land before, during and after flushes and
+//! manifest commits, recovery replays the log from a table's checkpoint and reads keys back from tables, and the
+//! flushes free log space, so a log wraps instead of filling (`-ERR WAL full` or `-ERR disk full` fails the check).
+//! Each write kill is either at a random time or anchored on a flush (`FLUSH_KILL_ODDS`): once the writers' time is up
+//! the loop waits for the next `FLUSH_BEGINS` line and kills within the last flush's duration after it, so the kill
+//! tends to land inside that flush or its manifest commit (counted from the killed boot's lines: `kill_in_flush`). A disk whose busiest log passed `ROTATE_AT` sectors (two laps of a
+//! core's log: the wraps were exercised) is replaced by a fresh one after its verification: its first boot is killed
+//! mid-format (`format_kill`), and the writers start from an empty model. Format kills also run when the schedule
+//! kills the very first boot (always, in runs of `LONG_RUN` iterations or more).
 //!
 //! The write timer of step 3 starts once every writer has had a reply (so a slow first big value under TCG is not a
 //! writer without acknowledgements). Runs of `LONG_RUN` iterations or more must also show at least one kill in
@@ -89,8 +94,11 @@ const BIG_KEYS: usize = 2;
 const KEYS: usize = STRING_KEYS + COUNTER_KEYS + BIG_KEYS;
 /// How long the writers write before the kill, in ms (inclusive range).
 const WRITE_MS: (u64, u64) = (300, 1500);
-/// A big value's length (inclusive range); at most one per writer and iteration.
+/// A big value's length (inclusive range); at most `BIGS` per writer and iteration.
 const BIG_LEN: (usize, usize) = (64 << 10, 1 << 20);
+/// Big values per writer and iteration, at most: with `WRITERS` writers up to ~16 MiB an iteration, so every core
+/// flushes several 1 MiB memtables per iteration and a long run's logs wrap.
+const BIGS: usize = 8;
 /// The deepest pipeline a writer sends (half its batches are single commands).
 const MAX_DEPTH: u64 = 24;
 /// One command in this many is a multi-key DEL.
@@ -130,15 +138,24 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Log sectors of one core: a quarter of its range (the image split over the cores; `wal::superblock::layout`, ADR
 /// 0010), in 4 KiB sectors.
 const LOG_SECTORS: u64 = (qemu::NVME_IMAGE_SIZE / qemu::VM_SMP as u64) / 4 / 4096;
-/// A disk whose busiest log reached this sector (8 MiB) is replaced after its verification. Recovery reads the whole
-/// log at every boot (measured on KVM: 3.4 s with the busiest of 4 logs at 58 MiB), so this keeps boots short; room
-/// left: 7/8 of a log, far more than one iteration writes (every batch is at least a sector: at most ~10k batches per
-/// core in `WRITE_MS.1`, plus `WRITERS` big values of 257 sectors; measured: a few hundred sectors per iteration).
-const ROTATE_AT: u64 = LOG_SECTORS / 8;
-/// The most log sectors one iteration can take on one core: a sector per batch at most ~10k batches (one per QEMU
-/// write and flush, >= 150 us each) in `WRITE_MS.1`, every writer's big value on that core, and padding.
-const MAX_ITERATION_SECTORS: u64 = 10_000 + WRITERS as u64 * (BIG_LEN.1 as u64 / 4096 + 1) + 64;
-const _: () = assert!(ROTATE_AT + MAX_ITERATION_SECTORS < LOG_SECTORS, "a log could fill within an iteration");
+/// A disk whose busiest log reached this sector (its second lap ended: flushes released the log and it wrapped) is
+/// replaced after its verification, so long runs also format again. Recovery reads only from the last table's
+/// checkpoint, so boots stay short however far a log went.
+const ROTATE_AT: u64 = 2 * LOG_SECTORS;
+/// The memtable size of the guests by default (MiB; `--memtable`): small, so every iteration flushes.
+pub const E2E_MEMTABLE_MIB: u32 = 1;
+/// Odds that a write kill is anchored on a flush rather than at a random time.
+const FLUSH_KILL_ODDS: (u64, u64) = (1, 2);
+/// How long an anchored write kill waits for the next flush line before it kills anyway.
+const FLUSH_WAIT: Duration = Duration::from_secs(1);
+/// What the kernel prints after a flush's manifest commit (`kernel/src/kv/lsm.rs`, `flush_one`): `kv: CPU <c>:
+/// flushed <n> entries (<k> KiB) into table ... in <t> us`.
+const FLUSHED: &str = ": flushed ";
+/// What the kernel prints when a flush begins (after `begin_flush`) and when its commit begins (its table built:
+/// the last table pages, the device flush, the manifest write): `kv: CPU <c>: flush of table <id> begins|commits`.
+const FLUSH_BEGINS: &str = " begins";
+const FLUSH_COMMITS: &str = " commits";
+const FLUSH_OF: &str = ": flush of table ";
 /// Where a failing run keeps the serial output of its boots.
 const KEPT_LOGS: &str = "e2e-crash";
 
@@ -148,11 +165,13 @@ pub struct CrashOptions {
     pub iterations: usize,
     /// `None`: a fresh seed (printed).
     pub seed: Option<u64>,
+    /// The guests' memtable size in MiB (also the restart check's).
+    pub memtable: u32,
 }
 
 impl Default for CrashOptions {
     fn default() -> Self {
-        CrashOptions { iterations: DEFAULT_ITERATIONS, seed: None }
+        CrashOptions { iterations: DEFAULT_ITERATIONS, seed: None, memtable: E2E_MEMTABLE_MIB }
     }
 }
 
@@ -183,6 +202,20 @@ pub struct CrashNumbers {
     pub cores_replayed: usize,
     /// The busiest log's next sector seen at any boot.
     pub max_sector: u64,
+    /// Flushes the written-to boots printed, write kills anchored on a flush, and the most tables a boot recovered
+    /// (over the cores).
+    pub flushes: usize,
+    pub flush_kills: usize,
+    pub max_tables: usize,
+    /// Write kills that landed inside a flush (a core had printed `FLUSH_BEGINS` and not `FLUSHED` after it), and
+    /// those of them in its commit (`FLUSH_COMMITS` printed too). The boot after each verifies every key.
+    pub in_flush_kills: usize,
+    pub in_commit_kills: usize,
+    /// Boots where a core replayed log records on top of recovered tables (manifest + log tail), and boots where a
+    /// core skipped records of its checkpoint's batch that its tables already hold (the LSN skip of a freeze without
+    /// a seal).
+    pub table_replays: usize,
+    pub skip_replays: usize,
     pub elapsed: Duration,
 }
 
@@ -192,7 +225,8 @@ pub fn summary(n: &CrashNumbers) -> String {
         "crash loop: seed {}, {} iterations ({} boot kills: {}; {} boots finished an interrupted format, {} recovered \
          records; {} fresh disks) in {:.1} s ({:.1} s each); {} commands acknowledged of {} sent; {} unanswered at \
          the kills, {} of them applied; {} keys verified each time; {} cores replayed records; busiest log reached \
-         sector {} of {LOG_SECTORS}",
+         sector {} ({LOG_SECTORS} per lap); {} flushes, {} kills anchored on one, {} kills inside a flush ({} in its \
+         commit), up to {} tables recovered; {} boots replayed a log over tables, {} skipped records already in tables",
         n.seed,
         n.iterations,
         n.boot_kills,
@@ -208,7 +242,14 @@ pub fn summary(n: &CrashNumbers) -> String {
         n.applied,
         n.keys,
         n.cores_replayed,
-        n.max_sector
+        n.max_sector,
+        n.flushes,
+        n.flush_kills,
+        n.in_flush_kills,
+        n.in_commit_kills,
+        n.max_tables,
+        n.table_replays,
+        n.skip_replays
     )
 }
 
@@ -234,6 +275,7 @@ pub fn run(image: &Path, boot_timeout: Duration, opts: CrashOptions, log: &Tagge
         seed,
         steps: schedule(seed, opts.iterations),
         disk: PersistentImage::create()?,
+        memtable: opts.memtable,
         image_boots: 0,
         writers: (0..WRITERS).map(Writer::new).collect(),
         window: DEFAULT_WINDOW,
@@ -548,8 +590,8 @@ impl Writer {
         v
     }
 
-    /// The next random command; `big_left`: this iteration's big value is not sent yet.
-    fn next_entry(&mut self, rng: &mut Rng, big_left: &mut bool) -> Entry {
+    /// The next random command; `bigs_left`: big values this iteration may still send.
+    fn next_entry(&mut self, rng: &mut Rng, bigs_left: &mut usize) -> Entry {
         if rng.chance(1, DEL_MANY_ODDS) {
             let n = rng.range(2, 5) as usize;
             let mut keys = Vec::with_capacity(n);
@@ -578,8 +620,8 @@ impl Writer {
                 }
             },
             Kind::Big => {
-                if *big_left && rng.chance(1, 2) {
-                    *big_left = false;
+                if *bigs_left > 0 && rng.chance(1, 2) {
+                    *bigs_left -= 1;
                     let len = rng.range(BIG_LEN.0 as u64, BIG_LEN.1 as u64) as usize;
                     Op::Set(self.value(key, len, rng))
                 } else if rng.chance(1, 4) {
@@ -645,7 +687,8 @@ impl Writer {
         let want = self.expected(entry);
         if *reply != want {
             let hint = match reply {
-                Reply::Error(e) if e.contains("WAL full") => " (a log filled up: `ROTATE_AT` is too high)",
+                Reply::Error(e) if e.contains("WAL full") => " (a log filled up: flushes did not release it)",
+                Reply::Error(e) if e.contains("disk full") => " (a core's table area filled up)",
                 Reply::Error(e) if e.contains("WAL I/O error") => " (the guest's log hit an I/O error)",
                 _ => "",
             };
@@ -763,7 +806,7 @@ fn write_phase(w: &mut Writer, addr: SocketAddr, mut rng: Rng, flags: &Flags) ->
     };
     let mut stream = stream;
     flags.ready.fetch_add(1, Ordering::AcqRel);
-    let mut big_left = true;
+    let mut bigs_left = BIGS;
     let mut entries = Vec::new();
     let mut request = Vec::new();
     while !flags.stop.load(Ordering::Acquire) {
@@ -771,7 +814,7 @@ fn write_phase(w: &mut Writer, addr: SocketAddr, mut rng: Rng, flags: &Flags) ->
         request.clear();
         let depth = if rng.chance(1, 2) { 1 } else { rng.range(2, MAX_DEPTH) };
         for _ in 0..depth {
-            let e = w.next_entry(&mut rng, &mut big_left);
+            let e = w.next_entry(&mut rng, &mut bigs_left);
             // Pending before a byte of it leaves: a command cut off mid-send is never executed, which the prefix
             // rule allows.
             w.send(&e);
@@ -836,11 +879,14 @@ fn verify(addr: SocketAddr, writers: &mut [Writer]) -> std::result::Result<Verif
 // ---------------------------------------------------------------------------------------------------------------------
 // Boots
 
-/// A core's recovery line (`kv: CPU <c>: WAL recovered <n> records in ...; next sector <s>, LSN <l>`).
+/// A core's recovery line (`kv: CPU <c>: WAL recovered <n> records (...) in ...; <t> tables, ...; next sector <s>,
+/// LSN <l>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Recovery {
     cpu: usize,
     records: u64,
+    skipped: u64,
+    tables: usize,
     next_sector: u64,
 }
 
@@ -851,9 +897,63 @@ fn recoveries(output: &str) -> Vec<Recovery> {
             let cpu = l.split("kv: CPU ").nth(1)?.split(':').next()?.parse().ok()?;
             let records = l.split(RECOVERED).nth(1)?.split(' ').next()?.parse().ok()?;
             let next_sector = l.split("next sector ").nth(1)?.split(',').next()?.parse().ok()?;
-            Some(Recovery { cpu, records, next_sector })
+            let tables = l.split(" tables, ").next()?.rsplit(' ').next()?.parse().ok()?;
+            let skipped = l.split(" records (").nth(1)?.split(' ').next()?.parse().ok()?;
+            Some(Recovery { cpu, records, skipped, tables, next_sector })
         })
         .collect()
+}
+
+/// How many lines of `output` contain `what`.
+fn count(output: &[u8], what: &str) -> usize {
+    String::from_utf8_lossy(output).lines().filter(|l| l.contains(what)).count()
+}
+
+/// Whether a kill that ended `output` landed inside a flush: some core's last `FLUSH_BEGINS` line has no `FLUSHED`
+/// line of that core after it; `Some(true)` if its `FLUSH_COMMITS` line came too (the kill was in the commit).
+fn kill_in_flush(output: &[u8]) -> Option<bool> {
+    let text = String::from_utf8_lossy(output);
+    // Per core: `None` outside a flush, `Some(committing)` inside one.
+    let mut state: Vec<Option<bool>> = vec![None; qemu::VM_SMP as usize];
+    for line in text.lines() {
+        let Some(cpu) = line.split("kv: CPU ").nth(1).and_then(|r| r.split(':').next()?.parse::<usize>().ok()) else {
+            continue;
+        };
+        let Some(s) = state.get_mut(cpu) else { continue };
+        if line.contains(FLUSH_OF) && line.ends_with(FLUSH_BEGINS) {
+            *s = Some(false);
+        } else if line.contains(FLUSH_OF) && line.ends_with(FLUSH_COMMITS) {
+            *s = Some(true);
+        } else if line.contains(FLUSHED) {
+            *s = None;
+        }
+    }
+    state.into_iter().flatten().reduce(|a, b| a || b)
+}
+
+/// The duration a `FLUSHED` line reports (`... in <t> us`).
+fn flush_micros(line: &str) -> Option<u64> {
+    line.rsplit(" in ").next()?.strip_suffix(" us")?.trim().parse().ok()
+}
+
+/// Waits (at most `FLUSH_WAIT`) for the next `FLUSH_BEGINS` line of `service`, then for a random part of the last
+/// finished flush's duration (1 ms before any), so the kill that follows tends to land inside that flush or its
+/// manifest commit. Whether a flush began.
+fn flush_anchor(service: &Service, rng: &mut Rng) -> bool {
+    let begins = |text: &str| text.lines().filter(|l| l.contains(FLUSH_OF) && l.ends_with(FLUSH_BEGINS)).count();
+    let before = begins(&String::from_utf8_lossy(&service.output()));
+    let deadline = Instant::now() + FLUSH_WAIT;
+    while Instant::now() < deadline {
+        let out = service.output();
+        let text = String::from_utf8_lossy(&out);
+        if begins(&text) > before {
+            let took = text.lines().rev().filter(|l| l.contains(FLUSHED)).find_map(flush_micros).unwrap_or(1000);
+            thread::sleep(Duration::from_micros(rng.below(took + 1)));
+            return true;
+        }
+        thread::sleep(Duration::from_micros(200));
+    }
+    false
 }
 
 /// Where a boot kill landed, from what the killed boot printed.
@@ -967,6 +1067,8 @@ struct Loop<'a> {
     seed: u64,
     steps: Vec<Step>,
     disk: PersistentImage,
+    /// The guests' memtable size in MiB.
+    memtable: u32,
     /// Boots on `disk` so far (killed ones included).
     image_boots: usize,
     writers: Vec<Writer>,
@@ -985,7 +1087,7 @@ struct Loop<'a> {
 
 impl Loop<'_> {
     fn options(&self) -> QemuOptions {
-        QemuOptions { disk: self.disk.disk(), ..QemuOptions::default() }
+        QemuOptions { disk: self.disk.disk(), memtable: Some(self.memtable), ..QemuOptions::default() }
     }
 
     fn long(&self) -> bool {
@@ -1045,7 +1147,27 @@ impl Loop<'_> {
             )
             .into());
         }
+        if n.flushes == 0 {
+            return Err(format!("no boot flushed a memtable (memtable {} MiB)", self.memtable).into());
+        }
+        if n.table_replays == 0 {
+            return Err("no boot replayed a log on top of recovered tables (manifest + log tail)".into());
+        }
         if self.steps.len() >= LONG_RUN {
+            if n.flush_kills == 0 {
+                return Err("no write kill was anchored on a flush".into());
+            }
+            if n.in_flush_kills == 0 {
+                return Err("no write kill landed inside a flush".into());
+            }
+            if n.skip_replays == 0 {
+                return Err("no boot skipped log records already in tables (a checkpoint inside a batch)".into());
+            }
+            if n.max_sector < LOG_SECTORS {
+                return Err(
+                    format!("no log wrapped (the busiest reached sector {} of {LOG_SECTORS})", n.max_sector).into()
+                );
+            }
             if n.phases[Phase::Recovery as usize] == 0 {
                 return Err("no boot kill landed in recovery".into());
             }
@@ -1178,13 +1300,18 @@ impl Loop<'_> {
         self.numbers.recoveries += usize::from(lines.iter().any(|r| r.records > 0));
         let sectors = lines.iter().map(|r| r.next_sector).max().unwrap_or(0);
         self.numbers.max_sector = self.numbers.max_sector.max(sectors);
+        let tables: usize = lines.iter().map(|r| r.tables).sum();
+        self.numbers.max_tables = self.numbers.max_tables.max(tables);
+        self.numbers.table_replays += usize::from(lines.iter().any(|r| r.tables > 0 && r.records > 0));
+        self.numbers.skip_replays += usize::from(lines.iter().any(|r| r.skipped > 0));
         self.log.line(&format!(
             "e2e: iteration {}: up in {:.1} s ({} ms from the NVMe line); records replayed per core {:?}; busiest log \
-             at sector {sectors}{}",
+             at sector {sectors}; tables per core {:?}{}",
             self.iteration,
             took.as_secs_f64(),
             gap.as_millis(),
             lines.iter().map(|r| r.records).collect::<Vec<_>>(),
+            lines.iter().map(|r| r.tables).collect::<Vec<_>>(),
             if resumed { "; finished an interrupted format" } else { "" }
         ));
         Ok((port, sectors))
@@ -1210,7 +1337,7 @@ impl Loop<'_> {
         let flags = Flags::default();
         let seed = self.seed;
         let iteration = self.iteration as u64;
-        let (output, results, wrote) = thread::scope(|s| {
+        let (output, results, wrote, anchored) = thread::scope(|s| {
             let flags = &flags;
             let handles: Vec<_> = self
                 .writers
@@ -1236,6 +1363,10 @@ impl Loop<'_> {
             {
                 thread::sleep(Duration::from_millis(2));
             }
+            let mut rng = Rng::derive(seed, iteration, 3000);
+            let anchored = rng.chance(FLUSH_KILL_ODDS.0, FLUSH_KILL_ODDS.1)
+                && !flags.stop.load(Ordering::Acquire)
+                && flush_anchor(&service, &mut rng);
             let wrote = start.elapsed();
             flags.crashed.store(true, Ordering::Release);
             let output = service.crash();
@@ -1247,8 +1378,13 @@ impl Loop<'_> {
                         .unwrap_or_else(|_| Written { failure: Some("a writer panicked".into()), ..Written::default() })
                 })
                 .collect();
-            (output, results, wrote)
+            (output, results, wrote, anchored)
         });
+        self.numbers.flushes += count(&output, FLUSHED);
+        self.numbers.flush_kills += usize::from(anchored);
+        let in_flush = kill_in_flush(&output);
+        self.numbers.in_flush_kills += usize::from(in_flush.is_some());
+        self.numbers.in_commit_kills += usize::from(in_flush == Some(true));
         self.kept.current = Some(output.clone());
         let failures: Vec<&str> = results.iter().filter_map(|r| r.failure.as_deref()).collect();
         if !failures.is_empty() {
@@ -1267,10 +1403,12 @@ impl Loop<'_> {
         self.numbers.sent += sent;
         self.numbers.acked += acked;
         self.log.line(&format!(
-            "e2e: iteration {}: wrote {} ms: {acked} commands acknowledged, {} unanswered at the kill",
+            "e2e: iteration {}: wrote {} ms: {acked} commands acknowledged, {} unanswered at the kill{}; {} flushes",
             self.iteration,
             wrote.as_millis(),
-            sent - acked
+            sent - acked,
+            if anchored { " (anchored on a flush)" } else { "" },
+            count(&output, FLUSHED)
         ));
         self.kept.previous = output;
         self.kept.current = None;
@@ -1433,7 +1571,7 @@ mod tests {
         w.send(&app);
         assert_eq!(w.expected(&app), Reply::Int(3));
         let full = w.answer(&app, &Reply::Error("ERR WAL full".into())).unwrap_err();
-        assert!(full.contains("ROTATE_AT"), "{full}");
+        assert!(full.contains("flushes did not release it"), "{full}");
         let del = Entry::One(5, Op::Del);
         assert_eq!(w.expected(&del), Reply::Int(0));
         assert_eq!(w.expected(&Entry::One(5, Op::Set(b"v".to_vec()))), Reply::Simple("OK".into()));
@@ -1443,10 +1581,10 @@ mod tests {
     fn generated_commands_are_unique_per_kind_and_bounded() {
         let mut w = Writer::new(2);
         let mut rng = Rng::new(7);
-        let mut big_left = true;
+        let mut bigs_left = BIGS;
         let (mut bigs, mut many, mut values) = (0, 0, std::collections::HashSet::new());
         for _ in 0..20_000 {
-            match w.next_entry(&mut rng, &mut big_left) {
+            match w.next_entry(&mut rng, &mut bigs_left) {
                 Entry::DelMany(keys) => {
                     many += 1;
                     assert!((2..=5).contains(&keys.len()));
@@ -1471,7 +1609,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(bigs, 1, "one big value per writer and phase");
+        assert_eq!(bigs, BIGS, "`BIGS` big values per writer and phase");
         assert!(many > 300, "{many} multi-key DELs");
     }
 
@@ -1548,17 +1686,44 @@ mod tests {
 
     #[test]
     fn recovery_lines_and_kernel_strings_match() {
-        let out = "[INFO] kv: CPU 0: WAL recovered 12 records in 3 batches in 4 ms; next sector 9, LSN 13\n\
-                   [INFO] kv: CPU 3: WAL recovered 0 records in 0 batches in 1 ms; next sector 0, LSN 1 (padding over \
-                   a torn batch)\nnoise\n";
+        let out = "[INFO] kv: CPU 0: WAL recovered 12 records (3 skipped: in tables) in 3 batches in 4 ms; 2 tables, \
+                   manifest generation 5; next sector 9, LSN 13\n\
+                   [INFO] kv: CPU 1: flushed 46 entries (23 KiB) into table Some(1) (10 pages) in 3954 us\n\
+                   [INFO] kv: CPU 3: WAL recovered 0 records (0 skipped: in tables) in 0 batches in 1 ms; 0 tables, \
+                   manifest generation 0; next sector 0, LSN 1 (padding over a torn batch)\nnoise\n";
         assert_eq!(
             recoveries(out),
-            vec![Recovery { cpu: 0, records: 12, next_sector: 9 }, Recovery { cpu: 3, records: 0, next_sector: 0 }]
+            vec![
+                Recovery { cpu: 0, records: 12, skipped: 3, tables: 2, next_sector: 9 },
+                Recovery { cpu: 3, records: 0, skipped: 0, tables: 0, next_sector: 0 }
+            ]
         );
+        assert_eq!(count(out.as_bytes(), FLUSHED), 1);
+        let begins = "[INFO] kv: CPU 2: flush of table 3 begins\n";
+        let commits = "[INFO] kv: CPU 2: flush of table 3 commits\n";
+        let done = "[INFO] kv: CPU 2: flushed 5 entries (1 KiB) into table Some(3) (2 pages) in 900 us\n";
+        assert_eq!(kill_in_flush(out.as_bytes()), None);
+        assert_eq!(kill_in_flush(begins.as_bytes()), Some(false));
+        assert_eq!(kill_in_flush(format!("{begins}{commits}").as_bytes()), Some(true));
+        assert_eq!(kill_in_flush(format!("{begins}{commits}{done}").as_bytes()), None);
+        assert_eq!(kill_in_flush(format!("{begins}{done}{out}").as_bytes()), None);
+        let other = "[INFO] kv: CPU 1: flush of table 9 begins\n";
+        assert_eq!(kill_in_flush(format!("{other}{begins}{commits}{done}").as_bytes()), Some(false));
+        let flushed = out.lines().find(|l| l.contains(FLUSHED)).unwrap();
+        assert_eq!(flush_micros(flushed), Some(3954));
+        assert_eq!(flush_micros("kv: CPU 1: flushed 1 entries"), None);
         let read = |p: &str| std::fs::read_to_string(crate::workspace_root().join(p)).unwrap();
         let wal = read("kernel/src/kv/wal.rs");
+        // The parsed words of the kernel's lines (the recovery line's format string spans two source lines).
         assert!(
-            wal.contains("\"kv: CPU {c}: WAL recovered {} records in {} batches in {} ms; next sector {}, LSN {}{}\"")
+            wal.contains("\"kv: CPU {c}: WAL recovered {} records ({} skipped: in tables) in {} batches in {} ms; {} ")
+        );
+        assert!(wal.contains("tables, manifest generation {}; next sector {}, LSN {}{}\","));
+        let lsm = read("kernel/src/kv/lsm.rs");
+        assert!(lsm.contains(&format!("\"kv: CPU {{}}{FLUSH_OF}{{}}{FLUSH_BEGINS}\"")));
+        assert!(lsm.contains(&format!("\"kv: CPU {{}}{FLUSH_OF}{{}}{FLUSH_COMMITS}\"")));
+        assert!(
+            lsm.contains("\"kv: CPU {}: flushed {entries} entries ({} KiB) into table {:?} ({table} pages) in {} us\"")
         );
         assert!(wal.contains(&format!("\"{FORMATTING} {{cores}} WAL ranges\"")));
         assert!(wal.contains(RESUMING));
@@ -1576,8 +1741,12 @@ mod tests {
 
     #[test]
     fn kill_phases_are_told_apart() {
-        let rec =
-            |c: usize| format!("kv: CPU {c}: WAL recovered 1 records in 1 batches in 1 ms; next sector 1, LSN 2\n");
+        let rec = |c: usize| {
+            format!(
+                "kv: CPU {c}: WAL recovered 1 records (0 skipped: in tables) in 1 batches in 1 ms; 0 tables, manifest \
+                 generation 0; next sector 1, LSN 2\n"
+            )
+        };
         let phase = |out: String| kill_phase(out.as_bytes());
         assert_eq!(phase("nvme: 4 I/O queue pairs of 64 entries".into()), (Phase::BeforeLogs, 0));
         assert_eq!(phase(rec(0) + &rec(1)), (Phase::Recovery, 2));
@@ -1873,7 +2042,7 @@ mod tests {
     fn wal_error_replies_fail_the_writer_with_a_hint() {
         let run = phase_against_fake(1, 50, 0, Fault::Error("ERR WAL full"));
         let f = run.written.failure.unwrap();
-        assert!(f.contains("WAL full") && f.contains("ROTATE_AT"), "{f}");
+        assert!(f.contains("WAL full") && f.contains("flushes did not release it"), "{f}");
         let run = phase_against_fake(2, 50, 0, Fault::Error("ERR WAL I/O error"));
         let f = run.written.failure.unwrap();
         assert!(f.contains("I/O error") && f.contains("the guest's log hit an I/O error"), "{f}");

@@ -19,7 +19,7 @@ use crate::{
         nvme::{self, io::disk, storage},
     },
     kv::{
-        seed,
+        lsm, seed,
         server::{Conn, Shared},
         wal::{self, FAIL_NEXT, FULL, HOLD, Plan, Prepared, WalInfo},
     },
@@ -28,10 +28,10 @@ use crate::{
 };
 
 /// Storage running, every core's log formatted and started, durability on; [`Drop`] turns it all off again.
-struct Session;
+pub(super) struct Session;
 
 impl Session {
-    fn start() -> Session {
+    pub(super) fn start() -> Session {
         setup();
         storage::start(nvme::init().expect("nvme init")).expect("storage start");
         for c in 0..cpu_count() {
@@ -49,6 +49,10 @@ impl Drop for Session {
             HOLD[c].store(false, Ordering::SeqCst);
             FAIL_NEXT[c].store(false, Ordering::SeqCst);
             FULL[c].store(false, Ordering::SeqCst);
+            lsm::FLUSH_HOLD[c].store(false, Ordering::SeqCst);
+            lsm::TABLE_LIMIT[c].store(0, Ordering::SeqCst);
+            lsm::READ_HOLD[c].store(false, Ordering::SeqCst);
+            lsm::COMMIT_HOLD[c].store(false, Ordering::SeqCst);
         }
         wal::set_on(false);
         for c in 0..cpu_count() {
@@ -71,7 +75,7 @@ fn format_here(seed: usize) -> u64 {
 /// Recovers this core's log into its emptied store: the records replayed, `u64::MAX` on an error.
 fn recover_here(_: usize) -> u64 {
     match wal::restart_here(None) {
-        Ok(r) => r.records,
+        Ok(r) => r.wal.records,
         Err(e) => {
             error!("wal test: CPU {}: recovery: {e:?}", get_cpu_id());
             u64::MAX
@@ -90,7 +94,7 @@ fn kick_here(_: usize) -> u64 {
 }
 
 /// "Reboots" core `c`'s log: the records it replayed.
-fn recover(c: usize) -> u64 {
+pub(super) fn recover(c: usize) -> u64 {
     let n = run_on(c, recover_here, 0).expect("run_on");
     assert_ne!(n, u64::MAX, "CPU {c}: recovery failed (see the serial log)");
     n
@@ -104,14 +108,14 @@ fn info_here(arg: usize) -> u64 {
 }
 
 /// Core `c`'s log state.
-fn info(c: usize) -> WalInfo {
+pub(super) fn info(c: usize) -> WalInfo {
     let mut out: Option<WalInfo> = None;
     run_on(c, info_here, &mut out as *mut Option<WalInfo> as usize).expect("run_on");
     out.unwrap_or_else(|| panic!("CPU {c} has no log"))
 }
 
 /// `passes` reactor passes of the connection (input fed as it fits); the reply bytes it wrote.
-fn pump(conn: &mut Conn, sh: &mut Shared, pipe: &mut MemPipe, input: &[u8], passes: usize) -> Vec<u8> {
+pub(super) fn pump(conn: &mut Conn, sh: &mut Shared, pipe: &mut MemPipe, input: &[u8], passes: usize) -> Vec<u8> {
     block_on(async {
         let mut fed = 0;
         let mut out = Vec::new();
@@ -134,7 +138,7 @@ fn ask(input: &[u8], n: usize) -> Vec<u8> {
     serve(&mut conn, &mut sh, &mut pipe, input, ends_with_n_replies(n))
 }
 
-fn get(key: &[u8]) -> Vec<u8> {
+pub(super) fn get(key: &[u8]) -> Vec<u8> {
     let (mut conn, mut sh) = setup();
     let mut pipe = MemPipe::new(4096, usize::MAX);
     serve(&mut conn, &mut sh, &mut pipe, &cmd(&[b"GET", key]), complete_reply)
@@ -830,7 +834,7 @@ fn recover_full(c: usize) -> ::wal::Recovered {
         // SAFETY: `arg` is the caller's `Option<Recovered>`, which it reads only after `run_on` returned.
         let out = unsafe { &mut *(arg as *mut Option<::wal::Recovered>) };
         match wal::restart_here(None) {
-            Ok(r) => *out = Some(r),
+            Ok(r) => *out = Some(r.wal),
             Err(e) => {
                 error!("wal test: CPU {}: recovery: {e:?}", get_cpu_id());
             }
@@ -871,6 +875,24 @@ fn log_sector(c: usize, seq: u64, page: &mut Vec<u8>, write: bool) {
     }
     let mut a = Arg { seq, page, write };
     run_on(c, on, &mut a as *mut Arg<'_> as usize).expect("run_on");
+}
+
+/// Zeroes the first page of both manifest halves of core `c` (an earlier test's flushes may have committed there).
+fn blank_manifest(c: usize) {
+    fn on(_: usize) -> u64 {
+        let d = disk().expect("disk");
+        let sb = wal::inspect(|i| i.sb).expect("a log");
+        let l = superblock::layout(sb.geometry()).expect("layout");
+        let per = u64::from(sb.wal_sector / sb.block_size);
+        for lba in [l.manifest.start, l.manifest.start + l.manifest.blocks / 2] {
+            let mut p = [Some(dma::alloc(SizeClass::Block).expect("page"))];
+            p[0].as_mut().expect("page").as_bytes_mut().fill(0);
+            block_on(d.write(lba, per, &mut p)).expect("write");
+        }
+        block_on(d.flush()).expect("flush");
+        1
+    }
+    run_on(c, on, 0).expect("run_on");
 }
 
 /// A torn batch on the disk (the middle sector of the last batch damaged, the sectors after it intact): recovery drops
@@ -928,7 +950,9 @@ fn wal_replay_over_the_memory_cap_refuses_instead_of_dropping() {
     }
     let before = info(c);
     assert_eq!(before.stats.records, 4, "{before:?}");
-    let old = crate::kv::set_memory_cap(c, 2500);
+    // Replay holds up to `1 + MAX_FROZEN` caps of records (the frozen stores' records too): 5 · 600 bytes hold
+    // fewer than the four 1 KiB values.
+    let old = crate::kv::set_memory_cap(c, 600);
     assert_ne!(old, 0);
     let r = run_on(c, recover_here, 0).expect("run_on");
     assert_eq!(r, u64::MAX, "recovery replayed {r} records into a store too small for them");
@@ -974,6 +998,7 @@ fn wal_an_interrupted_format_is_finished() {
     let interrupt = || {
         for c in cut..cores {
             log_sector(c, 0, &mut vec![0u8; 4096], true);
+            blank_manifest(c);
         }
         stop_all();
         for c in cut..cores {
@@ -1034,7 +1059,7 @@ fn wal_an_interrupted_format_is_finished() {
 const NO_HANDLER: u32 = 15;
 
 /// From core `c`: fills its ring to the boot CPU with one-way messages until it is full; how many went.
-fn fill_ring_to_bsp(c: usize) -> u64 {
+pub(super) fn fill_ring_to_bsp(c: usize) -> u64 {
     fn on(_: usize) -> u64 {
         let mut n = 0;
         while crate::mesh::send(0, crate::mesh::Message::new(NO_HANDLER, 0)).is_ok() {

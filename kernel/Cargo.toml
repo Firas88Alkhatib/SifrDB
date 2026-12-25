@@ -155,6 +155,9 @@ resp = { path = "../crates/resp" }
 heap = { path = "../crates/heap" }
 # The write-ahead log (roadmap 6.1/6.2): sector format, group commit writer, recovery, the per-core range superblock.
 wal = { path = "../crates/wal" }
+# The LSM engine's logic (roadmap 7.3a): manifest, extents, flush, point reads, recovery; the kernel does its I/O
+# (roadmap 7.3b-ii, `kv::lsm`).
+lsm = { path = "../crates/lsm" }
 # The TCP/IP stack (roadmap 4.2, ADR 0004): one interface and socket set per core over a virtio-net queue pair. No
 # `std`/`alloc`/`log` (sockets and buffers live in memory the kernel owns); Ethernet, IPv4 and TCP only. Its const
 # configuration is set with its cargo features (never `[env]`, which would leak into host crates).

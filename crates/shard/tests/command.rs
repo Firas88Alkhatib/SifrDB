@@ -35,6 +35,7 @@ const REDIS: &[(&str, i32, Cmd, Route, bool)] = &[
     ("strlen", 2, Cmd::Strlen, Route::Key, false),
     ("dbsize", 1, Cmd::DbSize, Route::AllCores, false),
     ("flushall", -1, Cmd::FlushAll, Route::AllCores, false),
+    ("keys", 2, Cmd::Keys, Route::AllCores, false),
 ];
 
 #[test]

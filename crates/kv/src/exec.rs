@@ -40,6 +40,9 @@ pub enum Op {
     ExistsMany,
     DbSize,
     FlushAll,
+    /// KEYS of a glob pattern (the key argument): always a scan ([`Exec::Scan`]); the caller lists the active store
+    /// when nothing lies below it, else runs a merge scan ([`scan`](crate::scan)).
+    Keys,
 }
 
 impl Op {
@@ -64,6 +67,7 @@ impl Op {
             12 => Op::ExistsMany,
             13 => Op::DbSize,
             14 => Op::FlushAll,
+            15 => Op::Keys,
             _ => return None,
         })
     }
@@ -75,7 +79,7 @@ impl Op {
 
     /// Whether the command may write.
     pub fn writes(self) -> bool {
-        !matches!(self, Op::Get | Op::Exists | Op::Strlen | Op::ExistsMany | Op::DbSize)
+        !matches!(self, Op::Get | Op::Exists | Op::Strlen | Op::ExistsMany | Op::DbSize | Op::Keys)
     }
 }
 
@@ -181,7 +185,7 @@ pub enum Exec<'s, E> {
     Done(Outcome<'s, E>),
     /// Key `i` (0 for a one-key command) must be read from the tables first ([`Known`]); nothing changed.
     Read(usize),
-    /// DBSIZE with older data: a merge scan answers it ([`scan`](crate::scan)); nothing changed.
+    /// DBSIZE with older data, or KEYS: a scan answers it ([`scan`](crate::scan)); nothing changed.
     Scan,
 }
 
@@ -245,6 +249,7 @@ pub fn execute<'s, L: Log>(
             Some(n) => Exec::Done(Outcome::Int(n as i64)),
             None => Exec::Scan,
         },
+        (Op::Keys, _) => Exec::Scan,
         (Op::FlushAll, _) => {
             // Logged first, then applied: `flush_all` cannot fail, so a logged FLUSHALL is never left unapplied.
             // Its LSN goes to the emptied active store (the next flush's range covers it).
@@ -351,7 +356,7 @@ fn one<'s, L: Log>(
             Exec::of(r, int)
         }
         // GET is answered in `execute`.
-        Op::Get | Op::DelMany | Op::ExistsMany | Op::DbSize | Op::FlushAll => {
+        Op::Get | Op::DelMany | Op::ExistsMany | Op::DbSize | Op::FlushAll | Op::Keys => {
             Exec::Done(Outcome::Err(Error::Kv(KvError::Oom)))
         }
     }

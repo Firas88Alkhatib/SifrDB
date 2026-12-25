@@ -32,6 +32,7 @@ pub enum Cmd {
     Strlen,
     DbSize,
     FlushAll,
+    Keys,
 }
 
 /// Where a command runs.
@@ -91,7 +92,7 @@ static COMMAND_SUBCOMMANDS: [Spec; 2] = [
 ];
 
 /// Every command, in no particular order (lookup is by length and bytes).
-pub static COMMANDS: [Spec; 19] = [
+pub static COMMANDS: [Spec; 20] = [
     spec(Cmd::Ping, "ping", -1, Route::Local, false),
     spec(Cmd::Echo, "echo", 2, Route::Local, false),
     spec(Cmd::Quit, "quit", -1, Route::Local, false),
@@ -118,6 +119,7 @@ pub static COMMANDS: [Spec; 19] = [
     spec(Cmd::Strlen, "strlen", 2, Route::Key, false),
     spec(Cmd::DbSize, "dbsize", 1, Route::AllCores, false),
     spec(Cmd::FlushAll, "flushall", -1, Route::AllCores, false),
+    spec(Cmd::Keys, "keys", 2, Route::AllCores, false),
 ];
 
 /// What `COMMAND COUNT` replies: the top-level commands.
@@ -183,6 +185,11 @@ pub const ERR_WAL_FULL: &[u8] = b"ERR WAL full: write refused";
 /// SifrDB: the core's write-ahead log failed an I/O; it acknowledges nothing more: every reply that core gives from
 /// then on, reads included (each may have seen a write that never became durable), is this error, until a restart.
 pub const ERR_WAL_IO: &[u8] = b"ERR WAL I/O error: not durable";
+/// SifrDB: a write refused because its core's table area has no room for the flush that would make room in memory
+/// and in the log (compaction, roadmap 7.4, reclaims space; FLUSHALL frees it). Nothing changed; reads keep working.
+pub const ERR_DISK_FULL: &[u8] = b"ERR disk full: no room to flush, write refused";
+/// SifrDB: a read of the core's tables failed (an I/O error, or a block that does not decode). Nothing changed.
+pub const ERR_TABLE_IO: &[u8] = b"ERR table read failed";
 
 /// Longest error text [`CmdError::write`] produces: `ERR unknown command '<128>', with args beginning with: ` (178
 /// bytes) plus the quoted arguments (at most 131 bytes: arguments are added while fewer than 128 bytes are there,

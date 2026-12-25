@@ -81,15 +81,14 @@ use core::{
 use kvstore::Log;
 use spin::Once;
 use wal::{
-    AppendError, Config, Crc32c, Position, RECORD_HEADER_LEN, Recovered, SECTOR_HEADER_LEN, SectorBuf, SectorSource,
-    Writer,
+    AppendError, Config, Crc32c, Position, RECORD_HEADER_LEN, Recovered, SECTOR_HEADER_LEN, SectorBuf, Writer,
     superblock::{self, Decision, Found, Geometry, SUPER_BYTES, Superblock, WAL_SECTOR},
 };
 
-use super::{Fail, Outcome, reply_message, run_request, with_store};
+use super::{Fail, Outcome, Ran, reply_message, run_request, with_store};
 use crate::{
     cpu::{cpu_count, get_cpu_id, smp::call::MAX_CPUS},
-    dma::{self, DmaBuf, DmaError, DmaRegion, RegionAlign, SizeClass},
+    dma::{self, DmaBuf, DmaError, SizeClass},
     drivers::{
         block::{BlockDevice, IoError},
         fw_cfg,
@@ -107,6 +106,8 @@ use crate::{
 pub const WAL_FILE: &str = "opt/sifrdb/wal";
 /// Bytes of a log sector (one DMA page).
 const SECTOR: usize = WAL_SECTOR as usize;
+/// [`SECTOR`] as the superblock gives it.
+pub const SECTOR_BYTES: u32 = WAL_SECTOR;
 /// Record bytes a sector holds.
 const PAYLOAD: usize = SECTOR - SECTOR_HEADER_LEN;
 /// The largest record: any request's (a request's record is shorter than its RESP frame, plus a margin for INCR's
@@ -116,8 +117,6 @@ pub const MAX_RECORD: usize = super::server::MAX_FRAME + 64;
 pub const BATCH_SECTORS: u32 = (MAX_RECORD + RECORD_HEADER_LEN).div_ceil(PAYLOAD) as u32;
 /// Pages a batch buffer keeps after its batch completes (64 KiB: every batch of small records fits).
 pub const KEEP_PAGES: usize = 16;
-/// Pages recovery reads per command batch.
-const READ_PAGES: usize = 64;
 /// How long one core's recovery may take at boot (the boot waits for it; a log of 256 MiB reads in seconds).
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -225,6 +224,8 @@ enum Item {
     Stalled(Message),
     /// Run: its outcome, waiting for `lsn` to be durable.
     Done(Outcome),
+    /// Run, and deferred to a job of the LSM engine (`lsm`), which answers it: popped without an answer.
+    Deferred,
 }
 
 #[derive(Clone, Copy)]
@@ -266,7 +267,7 @@ impl Queue {
         let i = self.at(self.len);
         self.items[i] = Some(e);
         self.len += 1;
-        if matches!(e.item, Item::Done(_)) {
+        if matches!(e.item, Item::Done(_) | Item::Deferred) {
             debug_assert_eq!(self.done + 1, self.len, "kv: a done entry behind a stalled one");
             self.done += 1;
         }
@@ -292,25 +293,28 @@ impl Queue {
         if !self.stalled() { None } else { self.items[self.at(self.done)] }
     }
 
-    /// The first stalled request ran: its outcome waits for `lsn`.
-    fn ran(&mut self, lsn: u64, outcome: Outcome) {
+    /// The first stalled request ran: its outcome waits for `lsn` (`None`: deferred to a job, which answers it).
+    fn ran(&mut self, lsn: u64, outcome: Option<Outcome>) {
         if !self.stalled() {
             return;
         }
         let i = self.at(self.done);
         if let Some(e) = self.items[i].as_mut() {
             e.lsn = lsn;
-            e.item = Item::Done(outcome);
+            e.item = outcome.map_or(Item::Deferred, Item::Done);
         }
         self.done += 1;
     }
 }
 
 /// An outcome turned into an error: its loan (made on this core) goes back.
-fn without_loan(outcome: Outcome, fail: Fail) -> Outcome {
-    if let Outcome::Loan { raw, .. } = outcome {
-        // SAFETY: a loan made on this core by `execute` whose reply was never sent: no other core ever read it.
-        unsafe { super::release_local(raw) };
+pub(crate) fn without_loan(outcome: Outcome, fail: Fail) -> Outcome {
+    match outcome {
+        Outcome::Loan { raw, .. } | Outcome::Keys { raw, .. } if raw != 0 => {
+            // SAFETY: a loan made on this core by `execute` whose reply was never sent: no other core ever read it.
+            unsafe { super::release_local(raw) };
+        }
+        _ => {}
     }
     Outcome::Err(fail)
 }
@@ -330,8 +334,10 @@ pub struct WalStats {
     pub stalled: u64,
     /// Local requests left in the socket for a later pass (`Busy`).
     pub local_busy: u64,
-    /// Appends refused for want of room in the log.
+    /// Appends refused because the log's LSNs are used up, and appends that found no room before the checkpoint
+    /// (parked: `lsm::admit` normally sees it first).
     pub full: u64,
+    pub needs_flush: u64,
     /// Answers that found the ring back full (retried), and entries the queue could not take (answered with an
     /// error; unreachable).
     pub answer_retries: u64,
@@ -492,8 +498,11 @@ pub(crate) fn reserve(bound: usize) -> Result<(), Room> {
 /// Why the log refused a record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LogRefusal {
-    /// No room before the log's end (`-ERR WAL full`).
+    /// The log's LSNs are used up (`-ERR WAL full`; out of reach in practice).
     Full,
+    /// No room before the checkpoint: back-pressure until a flush releases log space (`lsm::admit` checks the room
+    /// first, so this is a fallback). Nothing changed.
+    NeedsFlush,
     /// No room in the batch: `reserve` was not called (a bug).
     Unreserved,
 }
@@ -502,7 +511,7 @@ impl From<LogRefusal> for Fail {
     fn from(r: LogRefusal) -> Fail {
         match r {
             LogRefusal::Full => Fail::WalFull,
-            LogRefusal::Unreserved => Fail::Internal,
+            LogRefusal::NeedsFlush | LogRefusal::Unreserved => Fail::Internal,
         }
     }
 }
@@ -533,11 +542,14 @@ impl Log for WalLog<'_> {
                 }
                 Ok(lsn)
             }
-            // No log reuse until roadmap 7.3b: room ending at the oldest sector is "full" too.
-            Err(AppendError::NeedsFlush | AppendError::LogFull) => {
+            Err(AppendError::NeedsFlush) => {
+                self.log.stats.needs_flush += 1;
+                Err(LogRefusal::NeedsFlush)
+            }
+            Err(AppendError::LogFull) => {
                 self.log.stats.full += 1;
                 if !core::mem::replace(&mut self.log.full_logged, true) {
-                    warn!("kv: CPU {}: the WAL is full; writes are refused until checkpoints exist (M7)", get_cpu_id());
+                    warn!("kv: CPU {}: the WAL's LSNs are used up; writes are refused", get_cpu_id());
                 }
                 Err(LogRefusal::Full)
             }
@@ -569,8 +581,15 @@ pub(crate) fn count_local_busy() {
 pub(crate) fn on_request(src: usize, m: &Message) -> Reply {
     let Some(cell) = here() else { return Reply::Now(reply_message(Outcome::Err(Fail::Internal))) };
     let stalled = cell.with(|w| w.queue.stalled()).unwrap_or(false);
-    if !stalled && let Ok(outcome) = run_request(m) {
-        return finish(cell, src, m.tag, outcome);
+    if !stalled {
+        match run_request(m) {
+            Ran::Done(outcome) => return finish(cell, src, m.tag, outcome),
+            Ran::Defer(p) => {
+                super::lsm::submit(p, *m, super::lsm::Target::Remote { src, tag: m.tag });
+                return Reply::Later;
+            }
+            Ran::Busy => {}
+        }
     }
     // Behind a stalled request, or busy itself: queued unexecuted; the committer runs it later.
     let queued = cell.with(|w| {
@@ -616,6 +635,10 @@ fn release(cell: &WalCell) -> bool {
     cell.with(|w| {
         while w.queue.done > 0 {
             let Some(mut e) = w.queue.front() else { break };
+            if matches!(e.item, Item::Deferred) {
+                w.queue.pop();
+                continue;
+            }
             let Item::Done(outcome) = e.item else { break };
             let outcome = if e.lsn <= durable {
                 outcome
@@ -652,16 +675,76 @@ fn release(cell: &WalCell) -> bool {
     .unwrap_or(false)
 }
 
-/// Runs the stalled requests in order until one is busy again (after a batch completed: room was freed).
+/// Runs the stalled requests in order until one is busy again. Woken by: a completed batch (the committer), a flush
+/// (the flusher, `run_stalled_here`) and a job or scan slot coming free (`lsm`'s retrier, `run_stalled_here`).
 fn run_stalled(cell: &WalCell) {
     loop {
         let Some(e) = cell.with(|w| w.queue.next_stalled()).flatten() else { return };
         let Item::Stalled(m) = e.item else { return };
         // Outside the cell: the request appends through it.
-        let Ok(outcome) = run_request(&m) else { return };
+        let outcome = match run_request(&m) {
+            Ran::Done(o) => Some(o),
+            Ran::Defer(p) => {
+                super::lsm::submit(p, m, super::lsm::Target::Remote { src: e.src, tag: e.tag });
+                None
+            }
+            Ran::Busy => return,
+        };
         let lsn = cell.appended.get();
         cell.with(|w| w.queue.ran(lsn, outcome));
     }
+}
+
+/// Runs this core's stalled requests (room may have been freed: a flush ended) and answers what became durable.
+pub(crate) fn run_stalled_here() {
+    if let Some(cell) = here() {
+        run_stalled(cell);
+        release(cell);
+    }
+}
+
+/// Room in the log for a record of up to `bound` bytes (0: none), for `lsm::admit`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LogRoom {
+    /// Free sectors the active batch needs with the record, and the free sectors left.
+    pub need: u64,
+    pub free: u64,
+    /// The active batch's first sector, and the sectors recovery still needs.
+    pub seq: u64,
+    pub used: u64,
+}
+
+/// This core's log room (`None` without a log).
+pub(crate) fn log_room(bound: usize) -> Option<LogRoom> {
+    here()?.with(|w| {
+        let wr = &w.log.writer;
+        let need =
+            if bound == 0 { 0 } else { (wr.pending_bytes() + RECORD_HEADER_LEN + bound).div_ceil(PAYLOAD) as u64 };
+        LogRoom { need, free: wr.free_sectors(), seq: wr.oldest_seq() + wr.used_sectors(), used: wr.used_sectors() }
+    })
+}
+
+/// Log sectors one record of up to `bound` bytes can take at most, the padding of the sector it ends in included
+/// (`lsm::admit`'s fast window).
+pub(crate) const fn sectors_for(bound: usize) -> u64 {
+    (RECORD_HEADER_LEN + bound).div_ceil(PAYLOAD) as u64 + 1
+}
+
+/// Where a store frozen now is replayed from: the start of the batch now pending (the sectors after the batch in
+/// flight, or after the durable position when none is in flight: a batch boundary at or before every later record)
+/// and the last appended LSN (`lsm` module docs).
+pub(crate) fn freeze_point() -> Option<(Position, u64)> {
+    let cell = here()?;
+    cell.with(|w| {
+        let wr = &w.log.writer;
+        let at = wr.in_flight().map_or(wr.durable_position(), |(s, _)| s.end);
+        (at, cell.appended.get())
+    })
+}
+
+/// The log may reuse every sector before `p` (a flush's checkpoint is durable in the manifest).
+pub(crate) fn release_to(p: Position) -> Result<(), wal::StateError> {
+    here().and_then(|c| c.with(|w| w.log.writer.release(p))).unwrap_or(Ok(()))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -781,7 +864,7 @@ async fn write_batch(sb: Superblock, per_sector: u64, job: Job, flight: &mut [Op
 }
 
 /// Lets the rest of this pass run (the next pass polls the task again).
-async fn yield_once() {
+pub(crate) async fn yield_once() {
     let mut yielded = false;
     poll_fn(|cx| {
         if core::mem::replace(&mut yielded, true) {
@@ -850,38 +933,13 @@ async fn committer(cell: &'static WalCell) {
         }
         run_stalled(cell);
         release(cell);
+        super::lsm::after_batch();
     }
     cell.running.set(false);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Boot
-
-/// The disk's log region read by slot, for `wal::recover` (synchronous: recovery runs inside `block_on`, at boot).
-struct DiskSource {
-    disk: Disk,
-    sb: Superblock,
-    per_sector: u64,
-    pages: Box<[Option<DmaBuf>]>,
-}
-
-impl SectorSource for DiskSource {
-    type Error = IoError;
-
-    fn read(&mut self, slot: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        for (i, chunk) in buf.chunks_mut(READ_PAGES * SECTOR).enumerate() {
-            let n = chunk.len() / SECTOR;
-            let first = slot + (i * READ_PAGES) as u64;
-            let lba = self.sb.wal_start + first * self.per_sector;
-            let pages = &mut self.pages[..n];
-            block_on(self.disk.read(lba, n as u64 * self.per_sector, pages))?;
-            for (dst, page) in chunk.chunks_mut(SECTOR).zip(pages.iter()) {
-                dst.copy_from_slice(page.as_ref().ok_or(IoError::Broken)?.as_bytes());
-            }
-        }
-        Ok(())
-    }
-}
 
 /// What a core does at [`start`]: format its range, or recover it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -917,8 +975,25 @@ pub(crate) enum StartError {
     },
     NoStore,
     Spawn,
-    /// Finishing a format: a formatted range whose log holds records.
+    /// Finishing a format: a formatted range whose log holds records, or whose manifest is not blank.
     NotEmpty,
+    /// The manifest, a table or the log from the checkpoint refused (`lsm::recover`, `lsm::replay`).
+    Lsm(lsm::RecoverError<IoError>),
+    LsmConfig(lsm::ConfigError),
+    /// A replayed FLUSHALL's table removal failed.
+    Tables(&'static str),
+}
+
+/// What recovery found on a core: the log's state and the engine's.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RecoveredLog {
+    pub wal: Recovered,
+    /// Records replayed from the checkpoint, and records skipped there because the tables hold them.
+    pub replayed: u64,
+    pub skipped: u64,
+    /// Tables the manifest names, and its generation (0: no commit yet).
+    pub tables: usize,
+    pub generation: u64,
 }
 
 impl From<IoError> for StartError {
@@ -940,7 +1015,7 @@ pub(crate) struct CoreBoot {
     /// For a blank superblock: whether the log region's first sector is blank too (a format to finish needs it).
     log_blank: Result<bool, IoError>,
     plan: Option<Plan>,
-    result: Option<Result<Recovered, StartError>>,
+    result: Option<Result<RecoveredLog, StartError>>,
     took_ms: u64,
 }
 
@@ -1020,8 +1095,10 @@ fn start_here(arg: usize) -> u64 {
     u64::from(ok)
 }
 
-/// Formats or recovers this core's log (empty store, no log state, no committer) and starts its committer.
-fn start_core(plan: Plan) -> Result<Recovered, StartError> {
+/// Formats or recovers this core's range (empty store, no log state, no committer): its LSM engine (manifest and
+/// tables) and its log replayed from the checkpoint into its memtables (`lsm::recover`); then starts its committer,
+/// its flusher and its readers.
+fn start_core(plan: Plan) -> Result<RecoveredLog, StartError> {
     let d = disk().ok_or(StartError::NoDisk)?;
     let g = geometry(&d);
     let sb = match plan {
@@ -1036,32 +1113,38 @@ fn start_core(plan: Plan) -> Result<Recovered, StartError> {
     };
     let per_sector = u64::from(sb.wal_sector / sb.block_size);
     let cfg = Config::new(WAL_SECTOR, sb.wal_sectors(), BATCH_SECTORS, sb.log_id, crc()).map_err(StartError::Config)?;
-    let recovered = match plan {
+    let (engine, recovered) = match plan {
         Plan::Format { .. } | Plan::FinishFormat { .. } => {
-            Recovered { next: Position::GENESIS, oldest_seq: 0, pad_through: None, records: 0, batches: 0 }
+            let engine =
+                lsm::Engine::format(lsm::Config::from_superblock(&sb, crc())).map_err(StartError::LsmConfig)?;
+            let wal = Recovered { next: Position::GENESIS, oldest_seq: 0, pad_through: None, records: 0, batches: 0 };
+            (engine, RecoveredLog { wal, replayed: 0, skipped: 0, tables: 0, generation: 0 })
         }
-        Plan::Recover(_) => recover_core(&d, sb, per_sector, &cfg)?,
+        Plan::Recover(_) => recover_core(&d, sb)?,
         Plan::Formatted(_) => {
-            let r = recover_core(&d, sb, per_sector, &cfg)?;
-            if r.records != 0 || r.batches != 0 || r.pad_through.is_some() {
+            let (engine, r) = recover_core(&d, sb)?;
+            let w = &r.wal;
+            // Nothing is written to a log or a manifest before every core started (a manifest page of an earlier
+            // format claims a generation but does not decode with this format's log id: not a commit).
+            if w.records != 0 || w.batches != 0 || w.pad_through.is_some() || r.tables != 0 || r.generation != 0 {
                 return Err(StartError::NotEmpty);
             }
-            r
+            (engine, r)
         }
     };
     let mut bufs = [Pages::new(), Pages::new()];
-    if let Some(p) = recovered.pad_through {
+    if let Some(p) = recovered.wal.pad_through {
         // The first batch pads through `p`: its sectors need pages before the seal.
-        bufs[0].back((p + 1 - recovered.next.seq) as usize)?;
+        bufs[0].back((p + 1 - recovered.wal.next.seq) as usize)?;
     }
-    let writer = Writer::new(cfg, bufs, recovered.resume()).map_err(StartError::Config)?;
-    let lsn = recovered.next.next_lsn - 1;
+    let writer = Writer::new(cfg, bufs, recovered.wal.resume()).map_err(StartError::Config)?;
+    let lsn = recovered.wal.next.next_lsn - 1;
     let cell = cell_here().ok_or(StartError::NoStore)?;
     cell.set(Some(CoreWal {
         log: LogState { writer, waker: None, stats: WalStats::default(), full_logged: false },
         sb,
         per_sector,
-        pad_pending: recovered.pad_through.is_some(),
+        pad_pending: recovered.wal.pad_through.is_some(),
         in_flight: false,
         retry_answers: false,
         queue: Queue::new(),
@@ -1072,64 +1155,61 @@ fn start_core(plan: Plan) -> Result<Recovered, StartError> {
     cell.durable.set(lsn);
     cell.failed.set(false);
     cell.running.set(true);
+    spawn_committer(cell)?;
+    super::lsm::install(engine, sb).map_err(|why| {
+        error!("{why}");
+        StartError::Spawn
+    })?;
+    Ok(recovered)
+}
+
+/// Spawns this core's committer. Its own frame: the future is built on the stack before it is boxed (debug builds),
+/// and it is large.
+#[inline(never)]
+fn spawn_committer(cell: &'static WalCell) -> Result<(), StartError> {
     // Boxed once: the committer's state (a write's I/O future included) is larger than a task slot.
     if reactor::spawn(Box::pin(committer(cell))).is_err() {
         cell.running.set(false);
         cell.set(None);
         return Err(StartError::Spawn);
     }
-    Ok(recovered)
+    Ok(())
 }
 
-/// Whether the first sector of this core's log region (where a log's first batch goes) is all zeros.
+/// Whether the first sector of this core's log region (where a log's first batch goes) and the first page of both
+/// manifest halves (where a manifest's first commit goes) are all zeros: a blank range holds no log and no manifest.
 fn first_log_sector_blank(d: &Disk, g: Geometry) -> Result<bool, StartError> {
-    let (start, _) = superblock::wal_region(g).ok_or(StartError::Geometry)?;
-    let mut p = [Some(page()?)];
-    block_on(d.read(start, u64::from(WAL_SECTOR / d.block_size()), &mut p))?;
-    Ok(p[0].as_ref().ok_or(StartError::Io(IoError::Broken))?.as_bytes().iter().all(|&b| b == 0))
+    let l = superblock::layout(g).ok_or(StartError::Geometry)?;
+    let half = l.manifest.blocks / 2;
+    let per_page = u64::from(WAL_SECTOR / d.block_size());
+    for lba in [l.wal.start, l.manifest.start, l.manifest.start + half] {
+        let mut p = [Some(page()?)];
+        block_on(d.read(lba, per_page, &mut p))?;
+        if !p[0].as_ref().ok_or(StartError::Io(IoError::Broken))?.as_bytes().iter().all(|&b| b == 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
-/// Replays this core's log into its store (module docs).
-fn recover_core(d: &Disk, sb: Superblock, per_sector: u64, cfg: &Config) -> Result<Recovered, StartError> {
-    let hasher = super::hasher();
-    let mut pages: Box<[Option<DmaBuf>]> = (0..READ_PAGES).map(|_| None).collect();
-    for p in pages.iter_mut() {
-        *p = Some(page()?);
+/// Recovers this core's engine and replays its log from the checkpoint into its store (module docs). The memtables
+/// are taken out of the store's cell meanwhile (the reads block on the disk: nothing may reach the store then).
+fn recover_core(d: &Disk, sb: Superblock) -> Result<(lsm::Engine, RecoveredLog), StartError> {
+    let cap = with_store(|m| m.active().cap()).ok_or(StartError::NoStore)?;
+    let mut mem = kvstore::Memtables::new(cap);
+    let r = super::lsm::recover(&sb, *d, BATCH_SECTORS, &mut mem);
+    let (mut engine, log) = match r {
+        Ok(v) => v,
+        Err(super::lsm::RecoverFailure::Lsm(e)) => return Err(StartError::Lsm(e)),
+        Err(super::lsm::RecoverFailure::Replay { lsn, error }) => return Err(StartError::Replay { lsn, error }),
+    };
+    if mem.take_tables_dropped() {
+        // A replayed FLUSHALL dropped the tables: they go before anything is served.
+        let n = super::lsm::remove_tables_now(&mut engine, *d).map_err(StartError::Tables)?;
+        info!("kv: CPU {}: a replayed FLUSHALL removed {n} tables", get_cpu_id());
     }
-    let mut src = DiskSource { disk: *d, sb, per_sector, pages };
-    // Recovery reads one batch at a time into one contiguous buffer (CPU only: the device writes the pages above).
-    let mut region = DmaRegion::new(cfg.batch_bytes(), RegionAlign::Page)?;
-    let mut copy: Vec<u8> = Vec::new();
-    let mut failed: Option<StartError> = None;
-    let r = wal::recover(cfg, &mut src, Position::GENESIS, region.as_bytes_mut(), |rec| {
-        if failed.is_some() {
-            return;
-        }
-        let data = match rec.as_contiguous() {
-            Some(d) => d,
-            None => {
-                copy.clear();
-                if copy.try_reserve(rec.len()).is_err() {
-                    let error = kvstore::redo::ReplayError::Kv(kvstore::KvError::Oom);
-                    failed = Some(StartError::Replay { lsn: rec.lsn(), error });
-                    return;
-                }
-                copy.resize(rec.len(), 0);
-                rec.copy_to(&mut copy);
-                &copy
-            }
-        };
-        let replayed = with_store(|m| m.replay(rec.lsn(), data, |k| hasher.hash(k), &mut kvstore::exec::NoTables));
-        match replayed {
-            Some(Ok(())) => {}
-            Some(Err(error)) => failed = Some(StartError::Replay { lsn: rec.lsn(), error }),
-            None => failed = Some(StartError::NoStore),
-        }
-    });
-    if let Some(e) = failed {
-        return Err(e);
-    }
-    r.map_err(StartError::Recover)
+    with_store(|m| *m = mem).ok_or(StartError::NoStore)?;
+    Ok((engine, log))
 }
 
 /// What the boot found, before the stores exist: off, or on with this seed and a plan per core.
@@ -1255,14 +1335,26 @@ pub(crate) fn start(mut slots: Vec<CoreBoot>) -> Result<(), &'static str> {
         match &slot.result {
             Some(Ok(r)) => {
                 info!(
-                    "kv: CPU {c}: WAL recovered {} records in {} batches in {} ms; next sector {}, LSN {}{}",
-                    r.records,
-                    r.batches,
+                    "kv: CPU {c}: WAL recovered {} records ({} skipped: in tables) in {} batches in {} ms; {} \
+                     tables, manifest generation {}; next sector {}, LSN {}{}",
+                    r.replayed,
+                    r.skipped,
+                    r.wal.batches,
                     slot.took_ms,
-                    r.next.seq,
-                    r.next.next_lsn,
-                    if r.pad_through.is_some() { " (padding over a torn batch)" } else { "" }
+                    r.tables,
+                    r.generation,
+                    r.wal.next.seq,
+                    r.wal.next.next_lsn,
+                    if r.wal.pad_through.is_some() { " (padding over a torn batch)" } else { "" }
                 );
+            }
+            Some(Err(StartError::Lsm(lsm::RecoverError::Stale { seq, found }))) => {
+                error!(
+                    "kv: CPU {c}: the manifest is older than the log (log sector {seq}'s slot holds sector {found} of \
+                     a later lap): a newer manifest half was lost; replaying from the older checkpoint would drop \
+                     acknowledged writes; nothing was written; not serving"
+                );
+                return Err("kv: a core's manifest is stale");
             }
             Some(Err(e)) => {
                 error!("kv: CPU {c}: WAL not started: {e:?}; not serving");
@@ -1283,9 +1375,9 @@ pub(crate) fn start(mut slots: Vec<CoreBoot>) -> Result<(), &'static str> {
 /// its range again into the (emptied) store and starts a new committer. Every core runs it through `run_on`; the
 /// boot CPU's committer runs only inside `block_on`, so this waits there.
 #[cfg(test)]
-pub(crate) fn restart_here(format_seed: Option<u64>) -> Result<Recovered, StartError> {
+pub(crate) fn restart_here(format_seed: Option<u64>) -> Result<RecoveredLog, StartError> {
     stop_here();
-    with_store(|m| m.active_mut().flush()).ok_or(StartError::NoStore)?;
+    with_store(|m| *m = kvstore::Memtables::new(m.active().cap())).ok_or(StartError::NoStore)?;
     let plan = match format_seed {
         Some(seed) => Plan::Format { seed },
         None => {
@@ -1308,6 +1400,7 @@ pub(crate) fn set_on(on: bool) {
 /// Test hook: stops this core's committer (when idle) and drops its log state (`restart_here`'s first half).
 #[cfg(test)]
 pub(crate) fn stop_here() {
+    super::lsm::stop_here();
     let Some(cell) = here() else { return };
     cell.with(|w| {
         w.stop = true;

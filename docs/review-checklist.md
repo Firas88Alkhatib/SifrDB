@@ -142,3 +142,7 @@ these issues are fixed before review instead of after it. Add an item when a rev
   else a later reader sees what was kept for an earlier one, and nothing drains while readers overlap.
 - A log-then-apply write does every fallible step (reservations, allocations) before the append, including the steps
   of other stores it touches; the apply after the append cannot fail.
+- Every new "retry later" queue names who wakes it; a batch completion or a flush is not enough on a path that may
+  write nothing (a core serving only reads must still drain it).
+- A request parked after its arguments were placed keeps its keys' order (a sequencer hold) when the connection keeps
+  parsing behind it.
