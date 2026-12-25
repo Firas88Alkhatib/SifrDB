@@ -76,6 +76,8 @@ pub mod kinds {
     pub const KV_RELEASE: u32 = 3;
     /// One-way: a received frame for the core that owns its flow (`net::forward`, receive steering).
     pub const NET_FRAME: u32 = 4;
+    /// One-way: print this core's storage counters (`kv::handle_report`, the quiet-period report).
+    pub const KV_REPORT: u32 = 5;
     /// Test builds: never replies.
     #[cfg(test)]
     pub const TEST_SILENT: u32 = 13;
@@ -115,6 +117,7 @@ static HANDLERS: [Option<Handler>; kinds::COUNT] = {
     table[kinds::KV as usize] = Some(crate::kv::handle_request);
     table[kinds::KV_RELEASE as usize] = Some(crate::kv::handle_release);
     table[kinds::NET_FRAME as usize] = Some(crate::net::forward::handle_frame);
+    table[kinds::KV_REPORT as usize] = Some(crate::kv::handle_report);
     #[cfg(test)]
     {
         table[kinds::TEST_SILENT as usize] = Some(super::tests::silent);

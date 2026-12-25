@@ -234,6 +234,8 @@ struct Entry {
     tag: u64,
     src: usize,
     item: Item,
+    /// When it was held or stalled (ns, `time::now`): its wait is counted when it is answered.
+    since: u64,
 }
 
 /// The core's unanswered requests in arrival order (module docs): a ring of `Done` entries followed by `Stalled` ones.
@@ -345,7 +347,24 @@ pub struct WalStats {
     /// Time from seal to durable, in ns: total and largest.
     pub commit_ns: u64,
     pub commit_max_ns: u64,
+    /// Of that, the batch's write commands (first submitted to last completed) and its device flush, in ns: totals,
+    /// and the largest since the last report ([`print_report`] resets them).
+    pub write_ns: u64,
+    pub write_max_ns: u64,
+    pub flush_ns: u64,
+    pub flush_max_ns: u64,
+    /// Replies that waited for durability, and the ns they waited in total: local ones (from execution to written,
+    /// `server::Conn::retire`), and remote ones (held or stalled here until answered; answers of the LSM engine's
+    /// deferred jobs are not counted).
+    pub local_waits: u64,
+    pub local_wait_ns: u64,
+    pub remote_waits: u64,
+    pub remote_wait_ns: u64,
 }
+
+/// The prefix of a core's WAL report line ([`print_report`]; `cargo xtask bench --wal on` parses it, `WAL_REPORT` in
+/// `xtask/src/bench.rs`).
+pub const WAL_REPORT: &str = "wal: core ";
 
 /// The writer and what appends touch (borrowed by [`WalLog`] apart from the rest of `CoreWal`).
 struct LogState {
@@ -440,6 +459,53 @@ pub fn tag() -> u64 {
         return 0;
     }
     here().map_or(0, |c| c.appended.get())
+}
+
+/// Local replies that waited for durability: `n` of them, `ns` in total (`WalStats::local_waits`).
+pub(crate) fn count_local_waits(n: u64, ns: u64) {
+    if let Some(c) = here() {
+        c.with(|w| {
+            w.log.stats.local_waits += n;
+            w.log.stats.local_wait_ns += ns;
+        });
+    }
+}
+
+/// Prints this core's WAL counters as one `key=value` line after [`WAL_REPORT`] (the quiet-period report,
+/// `kv::report_storage`), then resets the largest write and flush times. Nothing without a log.
+#[cold]
+pub fn print_report() {
+    let Some(s) = here().and_then(|c| {
+        c.with(|w| {
+            let s = w.log.stats;
+            w.log.stats.write_max_ns = 0;
+            w.log.stats.flush_max_ns = 0;
+            s
+        })
+    }) else {
+        return;
+    };
+    s_println!(
+        "{WAL_REPORT}{}: batches={} records={} sectors={} commit_ns={} write_ns={} write_max_ns={} flush_ns={} \
+         flush_max_ns={} local_waits={} local_wait_ns={} remote_waits={} remote_wait_ns={} held={} stalled={} \
+         local_busy={}",
+        get_cpu_id(),
+        s.batches,
+        s.records,
+        s.sectors,
+        s.commit_ns,
+        s.write_ns,
+        s.write_max_ns,
+        s.flush_ns,
+        s.flush_max_ns,
+        s.local_waits,
+        s.local_wait_ns,
+        s.remote_waits,
+        s.remote_wait_ns,
+        s.held,
+        s.stalled,
+        s.local_busy
+    );
 }
 
 /// This core's highest durable LSN.
@@ -594,7 +660,7 @@ pub(crate) fn on_request(src: usize, m: &Message) -> Reply {
     // Behind a stalled request, or busy itself: queued unexecuted; the committer runs it later.
     let queued = cell.with(|w| {
         w.log.stats.stalled += 1;
-        let e = Entry { lsn: 0, tag: m.tag, src, item: Item::Stalled(*m) };
+        let e = Entry { lsn: 0, tag: m.tag, src, item: Item::Stalled(*m), since: time::now().as_nanos() };
         let ok = w.queue.push(e);
         if !ok {
             w.log.stats.queue_overflows += 1;
@@ -616,7 +682,7 @@ fn finish(cell: &WalCell, src: usize, tag: u64, outcome: Outcome) -> Reply {
     }
     let held = cell.with(|w| {
         w.log.stats.held += 1;
-        let ok = w.queue.push(Entry { lsn, tag, src, item: Item::Done(outcome) });
+        let ok = w.queue.push(Entry { lsn, tag, src, item: Item::Done(outcome), since: time::now().as_nanos() });
         if !ok {
             w.log.stats.queue_overflows += 1;
         }
@@ -632,6 +698,8 @@ fn finish(cell: &WalCell, src: usize, tag: u64, outcome: Outcome) -> Reply {
 /// stopped it (the committer retries).
 fn release(cell: &WalCell) -> bool {
     let (durable, failed) = (cell.durable.get(), cell.failed.get());
+    // Read once, when the first waiting answer goes out.
+    let mut now = 0;
     cell.with(|w| {
         while w.queue.done > 0 {
             let Some(mut e) = w.queue.front() else { break };
@@ -655,6 +723,13 @@ fn release(cell: &WalCell) -> bool {
                 w.log.stats.answer_retries += 1;
                 w.retry_answers = true;
                 return true;
+            }
+            if e.since != 0 {
+                if now == 0 {
+                    now = time::now().as_nanos();
+                }
+                w.log.stats.remote_waits += 1;
+                w.log.stats.remote_wait_ns += now.saturating_sub(e.since);
             }
             w.queue.pop();
         }
@@ -831,7 +906,13 @@ impl CoreWal {
     }
 
     /// The batch's I/O ended: pages back, and on success the batch completes.
-    fn finish(&mut self, cell: &WalCell, job: &Job, result: Result<(), IoError>, flight: &mut [Option<DmaBuf>]) {
+    fn finish(
+        &mut self,
+        cell: &WalCell,
+        job: &Job,
+        result: Result<BatchTimes, IoError>,
+        flight: &mut [Option<DmaBuf>],
+    ) {
         if let Some(buf) = self.log.writer.in_flight_buf_mut() {
             for (page, back) in buf.0.iter_mut().zip(flight.iter_mut()).take(job.sectors) {
                 *page = back.take();
@@ -840,18 +921,21 @@ impl CoreWal {
                 buf.trim(KEEP_PAGES);
             }
         }
-        if let Err(e) = result {
-            // The batch's pages stay in its buffer and `in_flight` stays set: nothing is written again, and the
-            // pages are not handed back to the pool (the device layer already dealt with a command that timed out;
-            // keeping them costs at most one batch). They go only with the log state (a test's restart).
-            cell.failed.set(true);
-            error!(
-                "kv: CPU {}: WAL write failed ({e:?}); this core acknowledges no more writes (data not yet durable is \
-                 answered with an error)",
-                get_cpu_id()
-            );
-            return;
-        }
+        let times = match result {
+            Ok(t) => t,
+            Err(e) => {
+                // The batch's pages stay in its buffer and `in_flight` stays set: nothing is written again, and the
+                // pages are not handed back to the pool (the device layer already dealt with a command that timed
+                // out; keeping them costs at most one batch). They go only with the log state (a test's restart).
+                cell.failed.set(true);
+                error!(
+                    "kv: CPU {}: WAL write failed ({e:?}); this core acknowledges no more writes (data not yet durable \
+                     is answered with an error)",
+                    get_cpu_id()
+                );
+                return;
+            }
+        };
         if self.log.writer.complete().is_err() {
             cell.failed.set(true);
             error!("kv: CPU {}: WAL completion without a batch in flight", get_cpu_id());
@@ -866,11 +950,27 @@ impl CoreWal {
         s.sectors += job.sectors as u64;
         s.commit_ns += took;
         s.commit_max_ns = s.commit_max_ns.max(took);
+        s.write_ns += times.write;
+        s.write_max_ns = s.write_max_ns.max(times.write);
+        s.flush_ns += times.flush;
+        s.flush_max_ns = s.flush_max_ns.max(times.flush);
     }
 }
 
-/// Writes a sealed batch's runs from `flight` and makes them durable.
-async fn write_batch(sb: Superblock, per_sector: u64, job: Job, flight: &mut [Option<DmaBuf>]) -> Result<(), IoError> {
+/// How long a batch's write commands and its device flush took, in ns.
+#[derive(Clone, Copy, Debug, Default)]
+struct BatchTimes {
+    write: u64,
+    flush: u64,
+}
+
+/// Writes a sealed batch's runs from `flight` and makes them durable; how long each half took.
+async fn write_batch(
+    sb: Superblock,
+    per_sector: u64,
+    job: Job,
+    flight: &mut [Option<DmaBuf>],
+) -> Result<BatchTimes, IoError> {
     #[cfg(test)]
     if FAIL_NEXT[get_cpu_id()].swap(false, Ordering::Relaxed) {
         return Err(IoError::Broken);
@@ -880,16 +980,20 @@ async fn write_batch(sb: Superblock, per_sector: u64, job: Job, flight: &mut [Op
         // Storage was set up again with another layout: this log's blocks are not where they were.
         return Err(IoError::NoQueue);
     }
+    let begin = time::now().as_nanos();
     for run in &job.runs[..job.nruns] {
         let first = run.first as usize;
         let n = run.sectors as usize;
         let lba = sb.wal_start + run.slot * per_sector;
         disk.write(lba, n as u64 * per_sector, &mut flight[first..first + n]).await?;
     }
+    let written = time::now().as_nanos();
+    let mut times = BatchTimes { write: written.saturating_sub(begin), flush: 0 };
     if storage::volatile_cache() {
         disk.flush().await?;
+        times.flush = time::now().as_nanos().saturating_sub(written);
     }
-    Ok(())
+    Ok(times)
 }
 
 /// Lets the rest of this pass run (the next pass polls the task again).

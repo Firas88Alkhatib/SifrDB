@@ -314,6 +314,59 @@ fn wal_a_reply_waits_until_its_write_is_durable() {
     }
 }
 
+fn report_here(_: usize) -> u64 {
+    wal::print_report();
+    0
+}
+
+/// The diagnosis counters (roadmap 7.5a): a write held past its batch counts one reply wait on the core that held it
+/// (local: the connection's core; remote: the owner, not the connection's core), with its time; the batch's write and
+/// flush times are recorded; the report resets only the largest times.
+#[test_case]
+fn wal_counts_reply_waits_and_batch_times() {
+    let _s = Session::start();
+    let me = get_cpu_id();
+    for c in [me, (me + 1) % cpu_count()] {
+        let k = keys_of(c, 1, "wal-diag");
+        let (before, before_me) = (info(c).stats, info(me).stats);
+        HOLD[c].store(true, Ordering::SeqCst);
+        let (mut w, mut wsh) = setup();
+        let mut wpipe = MemPipe::new(4096, usize::MAX);
+        let out = pump(&mut w, &mut wsh, &mut wpipe, &cmd(&[b"SET", &k[0], b"v"]), 200);
+        assert!(out.is_empty(), "core {c}: answered while held: {out:?}");
+        // Held for at least this long: the wait counted must cover it.
+        let held = crate::time::Duration::from_millis(5);
+        let until = crate::time::now() + held;
+        while crate::time::now() < until {
+            core::hint::spin_loop();
+        }
+        HOLD[c].store(false, Ordering::SeqCst);
+        run_on(c, kick_here, 0).expect("run_on");
+        assert_eq!(serve(&mut w, &mut wsh, &mut wpipe, b"", |o| o.len() >= 5), b"+OK\r\n");
+        let (after, after_me) = (info(c).stats, info(me).stats);
+        assert_eq!(after.batches, before.batches + 1, "core {c}: {after:?}");
+        assert!(after.write_ns > before.write_ns && after.write_max_ns > 0, "core {c}: {after:?}");
+        if storage::volatile_cache() {
+            assert!(after.flush_ns > before.flush_ns && after.flush_max_ns > 0, "core {c}: {after:?}");
+        }
+        let at_least = held.as_nanos() as u64;
+        if c == me {
+            assert_eq!(after.local_waits, before.local_waits + 1, "core {c}: {after:?}");
+            assert!(after.local_wait_ns - before.local_wait_ns >= at_least, "core {c}: {after:?}");
+            assert_eq!(after.remote_waits, before.remote_waits, "core {c}: {after:?}");
+        } else {
+            assert_eq!(after.remote_waits, before.remote_waits + 1, "core {c}: {after:?}");
+            assert!(after.remote_wait_ns - before.remote_wait_ns >= at_least, "core {c}: {after:?}");
+            // The forwarded request's slot on this core carries no tag: no local wait here.
+            assert_eq!(after_me.local_waits, before_me.local_waits, "core {me}: {after_me:?}");
+        }
+        run_on(c, report_here, 0).expect("run_on");
+        let reported = info(c).stats;
+        assert_eq!((reported.write_max_ns, reported.flush_max_ns), (0, 0), "core {c}: {reported:?}");
+        assert_eq!((reported.write_ns, reported.flush_ns), (after.write_ns, after.flush_ns), "core {c}");
+    }
+}
+
 /// A full log refuses every write with `-ERR WAL full` and changes nothing; reads keep working; after a restart the
 /// state is the one before.
 #[test_case]

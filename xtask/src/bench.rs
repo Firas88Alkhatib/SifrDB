@@ -34,8 +34,11 @@
 //! other mode, nor are ratios taken (or a `redis` section kept on save) between a durable SifrDB run and a Redis section
 //! without persistence, or the reverse. Durable SETs wait for host fdatasyncs (about 2.6 ms each on the dev machine),
 //! so a wal-on run gives its cases other request counts (`requests`). Wal on,
-//! the guest's serial lines give the run's flush and compaction commits (`lsm_activity`); the block cache's hit counts
-//! have no guest report yet.
+//! the guest's serial lines give the run's flush and compaction commits (`lsm_activity`), and its quiet-period reports
+//! each case's storage figures (roadmap 7.5a, `bench_guest`: log batches, records per batch, write and flush time per
+//! batch, reply waits, table reads, block cache hits and misses): stored as the case's `guest` object in
+//! `latest-wal.json` (`compare` ignores it, so a baseline without it compares the same) and printed as a second table.
+//! Waiting for the report after each fill and case (about 0.6 s) replaces `CASE_PAUSE`.
 //!
 //! **Table reads.** After the matrix's own cases, two GET cases (`TABLE_CASES`) read random keys of a larger key space
 //! (`TABLE_KEYSPACE`, 500k keys of 64 B), the part beyond `KEYSPACE` filled right before them (12 pipelined
@@ -47,7 +50,7 @@
 //! path's cost. The cases' keys name the space (`GET c1 P1 500k keys`). Each round of `--repeat` starts with a
 //! FLUSHALL and fills both spaces again (`fill_plan`).
 //!
-//! A wal-on run takes about 3.5 min for SifrDB on KVM (of which 75-85 s are the fills: about 6-7k durable SETs per
+//! A wal-on run takes about 3-3.5 min for SifrDB on KVM (of which 75-85 s are the fills: about 6-7k durable SETs per
 //! second over 12 connections), then about 2 min for Redis; wal off, about 2.5 min for SifrDB.
 
 use std::{
@@ -64,7 +67,7 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::{
-    Profile, Result, e2e, image,
+    Profile, Result, bench_guest, e2e, image,
     output::Log,
     qemu::{self, Net, QemuOptions},
     redis, redis_guest,
@@ -416,10 +419,12 @@ pub fn run(opts: BenchOptions) -> Result<ExitCode> {
             (service, addr)
         }
     };
-    let measured = run_matrix(addr, opts.repeat, &cases);
+    // Wal on: the guest's storage counters around every case (`bench_guest`).
+    let probe = (opts.wal == qemu::Wal::On).then_some(&service);
+    let measured = run_matrix(addr, opts.repeat, &cases, probe);
     let output = service.stop();
     drop(durable_disk);
-    let results = match measured {
+    let (results, guests) = match measured {
         Ok(r) => r,
         Err(e) => {
             println!("bench: QEMU output:");
@@ -432,7 +437,7 @@ pub fn run(opts: BenchOptions) -> Result<ExitCode> {
         let (flushes, compactions) = lsm_activity(&String::from_utf8_lossy(&output));
         println!(
             "bench: SifrDB run took {sifrdb_secs:.0} s; its LSM committed {flushes} flushes and {compactions} \
-             compactions (serial lines; no block cache counters yet)"
+             compactions (serial lines)"
         );
     } else {
         println!("bench: SifrDB run took {sifrdb_secs:.0} s");
@@ -453,7 +458,8 @@ pub fn run(opts: BenchOptions) -> Result<ExitCode> {
         repeat: opts.repeat,
         wal: opts.wal,
     };
-    let latest = document(&results, redis.as_ref().map(|(r, g)| (r.as_slice(), g)), &env);
+    let mut latest = document(&results, redis.as_ref().map(|(r, g)| (r.as_slice(), g)), &env);
+    attach_guests(&mut latest, &cases, &guests);
     let latest_path = latest_path(opts.wal);
     write_json(&latest_path, &latest)?;
     println!("bench: wrote {}", latest_path.display());
@@ -475,6 +481,12 @@ pub fn run(opts: BenchOptions) -> Result<ExitCode> {
     };
     println!("bench: SifrDB");
     print!("{}", table(&results, comparison.as_ref()));
+    if opts.wal == qemu::Wal::On {
+        println!("bench: SifrDB's storage per case (guest reports; totals over the cores, ms per batch / per wait)");
+        let rows: Vec<(String, Option<&Value>)> =
+            cases.iter().map(|c| (c.key(), latest.pointer(&format!("/sifrdb/{}/guest", c.key())))).collect();
+        print!("{}", bench_guest::table(&rows));
+    }
     if let Some((redis_results, guest)) = &redis {
         println!("bench: Redis {} ({})", guest.redis_version, guest.os);
         print!("{}", table(redis_results, None));
@@ -545,7 +557,7 @@ fn measure_redis(
         persistence,
         data_disk,
     };
-    let measured = run_matrix(guest.addr, opts.repeat, cases);
+    let measured = run_matrix(guest.addr, opts.repeat, cases, None).map(|(results, _)| results);
     let output = guest.service.stop();
     drop(data);
     println!("bench: Redis run took {:.0} s", start.elapsed().as_secs_f64());
@@ -692,20 +704,48 @@ pub fn lsm_activity(serial: &str) -> (usize, usize) {
 /// A case's figures, or why it failed.
 pub type Outcome = std::result::Result<Metrics, String>;
 
+/// `run_matrix`'s results: each case's figures, and its guest storage figures (`None` without them).
+type Measured = (Vec<(Case, Outcome)>, Vec<Option<Value>>);
+
 /// The matrix `repeat` times, each round filled as `fill_plan` says; each case's median figures (or its failure, if
-/// any run of it failed), in `cases` order. A failed case does not stop the others; a failed fill does.
-fn run_matrix(addr: SocketAddr, repeat: usize, cases: &[Case]) -> Result<Vec<(Case, Outcome)>> {
+/// any run of it failed), in `cases` order. A failed case does not stop the others; a failed fill does. With `probe`
+/// (SifrDB with the WAL on), also each case's guest storage figures (`bench_guest`; the last round's; `None` where a
+/// report did not come): the guest's report set is awaited after every fill and every case, and a case's figures are
+/// the difference between the set after it and the one before; that wait replaces `CASE_PAUSE` (the guest reports only
+/// once it is quiet, the previous case's connections closed).
+fn run_matrix(addr: SocketAddr, repeat: usize, cases: &[Case], probe: Option<&qemu::Service>) -> Result<Measured> {
     let plan = fill_plan(cases);
     let mut runs: Vec<Vec<Outcome>> = vec![Vec::with_capacity(repeat); cases.len()];
+    let mut guests: Vec<Option<Value>> = vec![None; cases.len()];
+    let report_after = |from: usize| probe.and_then(|p| bench_guest::wait_report(p, from));
+    let output_len = || probe.map_or(0, |p| p.output().len());
     let start = Instant::now();
+    // The report set that closed the previous step (a fill or a case).
+    let mut last: Option<bench_guest::Report> = None;
     for round in 1..=repeat {
-        for ((case, results), fill_first) in cases.iter().zip(&mut runs).zip(&plan) {
+        for (((case, results), guest), fill_first) in cases.iter().zip(&mut runs).zip(&mut guests).zip(&plan) {
             if let Some(range) = fill_first {
                 fill(addr, range.clone())?;
+                if probe.is_some() {
+                    last = report_after(output_len());
+                }
             }
-            thread::sleep(CASE_PAUSE);
+            if last.is_none() {
+                thread::sleep(CASE_PAUSE);
+            }
             let case_start = Instant::now();
             let outcome = run_case(addr, case)?;
+            if probe.is_some() {
+                let after = report_after(output_len());
+                *guest = match (&last, &after) {
+                    (Some(before), Some(after)) => Some(bench_guest::guest_json(&bench_guest::deltas(before, after))),
+                    _ => {
+                        println!("bench: {}: no guest report around it", case.key());
+                        None
+                    }
+                };
+                last = after;
+            }
             match &outcome {
                 Ok(m) => println!(
                     "bench: {}: {:.0} rps, p99 {:.3} ms ({:.1} s)",
@@ -720,7 +760,19 @@ fn run_matrix(addr: SocketAddr, repeat: usize, cases: &[Case]) -> Result<Vec<(Ca
         }
         println!("bench: run {round} of {repeat} done after {:.1} s", start.elapsed().as_secs_f64());
     }
-    Ok(cases.iter().copied().zip(runs).map(|(case, r)| (case, combine(r))).collect())
+    Ok((cases.iter().copied().zip(runs).map(|(case, r)| (case, combine(r))).collect(), guests))
+}
+
+/// Puts each case's guest figures (`run_matrix`) into its entry of the `sifrdb` section as `guest`. `compare` reads
+/// only the `Metrics` fields, so a baseline without them compares the same.
+fn attach_guests(doc: &mut Value, cases: &[Case], guests: &[Option<Value>]) {
+    for (case, guest) in cases.iter().zip(guests) {
+        if let (Some(g), Some(entry)) =
+            (guest, doc.pointer_mut(&format!("/sifrdb/{}", case.key())).and_then(Value::as_object_mut))
+        {
+            entry.insert("guest".to_owned(), g.clone());
+        }
+    }
 }
 
 /// One case's runs: the per-metric median, or the first failure (with how many runs failed).
@@ -1486,6 +1538,28 @@ mod tests {
             sifrdb.insert(key.to_owned(), Metrics { rps, p99_ms: p99, ..Metrics::default() }.to_json(1000));
         }
         json!({ "schema": SCHEMA, "vm": { "accel": accel, "cpu": "host" }, "sifrdb": sifrdb, "redis": null })
+    }
+
+    /// The guest figures go into each case's entry (only where there are some), and a baseline without them (or with
+    /// them) compares the same: `compare` reads only the metrics.
+    #[test]
+    fn guest_figures_are_attached_per_case_and_ignored_by_the_comparison() {
+        let cases = [case("SET", 1, 1), case("GET", 1, 1)];
+        let base = doc(&[("SET c1 P1", 1000.0, 1.0), ("GET c1 P1", 1000.0, 1.0)], "kvm");
+        let mut latest = doc(&[("SET c1 P1", 500.0, 2.0), ("GET c1 P1", 1000.0, 1.0)], "kvm");
+        let guest = json!({ "total": { "batches": 3 }, "cores": [] });
+        attach_guests(&mut latest, &cases, &[Some(guest.clone()), None]);
+        assert_eq!(latest["sifrdb"]["SET c1 P1"]["guest"], guest);
+        assert!(latest["sifrdb"]["GET c1 P1"].get("guest").is_none());
+        assert_eq!(latest["sifrdb"]["SET c1 P1"]["rps"], 500.0, "the metrics stay");
+        for (old, new) in [(&base, &latest), (&latest, &base)] {
+            let c = compare(old, new).unwrap();
+            assert_eq!(c.deltas.len(), 2);
+            assert!(c.missing.is_empty() && c.failed.is_empty() && c.notes.is_empty(), "{c:?}");
+        }
+        let c = compare(&base, &latest).unwrap();
+        assert!(c.deltas["SET c1 P1"].regressed() && !c.deltas["GET c1 P1"].regressed());
+        assert_eq!(c.regressions(), 1);
     }
 
     #[test]

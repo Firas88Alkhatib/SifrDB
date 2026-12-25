@@ -419,6 +419,9 @@ struct Slot {
     sent: usize,
     /// The WAL tag of a reply run on this core: written only once it is durable (module docs, "Durability").
     lsn: u64,
+    /// When it was tagged with an LSN not durable yet (ns, `time::now`; 0: it need not wait): its wait is counted when
+    /// it is written (`wal::count_local_waits`).
+    wait_from: u64,
     buf_len: usize,
     buf: [u8; SLOT_BUF],
 }
@@ -433,6 +436,7 @@ impl Slot {
             reply: Reply::Buf,
             sent: 0,
             lsn: 0,
+            wait_from: 0,
             buf_len: 0,
             buf: [0; SLOT_BUF],
         }
@@ -488,6 +492,17 @@ impl Slot {
             }
             // Only a fan-out collects KEYS's parts (`Fan::take`).
             Outcome::Keys { .. } => self.error(b"ERR internal error"),
+        }
+    }
+
+    /// Tags the reply with `lsn` (raised, never lowered): it is written once that is durable. A tag past the durable
+    /// LSN starts its wait (`wait_from`; a clock read only while a write is pending).
+    #[inline]
+    fn tag(&mut self, lsn: u64) {
+        self.lsn = self.lsn.max(lsn);
+        // A zero tag (WAL off, or nothing written yet) never waits: no per-core lookup on that path.
+        if self.wait_from == 0 && self.lsn != 0 && self.lsn > super::wal::durable() {
+            self.wait_from = crate::time::now().as_nanos();
         }
     }
 
@@ -979,7 +994,7 @@ impl Conn {
                     }
                     let fan = &self.fan;
                     let slot = &mut self.slots[idx];
-                    slot.lsn = slot.lsn.max(fan.lsn);
+                    slot.tag(fan.lsn);
                     match (fan.fail, fan.op) {
                         // A core refused its part (e.g. its disk is full): the client gets that error, though the
                         // other cores applied theirs (atomic per core only: `wal`'s module docs, "Writes").
@@ -998,7 +1013,7 @@ impl Conn {
             if let SlotState::Job(p) = slot.state {
                 if let Some((o, lsn)) = lsm::take(p) {
                     slot.outcome(o);
-                    slot.lsn = lsn;
+                    slot.tag(lsn);
                 }
                 continue;
             }
@@ -1103,6 +1118,8 @@ impl Conn {
     /// was retired.
     fn retire<P: Pipe>(&mut self, mut pipe: Option<&mut P>, sh: &mut Shared) -> bool {
         let mut worked = false;
+        // Replies written after waiting for durability: how many, how long in total (`now` read once, when needed).
+        let (mut waits, mut wait_ns, mut now) = (0, 0, 0);
         while self.len > 0 {
             let idx = self.head;
             let slot = &mut self.slots[idx];
@@ -1156,12 +1173,23 @@ impl Conn {
             slot.reply = Reply::Buf;
             slot.sent = 0;
             slot.lsn = 0;
+            if slot.wait_from != 0 {
+                if now == 0 {
+                    now = crate::time::now().as_nanos();
+                }
+                waits += 1;
+                wait_ns += now.saturating_sub(slot.wait_from);
+                slot.wait_from = 0;
+            }
             slot.lends = false;
             slot.close_after = false;
             self.head = (self.head + 1) % DEPTH;
             self.len -= 1;
             self.free_home(home);
             worked = true;
+        }
+        if waits > 0 {
+            super::wal::count_local_waits(waits, wait_ns);
         }
         worked
     }
@@ -1582,7 +1610,7 @@ impl Conn {
             match execute(op, Args::Key { hash, key, value, n }) {
                 Ran::Done(outcome) => {
                     self.slots[idx].outcome(outcome);
-                    self.slots[idx].lsn = super::wal::tag();
+                    self.slots[idx].tag(super::wal::tag());
                     return Dispatch::Done;
                 }
                 Ran::Busy => return self.wal_busy(sh),
@@ -1728,7 +1756,7 @@ impl Conn {
             match execute(op, Args::Keys { keys: &self.keys[..n], cores: sh.cores }) {
                 Ran::Done(local) => {
                     self.slots[idx].outcome(local);
-                    self.slots[idx].lsn = super::wal::tag();
+                    self.slots[idx].tag(super::wal::tag());
                     return Dispatch::Done;
                 }
                 Ran::Busy => return self.wal_busy(sh),
@@ -1779,7 +1807,7 @@ impl Conn {
         let args = Args::Keys { keys, cores: sh.cores };
         let seq = super::seq_keys(op, &args, sh.me);
         let local = self.local_part(execute(op, args), msg, &seq);
-        self.slots[idx].lsn = super::wal::tag();
+        self.slots[idx].tag(super::wal::tag());
         self.set_home(idx, home);
         self.start_fan(idx, op, local, |c| remote.has(c), msg);
         if took { Dispatch::TookLin } else { Dispatch::Done }
@@ -1849,7 +1877,7 @@ impl Conn {
                 }
             },
         };
-        self.slots[idx].lsn = super::wal::tag();
+        self.slots[idx].tag(super::wal::tag());
         let local = self.local_part(ran, msg, &lsm::SeqKeys::ALL);
         let me = sh.me;
         self.start_fan(idx, op, local, |c| c != me, msg);

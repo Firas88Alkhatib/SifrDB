@@ -1011,6 +1011,38 @@ pub(crate) fn handle_release(_src: usize, m: &Message) -> Reply {
     Reply::None
 }
 
+/// The storage lines of the quiet-period report (`net::echo`'s `Report`), with durability on: this core's WAL and LSM
+/// counters (`wal::print_report`, `lsm::print_report`), then a one-way `KV_REPORT` to every other core, which prints
+/// its own (`handle_report`): the counters are owner-only, and on slirp only this core serves the network and reports.
+/// A core whose ring is too full to take the message (it is busy, not quiet) is skipped with a note. Cold: only after
+/// `REPORT_AFTER` without traffic.
+#[cold]
+pub fn report_storage() {
+    if !wal::on() {
+        return;
+    }
+    report_storage_here();
+    let me = get_cpu_id();
+    for c in (0..cpu_count()).filter(|&c| c != me) {
+        if crate::reactor::notify(c, Message::new(crate::reactor::kinds::KV_REPORT, 0)).is_err() {
+            s_println!("kv: report: CPU {c}'s ring is full; no storage report from it this time");
+        }
+    }
+}
+
+fn report_storage_here() {
+    wal::print_report();
+    lsm::print_report();
+}
+
+/// The handler of `KV_REPORT` (one-way): this core's storage lines (`report_storage`).
+pub(crate) fn handle_report(_src: usize, _m: &Message) -> Reply {
+    if wal::on() {
+        report_storage_here();
+    }
+    Reply::None
+}
+
 /// Gives back a loan made on this core.
 ///
 /// # Safety

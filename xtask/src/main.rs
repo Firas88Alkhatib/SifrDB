@@ -1,6 +1,7 @@
 //! Host-side build driver for SifrDB (ADR 0008). Invoked as `cargo xtask <command>`.
 
 mod bench;
+mod bench_guest;
 mod changes;
 mod ci;
 mod e2e;

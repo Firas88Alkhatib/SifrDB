@@ -68,10 +68,10 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 - [x] **7.4b-i Compaction and block cache in the kernel**: [notes](history.md#74b-i-compaction-and-block-cache-in-the-kernel)
 - [x] **7.4b-ii Durable path benchmark**: [notes](history.md#74b-ii-durable-path-benchmark) (7.4b-iii, block cache
   speed-ups, dropped: the table path was not the bottleneck; a follow-up in the notes)
-- [ ] **7.5 Durable write throughput**: one device flush shared by the cores' logs instead of one per core per batch
-  (design check first; a new ADR if it bends ADR 0005), and why GETs run slower with the WAL on. Tests: QEMU tests of
-  the shared flush (no reply before its record is durable), the crash loop, `bench --wal on` against its baseline.
-  Ends M7 (`ci --full`).
+- [x] **7.5a Durable path diagnosis**: [notes](history.md#75a-durable-path-diagnosis)
+- [ ] **7.5b Shared log flush**: one device flush shared by the cores' logs instead of one per core per batch, designed
+  from 7.5a's numbers (design check first; a new ADR if it bends ADR 0005). Tests: QEMU tests (no reply before its
+  record is durable), the crash loop, `bench --wal on` against its baseline. Ends M7 (`ci --full`).
 
 ## M8 Completing the string commands
 

@@ -788,6 +788,41 @@ pub fn stats() -> LsmStats {
     with_core(|l| l.stats()).unwrap_or_default()
 }
 
+/// The prefix of a core's LSM report line ([`print_report`]; `cargo xtask bench --wal on` parses it, `LSM_REPORT` in
+/// `xtask/src/bench.rs`).
+pub const LSM_REPORT: &str = "lsm: core ";
+
+/// Prints this core's engine counters (reads, the block cache, flushes, compactions) as one `key=value` line after
+/// [`LSM_REPORT`] (the quiet-period report, `kv::report_storage`). Nothing without an engine.
+#[cold]
+pub fn print_report() {
+    let Some(s) = with_core(|l| l.stats()) else { return };
+    s_println!(
+        "{LSM_REPORT}{}: reads={} blocks_read={} read_ns={} read_max_ns={} scans={} waited={} cache_hits={} \
+         cache_misses={} cache_inserts={} cache_evictions={} freezes={} flushes={} flushed_entries={} flush_ns={} \
+         compactions={} compact_ns={} parked={} refused={}",
+        get_cpu_id(),
+        s.reads,
+        s.blocks_read,
+        s.read_ns,
+        s.read_max_ns,
+        s.scans,
+        s.waited,
+        s.cache_hits,
+        s.cache_misses,
+        s.cache_inserts,
+        s.cache_evictions,
+        s.freezes,
+        s.flushes,
+        s.flushed_entries,
+        s.flush_ns,
+        s.compactions,
+        s.compact_ns,
+        s.parked,
+        s.refused
+    );
+}
+
 /// Test hooks: hold the flusher before it starts a flush (per core); a table area of at most this many pages (0:
 /// the real one) so a test can fill it.
 #[cfg(test)]

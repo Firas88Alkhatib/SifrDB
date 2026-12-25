@@ -587,6 +587,11 @@ fn print_report(served: &mut Served<Box<(Echo, Option<KvServer>)>>) {
         k.pass_max_ns,
         k.passes
     );
+    // With durability on, every core's WAL and LSM lines (`kv::report_storage`; `cargo xtask bench --wal on` parses
+    // them), asked for by the boot CPU only, which serves alone on slirp, so each quiet period prints one set.
+    if me == 0 {
+        crate::kv::report_storage();
+    }
     // The line `cargo xtask e2e` parses (`xtask/src/e2e.rs`, `REPORT`); only the boot CPU's, which serves alone on
     // slirp, so a report of another core cannot be taken for it.
     if me == 0 {

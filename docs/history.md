@@ -1884,3 +1884,30 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     `Block::parse` on a hit) dropped by the author: table reads ran at 0.81x in-memory GETs, the network dominates;
     revisit in M9. The wal-off `bench/baseline.json` is from
     `--net tap` and lacks the two table cases.
+
+### 7.5a Durable path diagnosis
+
+- [ ] **7.5a Durable path diagnosis** (draft by the implementer; KVM under WSL2, slirp). No new crate.
+  - Measured. `wal::WalStats` splits a batch's time into its write commands and its device flush (totals; largest
+    since the last report) and counts replies that waited for durability, local (`server::Slot::tag` to written) and
+    remote (held or stalled on the owner), with their total wait. With the WAL on, the boot CPU's quiet-period report
+    (`net/echo.rs`) prints its `wal: core N:` and `lsm: core N:` lines (`key=value`) and sends a one-way `KV_REPORT`
+    to the other cores, which print theirs (the counters are owner-only). `bench --wal on` waits for a full set after
+    each fill and case (`xtask/src/bench_guest.rs`; ~0.6 s, replacing `CASE_PAUSE`), stores the difference as the
+    case's `guest` object in `latest-wal.json` (ignored by `compare`) and prints a table.
+  - Writes (per core; one run): SET c1 P1 (307 rps): 1.0 record per batch, write 0.26 ms, flush 2.5 ms. SET c12 P1
+    (798): 1.9 records per batch, write 0.5 ms, flush 8.3 ms (max 17). SET c12 P16 (6842): 19.2 records per batch,
+    write 0.5 ms, flush 10.4 ms (max 21.5); replies waited 18.6 ms (remote) to 23.3 ms (local). The 4 cores' flushes
+    serialize on the host: a flush takes about cores-flushing-at-once x 2.6 ms, and the VM as a whole completes ~357
+    flushes/s at c12 P16 (one host fdatasync at a time), each making one core's batch durable. Writes take 5-10 % of a
+    commit; a reply waits about 1.3-1.8 commits (the batch in flight, then its own).
+  - GETs: 0 batches, 0 reply waits and, over 100k keys, 0 table reads (no tables existed when the fill's DBSIZE ran,
+    so it did not freeze); the 500k-key cases read tables through the cache (1.2M reads, 8689 misses, first reads).
+    Mean latency with the WAL on was within -10/+8 % of a same-day wal-off run (0.217 vs 0.212 ms at c1 P1), +17 % in
+    the table case (0.90 vs 0.77 ms). The rps gap of short cases comes from halved wal-on GET counts with
+    redis-benchmark's 250 ms ticks (up to ~12 % low on 2-4 s cases) and slirp noise; an A/B with the old 0.5 s pause
+    after durable SET cases gave slower P1 GETs (c8 P1 0.41 vs 0.32 ms) but a faster c12 P16, on a host whose fsyncs
+    ran 35-45 % slower that run: no guest-side cause found, nothing to fix.
+  - For 7.5b: one device flush per round for all cores (QEMU's flush covers the whole image) should take a commit from
+    ~10 ms to ~write + one flush (~3 ms) at c12 and carry ~4x the records per host fdatasync. Follow-up: wal-on GET
+    cases at full request counts (or ~4 s each) for figures without the tick bias.
