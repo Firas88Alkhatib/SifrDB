@@ -56,10 +56,16 @@ pub struct RestartNumbers {
 type Model = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 /// Runs the check (module docs) on `image` (the release kernel).
-/// `memtable`: the guests' memtable size in MiB.
-pub fn run(image: &Path, boot_timeout: Duration, memtable: u32, log: &Tagged) -> Result<RestartNumbers> {
+/// `memtable`: the guests' memtable size in MiB; `cache`: their block cache in MiB (`None`: the kernel's default).
+pub fn run(
+    image: &Path,
+    boot_timeout: Duration,
+    memtable: u32,
+    cache: Option<u32>,
+    log: &Tagged,
+) -> Result<RestartNumbers> {
     let disk = PersistentImage::create()?;
-    let base = QemuOptions { disk: disk.disk(), memtable: Some(memtable), ..QemuOptions::default() };
+    let base = QemuOptions { disk: disk.disk(), memtable: Some(memtable), cache, ..QemuOptions::default() };
     let lifetime = boot_timeout + BUDGET;
 
     let (first, _, port) = e2e::boot(image, base, boot_timeout, lifetime, log)?;

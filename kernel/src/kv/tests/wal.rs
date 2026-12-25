@@ -32,8 +32,20 @@ pub(super) struct Session;
 
 impl Session {
     pub(super) fn start() -> Session {
+        Session::start_with_range(0)
+    }
+
+    /// A session whose cores' ranges are at most `bytes` each (`wal::RANGE_LIMIT`; 0: the whole share): a small
+    /// table area.
+    pub(super) fn start_with_range(bytes: u64) -> Session {
         setup();
         storage::start(nvme::init().expect("nvme init")).expect("storage start");
+        if bytes > 0 {
+            let bs = u64::from(disk().expect("this core's disk").block_size());
+            for c in 0..cpu_count() {
+                wal::RANGE_LIMIT[c].store(bytes / bs, Ordering::SeqCst);
+            }
+        }
         for c in 0..cpu_count() {
             let r = run_on(c, format_here, seed() as usize).expect("run_on");
             assert_eq!(r, 1, "CPU {c}: formatting its log failed (see the serial log)");
@@ -53,12 +65,23 @@ impl Drop for Session {
             lsm::TABLE_LIMIT[c].store(0, Ordering::SeqCst);
             lsm::READ_HOLD[c].store(false, Ordering::SeqCst);
             lsm::COMMIT_HOLD[c].store(false, Ordering::SeqCst);
+            lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+            lsm::COMPACT_PAUSE[c].store(false, Ordering::SeqCst);
+            lsm::COMPACT_FAIL[c].store(false, Ordering::SeqCst);
+            lsm::COMPACT_NOSPACE[c].store(false, Ordering::SeqCst);
+            lsm::COMPACT_FAULT[c].store(lsm::FAULT_NONE, Ordering::SeqCst);
+            lsm::READ_PAUSE[c].store(false, Ordering::SeqCst);
+            lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+            wal::FREE_LIMIT[c].store(0, Ordering::SeqCst);
         }
         wal::set_on(false);
         for c in 0..cpu_count() {
             run_on(c, stop_here, 0).expect("run_on");
         }
         storage::stop().expect("storage stop");
+        for c in 0..cpu_count() {
+            wal::RANGE_LIMIT[c].store(0, Ordering::SeqCst);
+        }
     }
 }
 

@@ -1809,3 +1809,50 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     table); `Version::replace` sorts the table list per compaction commit (`O(n log n)`); 7.2's in-memory index of
     fixed-width key prefixes and the 3-way CRC; 7.3a's durable end pointer (damage to a half's newest commit still
     reads as a torn write); prefetching a cached block on a hit.
+
+### 7.4b-i Compaction and block cache in the kernel
+
+- [ ] **7.4b-i Compaction and block cache in the kernel** (draft by the implementer; numbers from KVM under WSL2).
+  No new crate.
+  - Design. A compactor task per core (`kernel/src/kv/lsm.rs`, module docs "Compaction"), woken by flush commits,
+    removals, reclaims and forced requests; it steps the merge in `COMPACT_STEP` budgets, reads inputs over the
+    core's queue (128 KiB per read) and writes through the flusher's batched path. Errors sorted (`Stop::of`):
+    `NoSpace` and OOM abandon and mark the core stuck until a change, `Commit(Full)` forces the next pick, only I/O
+    and `Corrupt` break. Flushes stall at `l0_stop` or when a level below L0 reaches 2x its target (without it the
+    overwrite run reached 1.55x live below L0). Split flushes (`crates/lsm/src/flush.rs`, `Phase::Cut`): a flush no
+    free run holds is cut into several L0 tables committed in one edit. Block cache: fw_cfg `opt/sifrdb/cache`
+    (MiB per core, default 64, xtask `--cache`); point reads hit inside the engine borrow, scans read through.
+  - Disk full (module docs "Disk full"): a refused flush forces compactions; the core is full once free pages fall
+    under `full_floor` (room for the stores that may wait and a flush, plus half a deep compaction's room, at most a
+    fifth of the area) or no forced compaction fits; it ends at `max(headroom, floor) + flush` free. While full only
+    DEL and FLUSHALL are accepted; a flush may take half the headroom. Cleanup (author's choice: a table at a time;
+    `crates/lsm/src/compact.rs`, module docs "Cleanup"): the bottom level is rewritten range by range (by its
+    tables' largest keys) against the tables above (`S`), one commit per range; *merge* mode (drops `S` at the end)
+    when the free pages hold `S` plus the largest bottom table, else *shadow* mode (outputs keep only keys `S` does
+    not hold; `S` stays). Worth it only when tombstones above, less those a shadow pass already ran against
+    (`LsmCore::cleaned`), are 1/16 of the bottom entries. An abandoned cleanup resumes after its last done range
+    over the same `S` (`begin_cleanup`'s `after`; always in the shadow mode, as done ranges lack `S`'s keys). While
+    full a DEL freezes the active store (no store waiting) at its freeze size or once its deletes make a cleanup
+    worth it; the compactor does the same when it finds nothing to run (fix-round blocker: a full state entered
+    with no store waiting and the compactor parked left the deletes in memory forever).
+  - Numbers. Disk full at 80-81 % of the area live (new unique keys), then 3/4 deleted: one shadow cleanup of 78-137
+    steps, writes back without FLUSHALL. Kernel overwrite test (40 % live, 3x the area flushed, release): write
+    amplification 4.0, worst 1.36x below L0 (bound 1.5x). E2E overwrite run (64 MiB per core, `cache=unsafe`):
+    562 MiB of tables, ~1600 compactions, worst 1.26-1.27x, 53 s. Crash loop: 20 iterations with 7 kills inside a
+    compaction (4 in its commit), 148 s. Memory: ~150 MiB per core (memtables, cache, heap).
+  - Tests. QEMU: compactions and reads, a long overwrite run, a compaction alongside a flush, FLUSHALL during one,
+    disk full then DEL (one cleanup over all the deletes; held full after it, a flush of 2 deletes runs no second
+    pass) and FLUSHALL, full entered with no store waiting then DELs (fails without the blocker fix), cache hits,
+    compaction faults, a split flush. Host: `crates/lsm/tests/cleanup.rs` (partition, modes, stale, reads between
+    steps, the full-then-delete policy, a shadow cleanup out of room resumed without redoing ranges, a merge one
+    retried in the shadow mode), model op `Cleanup { shadow }`, crash at every write of a split flush (123 cuts),
+    a cleanup (18) and a shadow cleanup (16). 7.4a picker bug found by the model test (output tables between two
+    inputs; `an_output_level_table_between_two_inputs_joins_the_compaction`).
+  - Gate: the first `ci` failed in e2e: the overwrite run's writers reconnect each round, and a connect right after
+    the last round's closes was reset by the guest (no listen backlog; slirp had accepted it on the host). They now
+    use `redis::connect_served` (a PING proves a socket took it). The debug lib test binary took 100-102 s of its
+    120 s timeout under `ci`'s parallel load (72 s alone): the debug overwrite test writes the area once (release
+    and e2e still three times, where the level stall is needed).
+  - Follow-ups: the restart check and crash loop could use `cache=unsafe` too; the debug lib binary's time (split
+    the LSM tests into their own binary or raise the per-run timeout before it grows again); 7.4b-ii:
+    `bench --wal on` and cache speed-ups (prefetch while probing, restart offset in the entry).

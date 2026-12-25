@@ -526,7 +526,12 @@ fn run(op: Op, args: Args<'_>, known: &dyn Known, fresh: bool) -> Step {
     }
     let bound = record_bound(op, &args, me);
     if op.writes() {
-        match lsm::admit(mem_growth(op, &args), bound) {
+        let kind = match op {
+            Op::Del | Op::DelMany => lsm::WriteKind::Deletes,
+            Op::FlushAll => lsm::WriteKind::FlushAll,
+            _ => lsm::WriteKind::Adds,
+        };
+        match lsm::admit(mem_growth(op, &args), bound, kind) {
             Ok(()) => {}
             Err(wal::Room::Busy) => return Step::Busy,
             Err(wal::Room::Fail(f)) => return Step::Done(Outcome::Err(f)),

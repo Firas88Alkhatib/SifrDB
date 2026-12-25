@@ -59,6 +59,11 @@ enum Op {
     },
     /// A clean restart (everything acknowledged is flushed).
     Restart,
+    /// A cleanup (after the running compaction), in the shadow mode or the merge mode; interleaved runs advance it
+    /// by `Step` ops, the others run it to its end.
+    Cleanup {
+        shadow: bool,
+    },
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -78,6 +83,7 @@ fn op() -> impl Strategy<Value = Op> {
         2 => Just(Op::Flush),
         1 => (1u8..30, 0u8..5, any::<u64>()).prop_map(|(n, mode, seed)| Op::Cut { n, mode, seed }),
         1 => Just(Op::Restart),
+        1 => any::<bool>().prop_map(|shadow| Op::Cleanup { shadow }),
     ]
 }
 
@@ -116,6 +122,10 @@ struct Ran {
     commit_busy: u64,
     stale: u64,
     open_reads: u64,
+    /// Cleanups begun, their committed steps, those that reached their end.
+    cleanups: u64,
+    cleanup_steps: u64,
+    cleanups_done: u64,
 }
 
 /// How a run compacts.
@@ -240,12 +250,23 @@ fn run(ops: &[Op], step_sort: bool, wal_sectors: u64, how: Mode, interleave: boo
                 Ok(())
             }
             Op::Restart => Err(Dead),
+            Op::Cleanup { shadow } if compact => (|| {
+                db.finish_running()?;
+                db.cleanup_keep = if shadow { db.shadow_keep() } else { Some(0) };
+                let r = if interleave { db.begin_cleanup().map(|_| ()) } else { db.cleanup().map(|_| ()) };
+                db.cleanup_keep = None;
+                r
+            })(),
+            Op::Cleanup { .. } => Ok(()),
         };
         ran.flushes += db.counts.flushes;
         ran.compactions += db.counts.compactions;
         assert_eq!(db.counts.no_room, 0, "op {i}: a compaction found no room");
         ran.commit_busy += db.counts.commit_busy;
         ran.stale += db.counts.stale;
+        ran.cleanups += db.counts.cleanups;
+        ran.cleanup_steps += db.counts.cleanup_steps;
+        ran.cleanups_done += db.counts.cleanups_done;
         ran.ties += ties(&db.engine.version());
         for (a, b) in ran.into.iter_mut().zip(db.counts.into) {
             *a += b;
@@ -338,6 +359,10 @@ fn long_run_with_compaction() {
     for i in (0..ops.len()).step_by(97) {
         ops.insert(i, Op::Scan);
     }
+    // Cleanups now and then, in both modes.
+    for (n, i) in (50..ops.len()).step_by(181).enumerate() {
+        ops.insert(i, Op::Cleanup { shadow: n % 2 == 0 });
+    }
     let r = run(&ops, true, 32, Mode::Area, false);
     eprintln!("{r:?}");
     assert!(r.flushes > 100 && r.recoveries > 100 && r.compactions > 30, "{r:?}");
@@ -346,6 +371,7 @@ fn long_run_with_compaction() {
     let r = run(&ops, true, 32, Mode::Tiny, false);
     eprintln!("{r:?}");
     assert!(r.compactions > 100 && r.into.iter().filter(|&&n| n > 0).count() >= 3, "{r:?}");
+    assert!(r.cleanups_done > 0 && r.cleanup_steps > 0, "{r:?}");
     assert!(r.most_l0 <= 3 && r.ties > 0, "{r:?}");
 }
 
@@ -362,6 +388,7 @@ fn long_run_with_interleaved_compaction() {
             5 => Some(Op::OpenGet { k: rng.below(200) as u8 }),
             6 => Some(Op::FinishGets),
             7 if rng.below(20) == 0 => Some(Op::FlushAll),
+            8 if i % 7 == 0 => Some(Op::Cleanup { shadow: i % 2 == 0 }),
             _ => None,
         };
         if let Some(op) = extra {
@@ -370,7 +397,7 @@ fn long_run_with_interleaved_compaction() {
         }
         i += 1;
     }
-    let (mut busy, mut stale) = (0, 0);
+    let (mut busy, mut stale, mut steps) = (0, 0, 0);
     for how in [Mode::Area, Mode::Tiny] {
         let r = run(&ops, true, 32, how, true);
         eprintln!("{how:?}: {r:?}");
@@ -378,6 +405,26 @@ fn long_run_with_interleaved_compaction() {
         assert!(r.open_reads > 100, "{r:?}");
         busy += r.commit_busy;
         stale += r.stale;
+        steps += r.cleanup_steps;
     }
+    assert!(steps > 0, "no cleanup step ran between other ops");
     assert!(busy > 0 && stale > 0, "{busy} flush commits waited, {stale} compactions went stale");
+}
+
+/// Two L0 tables whose keys lie on both sides of an L6 table compact into an output spanning it: the picker takes
+/// the L6 table too (it overlaps the inputs' whole range, though neither input alone), so L6 stays apart.
+#[test]
+fn an_output_level_table_between_two_inputs_joins_the_compaction() {
+    let ops = [
+        Op::Put { k: 30, len: 0 },
+        Op::Flush,
+        Op::Compact,
+        Op::Put { k: 31, len: 0 },
+        Op::Flush,
+        Op::Put { k: 0, len: 0 },
+        Op::Flush,
+        Op::Flush,
+    ];
+    let ran = run(&ops, false, 32, Mode::Tiny, false);
+    assert!(ran.compactions >= 2, "{ran:?}");
 }

@@ -70,6 +70,9 @@ pub struct QemuOptions {
     /// The memtable size in MiB at which a core freezes its store and flushes it (`--memtable`; fw_cfg
     /// `MEMTABLE_FW_CFG`; `None`: the kernel's default).
     pub memtable: Option<u32>,
+    /// The block cache budget per core in MiB, 0 for none (`--cache`; fw_cfg `CACHE_FW_CFG`; `None`: the kernel's
+    /// default).
+    pub cache: Option<u32>,
     /// Which NVMe image backs the controller.
     pub disk: NvmeDisk,
 }
@@ -119,6 +122,20 @@ pub fn parse_memtable(value: &str) -> std::result::Result<u32, String> {
         .ok_or_else(|| format!("`--memtable` needs MiB in 1-{MAX_MEMTABLE_MIB}, got `{value}`"))
 }
 
+/// fw_cfg file with the block cache budget per core in MiB (`kernel/src/kv/lsm.rs`, `CACHE_FILE`).
+pub const CACHE_FW_CFG: &str = "opt/sifrdb/cache";
+/// The largest `--cache` the kernel accepts, in MiB (`CACHE_MAX_MIB`).
+pub const MAX_CACHE_MIB: u32 = 1024;
+
+/// `--cache`'s value: MiB in `0..=MAX_CACHE_MIB` (0: no cache).
+pub fn parse_cache(value: &str) -> std::result::Result<u32, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|m| *m <= MAX_CACHE_MIB)
+        .ok_or_else(|| format!("`--cache` needs MiB in 0-{MAX_CACHE_MIB}, got `{value}`"))
+}
+
 /// The NVMe controller's backing image.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NvmeDisk {
@@ -129,6 +146,11 @@ pub enum NvmeDisk {
     /// A private image of this process (`persistent_nvme_image(n)`), written for real: a reboot on it sees what the
     /// previous boot wrote (`e2e`'s restart check).
     Persistent(u32),
+    /// `Persistent`, with the guest's flush commands not passed on to the host (`cache=unsafe`): QEMU's writes still
+    /// reach the host's page cache before they complete, so only a host crash could lose them, never a QEMU kill;
+    /// for checks that measure space rather than durability (`e2e`'s overwrite run), where a host fdatasync per
+    /// group commit would dominate the run time.
+    PersistentNoHostFlush(u32),
 }
 
 /// The network backend of the guest's virtio-net device (`--net`).
@@ -635,11 +657,11 @@ impl Vm {
         }
         let nvme = match opts.disk {
             NvmeDisk::Scratch => nvme_image()?,
-            NvmeDisk::Persistent(n) => {
+            NvmeDisk::Persistent(n) | NvmeDisk::PersistentNoHostFlush(n) => {
                 let path = persistent_nvme_image(n);
-                if !fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == NVME_IMAGE_SIZE) {
+                if !fs::metadata(&path).is_ok_and(|m| m.is_file() && valid_image_size(m.len())) {
                     return Err(format!(
-                        "the persistent NVMe image {} is missing (create_persistent_nvme_image)",
+                        "the persistent NVMe image {} is missing (PersistentImage::create)",
                         path.display()
                     )
                     .into());
@@ -671,20 +693,33 @@ impl Drop for Vm {
 /// core, room for each core's write-ahead log until checkpoints exist (M7).
 pub const NVME_IMAGE_SIZE: u64 = 1 << 30;
 
+/// Whether a persistent image of `len` bytes can back the controller: whole MiB, at least `MIN_NVME_IMAGE_SIZE` (the
+/// kernel splits it into a range per core and refuses ranges too small for its layout).
+fn valid_image_size(len: u64) -> bool {
+    len >= MIN_NVME_IMAGE_SIZE && len.is_multiple_of(1 << 20)
+}
+
+/// The smallest persistent image `PersistentImage::create_sized` makes: 36 MiB per core (a core's log must hold a
+/// group-commit batch of the kernel's WAL, a quarter of the range).
+pub const MIN_NVME_IMAGE_SIZE: u64 = (36 << 20) * VM_SMP as u64;
+
 /// The path of this process's persistent NVMe image number `n` (`NvmeDisk::Persistent`).
 pub fn persistent_nvme_image(n: u32) -> PathBuf {
     target_dir().join(format!("nvme-persist-{}-{n}.img", process::id()))
 }
 
-/// Creates this process's persistent NVMe image number `n` afresh: `NVME_IMAGE_SIZE` sparse zeros (an old one is
-/// truncated). The caller removes it when done (`remove_persistent_nvme_image`); images of processes that died
+/// Creates this process's persistent NVMe image number `n` afresh: `size` sparse zeros (`valid_image_size`; an old
+/// one is truncated). The caller removes it when done (`remove_persistent_nvme_image`); images of processes that died
 /// before they could are swept first (`sweep_stale_persistent_images`).
-pub fn create_persistent_nvme_image(n: u32) -> Result<PathBuf> {
+fn create_persistent_nvme_image(n: u32, size: u64) -> Result<PathBuf> {
+    if !valid_image_size(size) {
+        return Err(format!("a persistent NVMe image of {size} bytes: whole MiB from {MIN_NVME_IMAGE_SIZE}").into());
+    }
     sweep_stale_persistent_images(&target_dir());
     let path = persistent_nvme_image(n);
     fs::create_dir_all(target_dir())
         .and_then(|()| fs::File::create(&path))
-        .and_then(|file| file.set_len(NVME_IMAGE_SIZE))
+        .and_then(|file| file.set_len(size))
         .map_err(|e| format!("creating the NVMe image {}: {e}", path.display()))?;
     Ok(path)
 }
@@ -721,15 +756,27 @@ pub struct PersistentImage(u32);
 
 impl PersistentImage {
     pub fn create() -> Result<PersistentImage> {
+        PersistentImage::create_sized(NVME_IMAGE_SIZE)
+    }
+
+    /// An image of `size` bytes instead of `NVME_IMAGE_SIZE` (whole MiB, at least `MIN_NVME_IMAGE_SIZE`): smaller
+    /// ranges per core, so a check fills a core's table area sooner (`e2e`'s overwrite run).
+    pub fn create_sized(size: u64) -> Result<PersistentImage> {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        create_persistent_nvme_image(n)?;
+        create_persistent_nvme_image(n, size)?;
         Ok(PersistentImage(n))
     }
 
     /// The disk option that boots on this image.
     pub fn disk(&self) -> NvmeDisk {
         NvmeDisk::Persistent(self.0)
+    }
+
+    /// The disk option that boots on this image without passing the guest's flushes on to the host
+    /// (`NvmeDisk::PersistentNoHostFlush`).
+    pub fn disk_without_host_flushes(&self) -> NvmeDisk {
+        NvmeDisk::PersistentNoHostFlush(self.0)
     }
 }
 
@@ -804,7 +851,11 @@ fn qemu_args(
     // sits on bus 1), and a modern-only virtio-net device on QEMU user networking or the host tap device (whose
     // address the kernel reads from fw_cfg).
     // A persistent disk (`NvmeDisk::Persistent`) is written for real; it is private to its run.
-    let snapshot = if opts.disk == NvmeDisk::Scratch { "snapshot=on," } else { "" };
+    let snapshot = match opts.disk {
+        NvmeDisk::Scratch => "snapshot=on,",
+        NvmeDisk::Persistent(_) => "",
+        NvmeDisk::PersistentNoHostFlush(_) => "cache=unsafe,",
+    };
     args.push("-drive".to_owned());
     args.push(format!("if=none,id=nvm0,format=raw,{snapshot}file={}", nvme.display()));
     args.extend(
@@ -819,6 +870,9 @@ fn qemu_args(
     args.extend(fw_cfg_string_args(WAL_FW_CFG, opts.wal.name()));
     if let Some(mib) = opts.memtable {
         args.extend(fw_cfg_string_args(MEMTABLE_FW_CFG, &mib.to_string()));
+    }
+    if let Some(mib) = opts.cache {
+        args.extend(fw_cfg_string_args(CACHE_FW_CFG, &mib.to_string()));
     }
     match opts.net {
         Net::User => {
@@ -1232,6 +1286,7 @@ mod tests {
                 user_mq: false,
                 wal: Wal::On,
                 memtable: None,
+                cache: None,
                 disk: NvmeDisk::Scratch,
             },
             false,
@@ -1335,6 +1390,8 @@ mod tests {
         assert!(line(QemuOptions::default()).contains("-drive if=none,id=nvm0,format=raw,snapshot=on,file=/t/n.img "));
         let persistent = QemuOptions { disk: NvmeDisk::Persistent(3), ..QemuOptions::default() };
         assert!(line(persistent).contains("-drive if=none,id=nvm0,format=raw,file=/t/n.img "));
+        let no_flush = QemuOptions { disk: NvmeDisk::PersistentNoHostFlush(3), ..QemuOptions::default() };
+        assert!(line(no_flush).contains("-drive if=none,id=nvm0,format=raw,cache=unsafe,file=/t/n.img "));
         for wal in [Wal::On, Wal::Off] {
             assert_eq!(Wal::parse(wal.name()), Ok(wal));
         }
@@ -1365,16 +1422,39 @@ mod tests {
         assert!(kernel.contains(&format!("Ok(mib @ 1..={MAX_MEMTABLE_MIB})")));
     }
 
+    /// `--cache` reaches the kernel through fw_cfg only when given (0 included); the kernel reads the same file and
+    /// range.
+    #[test]
+    fn the_cache_budget() {
+        let line = |opts| {
+            qemu_args(Accel::Kvm, opts, false, Path::new("c"), Path::new("v"), Path::new("i"), Path::new("/t/n.img"))
+                .join(" ")
+        };
+        assert!(!line(QemuOptions::default()).contains(CACHE_FW_CFG));
+        let off = QemuOptions { cache: Some(0), ..QemuOptions::default() };
+        assert!(line(off).contains(" -fw_cfg name=opt/sifrdb/cache,string=0 "));
+        let big = QemuOptions { cache: Some(128), ..QemuOptions::default() };
+        assert!(line(big).contains(" -fw_cfg name=opt/sifrdb/cache,string=128 "));
+        assert_eq!(parse_cache("0"), Ok(0));
+        assert_eq!(parse_cache("1024"), Ok(1024));
+        for bad in ["1025", "-1", "x", ""] {
+            assert!(parse_cache(bad).unwrap_err().contains("0-1024"), "{bad}");
+        }
+        let kernel = fs::read_to_string(crate::workspace_root().join("kernel/src/kv/lsm.rs")).unwrap();
+        assert!(kernel.contains(&format!("pub const CACHE_FILE: &str = \"{CACHE_FW_CFG}\";")));
+        assert!(kernel.contains(&format!("pub const CACHE_MAX_MIB: usize = {MAX_CACHE_MIB};")));
+    }
+
     /// A persistent image is created blank at the full size, private to this process and number, and removed.
     #[test]
     fn persistent_nvme_images_are_fresh_and_private() {
         let n = 900_000 + process::id() % 1000;
-        let path = create_persistent_nvme_image(n).unwrap();
+        let path = create_persistent_nvme_image(n, NVME_IMAGE_SIZE).unwrap();
         assert_eq!(path, persistent_nvme_image(n));
         assert!(path.file_name().unwrap().to_string_lossy().contains(&process::id().to_string()));
         assert_ne!(persistent_nvme_image(n), persistent_nvme_image(n + 1));
         fs::write(&path, b"old").unwrap();
-        let path = create_persistent_nvme_image(n).unwrap();
+        let path = create_persistent_nvme_image(n, NVME_IMAGE_SIZE).unwrap();
         let mut head = [0xffu8; 3];
         fs::File::open(&path).unwrap().read_exact(&mut head).unwrap();
         assert_eq!((fs::metadata(&path).unwrap().len(), head), (NVME_IMAGE_SIZE, [0; 3]), "not fresh");
@@ -1382,6 +1462,17 @@ mod tests {
         assert!(!path.exists());
         // 256 MiB per core: room for each core's log.
         assert_eq!(NVME_IMAGE_SIZE / u64::from(VM_SMP), 256 << 20);
+        // A smaller image, whole MiB from the minimum; other sizes are refused.
+        let small = PersistentImage::create_sized(MIN_NVME_IMAGE_SIZE).unwrap();
+        let NvmeDisk::Persistent(m) = small.disk() else { panic!("not persistent") };
+        assert_eq!(fs::metadata(persistent_nvme_image(m)).unwrap().len(), MIN_NVME_IMAGE_SIZE);
+        drop(small);
+        assert!(!persistent_nvme_image(m).exists());
+        for bad in [MIN_NVME_IMAGE_SIZE - (1 << 20), MIN_NVME_IMAGE_SIZE + 512, 0] {
+            assert!(PersistentImage::create_sized(bad).is_err(), "{bad}");
+        }
+        assert!(valid_image_size(NVME_IMAGE_SIZE) && valid_image_size(MIN_NVME_IMAGE_SIZE));
+        assert_eq!(MIN_NVME_IMAGE_SIZE / u64::from(VM_SMP), 36 << 20);
     }
 
     /// Images of dead processes are swept; this process's, other live ones' and other files are kept.

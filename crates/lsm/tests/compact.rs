@@ -502,6 +502,35 @@ fn reads_through_the_block_cache() {
     assert_eq!(g.stats().cached, 1);
     let e: &Engine = &db.engine;
     assert!(!e.cache().is_empty());
+    drop(g);
+    // A read asked for a block, then a compaction installed: `pending_table` names the removed table, so the caller
+    // feeds without caching it (the kernel's check), and its blocks stay out of the cache.
+    let k9 = key(9);
+    let mut g = db.engine.get(&k9);
+    let (lba, blocks) = loop {
+        match g.step_cached(db.engine.cache()).unwrap() {
+            CachedStep::Read { lba, blocks } => break (lba, blocks),
+            CachedStep::Found(_) => {
+                // Cached already: drop it and ask again.
+                db.engine.set_cache(lsm::BlockCache::new(1 << 20, None).unwrap());
+                g = db.engine.get(&k9);
+            }
+            CachedStep::Absent => panic!("key 9 is in a table"),
+        }
+    };
+    assert_eq!(g.stats().reads, 1);
+    let id = g.pending_table().expect("a block is pending");
+    assert!(db.engine.version().tables().iter().any(|t| t.id() == id));
+    m.write(&mut db, &key(9), Some(&value(9, 9, 100))).unwrap();
+    db.flush().unwrap();
+    db.compact(true).unwrap().unwrap();
+    assert!(!db.engine.version().tables().iter().any(|t| t.id() == id), "the table was not compacted away");
+    let mut bytes = vec![0u8; blocks as usize * BLOCK];
+    lsm::ReadDisk::read(&mut db.disk, lba, &mut bytes).unwrap();
+    let found = g.feed(&bytes).unwrap();
+    assert!(found.is_some(), "the old table answers the read that began before the compaction");
+    assert!((0..64).all(|p| !db.engine.cache().contains(id, p)), "a removed table's block was cached");
+    assert_eq!(g.pending_table(), None);
 }
 
 /// A table of a level overlapping far more than `ratio + 1` tables below it (built with a huge target table, so no
@@ -804,4 +833,19 @@ fn outputs_split_at_the_grandparent_limit() {
     drop(v);
     db.check_levels();
     assert!(db.scan() == m.acked);
+}
+
+/// `Engine::headroom` is what a flush may not take: 0 with the headroom off; with it on at least the room of a deep
+/// compaction and at most half the area.
+#[test]
+fn the_headroom_a_flush_may_not_take() {
+    let cfg = area_cfg();
+    let db = Db::format_with(cfg, Opts::default());
+    assert_eq!(db.engine.headroom(10), 0, "off by default");
+    let db = Db::format_with(cfg, Opts::compacting());
+    let area = db.engine.extents().total();
+    let lc = *db.engine.level_config();
+    let h = db.engine.headroom(10);
+    assert!(lc.headroom && h >= lc.room_for(lc.target_table_pages * (lc.ratio + 2)) && h <= area / 2, "{h} of {area}");
+    assert!(db.engine.headroom(area) == area / 2, "capped at half the area");
 }

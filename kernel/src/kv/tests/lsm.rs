@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     cpu::{cpu_count, get_cpu_id},
-    kv::lsm::{self, FLUSH_HOLD, LsmInfo, TABLE_LIMIT},
+    kv::lsm::{self, COMPACT_HOLD, FLUSH_HOLD, LsmInfo, TABLE_LIMIT},
     reactor::block_on,
     run_on,
     time::{self, Duration},
@@ -69,6 +69,13 @@ fn wait_for(c: usize, what: &str, ok: impl Fn(&LsmInfo) -> bool) -> LsmInfo {
         }
         assert!(time::now() < deadline, "CPU {c}: no {what} after 20 s: {i:?}");
         block_on(YieldNow(false));
+    }
+}
+
+/// No compaction begins on any core until the session ends (tests of tables as flushes leave them).
+fn hold_compactions() {
+    for hold in &COMPACT_HOLD[..cpu_count()] {
+        hold.store(true, Ordering::SeqCst);
     }
 }
 
@@ -224,8 +231,8 @@ fn lsm_writes_flush_into_tables_and_read_back_before_and_after_restart() {
         })
         .collect();
     for c in 0..cores {
-        let i = wait_for(c, "tables", |i| i.tables >= 2 && i.frozen == 0);
-        assert!(i.stats.flushes >= 2 && i.stats.flushed_entries > 0 && i.stats.table_pages > 0, "CPU {c}: {i:?}");
+        let i = wait_for(c, "tables", |i| i.stats.flushes >= 2 && i.tables >= 1 && i.frozen == 0);
+        assert!(i.stats.flushed_entries > 0 && i.stats.table_pages > 0, "CPU {c}: {i:?}");
         assert!(i.checkpoint.lsn > 0, "CPU {c}: {i:?}");
         assert!(!i.disk_full && !i.broken && !i.drop_tables, "CPU {c}: {i:?}");
     }
@@ -234,7 +241,7 @@ fn lsm_writes_flush_into_tables_and_read_back_before_and_after_restart() {
     let mut reads = 0;
     for c in 0..cores {
         let i = lsm_info(c);
-        assert!(i.tables >= 2, "CPU {c}: tables lost in the restart: {i:?}");
+        assert!(i.tables >= 1, "CPU {c}: tables lost in the restart: {i:?}");
         reads += i.stats.reads;
     }
     assert_eq!(reads, 0);
@@ -261,12 +268,14 @@ fn lsm_writes_flush_into_tables_and_read_back_before_and_after_restart() {
     }
 }
 
-/// Flush throughput (8 MiB of 1 KiB values per core at a 4 MiB freeze size) and recovery time (logged, not asserted).
+/// Flush throughput (8 MiB of 1 KiB values per core at a 4 MiB freeze size; a quarter of that in debug builds, whose
+/// figures say little) and recovery time (logged, not asserted).
 #[test_case]
 fn lsm_flush_throughput() {
     let _s = Session::start();
-    freeze_at_all(4 << 20);
-    let k = keys_all(8 * 1024, "lsm-rate");
+    let scale = if cfg!(debug_assertions) { 4 } else { 1 };
+    freeze_at_all((4 << 20) / scale);
+    let k = keys_all(8 * 1024 / scale, "lsm-rate");
     for chunk in k.chunks(64) {
         let mut input = Vec::new();
         for key in chunk {
@@ -291,7 +300,8 @@ fn lsm_flush_throughput() {
             s.table_pages
         );
     }
-    // Recovery: 3 tables per core and a log tail of 2 MiB per core (the second write of every key, not flushed).
+    // Recovery: 3 tables per core and a log tail of a quarter of the data per core (the second write of every key
+    // in it, not flushed).
     let tail = &k[..k.len() / 4];
     set_all(tail, 1);
     for c in 0..cpu_count() {
@@ -471,7 +481,7 @@ fn lsm_back_pressure_parks_writes_and_resumes() {
         out.extend(serve(&mut conn, &mut sh, &mut pipe, &input[fed..], |o| o.len() >= 5 * (k.len() - 1) - out.len()));
         assert_eq!(out, b"+OK\r\n".repeat(k.len() - 1), "CPU {c}");
         let i = wait_for(c, "flushes", |i| i.frozen == 0);
-        assert!(i.tables >= MAX_FROZEN, "CPU {c}: {i:?}");
+        assert!(i.tables >= 1 && i.stats.flushes >= MAX_FROZEN as u64, "CPU {c}: {i:?}");
         assert_eq!(info(c).stats.full, 0, "CPU {c}: -ERR WAL full");
         let want: Vec<(Vec<u8>, Option<Vec<u8>>)> =
             k[1..].iter().map(|key| (key.clone(), Some(value(key, 0)))).collect();
@@ -638,6 +648,8 @@ fn n_replies(n: usize) -> impl Fn(&[u8]) -> bool {
 fn lsm_tombstones_in_tables_shadow_older_tables_through_commands_and_replay() {
     let _s = Session::start();
     freeze_at_all(SMALL);
+    // The tombstones stay in a table of their own over the older one.
+    hold_compactions();
     let me = get_cpu_id();
     let cores = cpu_count();
     for c in [me, (me + 1) % cores] {
@@ -1229,4 +1241,786 @@ fn lsm_flushall_during_a_flush_commit() {
     restart_all();
     check_all(&gone, "after a restart");
     expect(&cmd(&[b"DBSIZE"]), &int(0), "DBSIZE");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Compaction and the block cache (roadmap 7.4b-i): compactions merge the flushes' tables into levels while reads stay
+// exact; a long overwrite run within the space bound; a compaction alongside a flush; FLUSHALL during a compaction;
+// "disk full" only beyond the area, deletes and FLUSHALL then; repeated reads hit the cache, compacted tables' blocks
+// go; a failed compaction write.
+
+/// A core's range in the tests of a small table area: 36 MiB (the least whose log, a quarter, holds a whole batch)
+/// lay out about 26 MiB of tables (51-page target tables), so tens of MiB of writes fill it and compact many times.
+const SMALL_RANGE: u64 = 36 << 20;
+
+fn kick_compactor_on(force: usize) -> u64 {
+    lsm::kick_compactor_here(force != 0);
+    0
+}
+
+/// Wakes core `c`'s compactor, forcing a compaction if `force`.
+fn kick_compactor(c: usize, force: bool) {
+    run_on(c, kick_compactor_on, usize::from(force)).expect("run_on");
+}
+
+fn set_cache_on(bytes: usize) -> u64 {
+    lsm::set_cache_here(bytes);
+    0
+}
+
+/// The `round` value of key `k`, `len` bytes.
+fn value_of(k: &[u8], round: u32, len: usize) -> Vec<u8> {
+    let mut v = format!("{}#{round}:", String::from_utf8_lossy(k)).into_bytes();
+    v.resize(len, b'a' + (round % 26) as u8);
+    v
+}
+
+/// SETs every `(key, value)` pipelined in chunks, each reply `+OK`.
+fn set_pairs(pairs: &[(Vec<u8>, Vec<u8>)]) {
+    for chunk in pairs.chunks(32) {
+        let mut input = Vec::new();
+        for (k, v) in chunk {
+            input.extend(cmd(&[b"SET", k, v]));
+        }
+        expect(&input, &b"+OK\r\n".repeat(chunk.len()), "SET");
+    }
+}
+
+/// Waits until core `c` has committed more than `n` compactions and none runs (and no store waits for its flush).
+fn wait_compactions(c: usize, n: u64) -> LsmInfo {
+    wait_for(c, "compactions", |i| i.stats.compactions > n && !i.compacting && i.frozen == 0)
+}
+
+/// Several rounds of overwrites and deletes over every core: flushes compact into levels below L0 (L0 stays under
+/// its stop), and every key reads back exactly, from tables of several levels, before and after a restart and after
+/// forced compactions; DBSIZE counts what is live.
+#[test_case]
+fn lsm_compactions_merge_tables_and_reads_stay_exact() {
+    let _s = Session::start();
+    freeze_at_all(SMALL);
+    let cores = cpu_count();
+    let k = keys_all(240, "lsm-cmp");
+    let mut want: Vec<Option<Vec<u8>>> = vec![None; k.len()];
+    for round in 0..6u32 {
+        // Every key in round 0, then a moving half, then deletes of a moving sixth.
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = k
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| round == 0 || (i + round as usize) % 2 == 0)
+            .map(|(_, key)| (key.clone(), value_of(key, round, 400 + 40 * round as usize)))
+            .collect();
+        set_pairs(&pairs);
+        for (key, v) in &pairs {
+            let i = k.iter().position(|x| x == key).unwrap_or(0);
+            want[i] = Some(v.clone());
+        }
+        let dels: Vec<usize> = (0..k.len()).filter(|i| (i + round as usize) % 6 == 0 && want[*i].is_some()).collect();
+        for chunk in dels.chunks(16) {
+            let mut input = Vec::new();
+            for &i in chunk {
+                input.extend(cmd(&[b"DEL", &k[i]]));
+            }
+            expect(&input, &int(1).repeat(chunk.len()), "DEL");
+            for &i in chunk {
+                want[i] = None;
+            }
+        }
+    }
+    let model: Vec<(Vec<u8>, Option<Vec<u8>>)> = k.iter().cloned().zip(want.iter().cloned()).collect();
+    for c in 0..cores {
+        let i = wait_compactions(c, 0);
+        assert!(i.levels_pages > 0 && i.l0 < 12, "CPU {c}: nothing below L0, or L0 at its stop: {i:?}");
+        assert!(!i.disk_full && !i.broken && i.stats.compactions_stale == 0, "CPU {c}: {i:?}");
+        assert!(i.stats.compact_written_bytes > 0 && i.stats.compact_read_bytes > 0, "CPU {c}: {i:?}");
+    }
+    check_all(&model, "with compactions");
+    let live = want.iter().filter(|v| v.is_some()).count();
+    expect(&cmd(&[b"DBSIZE"]), &int(live as i64), "DBSIZE");
+    restart_all();
+    check_all(&model, "after a restart");
+    flush_all();
+    for c in 0..cores {
+        let before = lsm_info(c).stats.compactions;
+        kick_compactor(c, true);
+        // A core whose data is all in one bottom table has nothing to compact.
+        let i = wait_for(c, "the forced compaction", |i| {
+            !i.compacting && i.frozen == 0 && (i.stats.compactions > before || i.l0 == 0)
+        });
+        assert!(!i.disk_full, "CPU {c}: a forced compaction with nothing to do made the core full: {i:?}");
+        info!(
+            "lsm test: CPU {c}: {} compactions, {} KiB read, {} KiB written, {} ms (max {} ms); {} tables, L0 {}, \
+             levels {} pages",
+            i.stats.compactions,
+            i.stats.compact_read_bytes >> 10,
+            i.stats.compact_written_bytes >> 10,
+            i.stats.compact_ns / 1_000_000,
+            i.stats.compact_max_ns / 1_000_000,
+            i.tables,
+            i.l0,
+            i.levels_pages
+        );
+    }
+    check_all(&model, "after forced compactions");
+    expect(&cmd(&[b"DBSIZE"]), &int(live as i64), "DBSIZE after compactions");
+}
+
+/// A long overwrite run on one core with the live data at about 40 % of a small table area: writes three times the
+/// area (twice in debug builds, which run it about 3x slower: the area is full of overwritten copies after the first
+/// pass already; xtask's e2e overwrite run flushes 3x a larger area) with no "disk full", no compaction refused, and
+/// the pages of the levels below L0 within the 7.4a bound at every check: 1.5 x the live data (its keys and values in
+/// pages) plus two target tables. Every key reads back.
+#[test_case]
+fn lsm_a_long_overwrite_run_stays_within_the_space_bound() {
+    let _s = Session::start_with_range(SMALL_RANGE);
+    let me = get_cpu_id();
+    run_on(me, freeze_at_here, 128 << 10).expect("run_on");
+    let i0 = lsm_info(me);
+    let (area, target) = (i0.area_pages, i0.target_pages);
+    const LEN: usize = 4000;
+    let probe = keys_of(me, 1, "lsm-ow").remove(0);
+    let n = (area as usize * PAGE_BYTES * 2 / 5) / (LEN + probe.len());
+    let k = keys_of(me, n, "lsm-ow");
+    let live_bytes: usize = k.iter().map(|key| key.len() + LEN).sum();
+    let live = live_bytes.div_ceil(PAGE_BYTES) as u64;
+    let bound = live * 3 / 2 + 2 * target;
+    // Debug: one pass over the area (the space bound and compactions keep up); release (also run by ci) and
+    // e2e's overwrite run write three, where the level stall (`STALL_SCORE`) is needed to stay within the bound.
+    let goal = if cfg!(debug_assertions) { 1 } else { 3 } * area * PAGE_BYTES as u64;
+    let t0 = time::now();
+    let (mut round, mut worst, mut max_used, mut checks) = (0u32, 0f64, 0u64, 0u64);
+    while lsm_info(me).stats.flushed_bytes < goal {
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = k.iter().map(|key| (key.clone(), value_of(key, round, LEN))).collect();
+        for chunk in pairs.chunks(32) {
+            set_pairs(chunk);
+            let i = lsm_info(me);
+            assert!(!i.disk_full && !i.broken, "round {round}: {i:?}");
+            assert!(
+                i.levels_pages <= bound,
+                "round {round}: {} pages below L0 for {live} live (bound {bound}): {i:?}",
+                i.levels_pages
+            );
+            worst = worst.max(i.levels_pages as f64 / live as f64);
+            max_used = max_used.max(i.used_pages);
+            checks += 1;
+        }
+        round += 1;
+        assert!(time::now().saturating_duration_since(t0) < Duration::from_secs(600), "too slow: {:?}", lsm_info(me));
+    }
+    let i = wait_for(me, "the last flushes", |i| i.frozen == 0 && !i.compacting);
+    let s = i.stats;
+    assert!(s.compactions >= 10, "{s:?}");
+    assert_eq!((s.compactions_refused, s.disk_fulls, s.refused), (0, 0, 0), "{s:?}");
+    info!(
+        "lsm test: overwrite run: {} keys ({live} live pages, {:.0} % of {area}), {round} rounds, {} MiB flushed in {} \
+         flushes, {} compactions ({} forced refusals), write amplification {:.1}, worst {worst:.2}x live below L0 \
+         over {checks} checks (bound {bound} pages), at most {max_used} pages used, {} ms",
+        k.len(),
+        live as f64 * 100.0 / area as f64,
+        s.flushed_bytes >> 20,
+        s.flushes,
+        s.compactions,
+        s.flushes_refused,
+        (s.flushed_bytes + s.compact_written_bytes) as f64 / s.flushed_bytes.max(1) as f64,
+        time::now().saturating_duration_since(t0).as_millis()
+    );
+    let last = round - 1;
+    let want: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+        k.iter().step_by(5).map(|key| (key.clone(), Some(value_of(key, last, LEN)))).collect();
+    check_all(&want, "after the overwrite run");
+}
+
+/// Bytes of a table page.
+const PAGE_BYTES: usize = 4096;
+
+/// Writes rounds of `k` on core `c` (frozen and flushed as they go) until its compactor is paused inside a
+/// compaction (`COMPACT_PAUSE`); the last values written.
+fn write_until_paused(c: usize, k: &[Vec<u8>]) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    lsm::COMPACT_PAUSE[c].store(true, Ordering::SeqCst);
+    let deadline = time::now() + Duration::from_secs(20);
+    let mut round = 0u32;
+    let mut want = Vec::new();
+    while !lsm::COMPACT_PAUSED[c].load(Ordering::SeqCst) {
+        assert!(time::now() < deadline, "CPU {c}: no compaction began: {:?}", lsm_info(c));
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = k.iter().map(|key| (key.clone(), value_of(key, round, 512))).collect();
+        set_pairs(&pairs);
+        run_on(c, freeze_now_here, 0).expect("run_on");
+        want = pairs.into_iter().map(|(k, v)| (k, Some(v))).collect();
+        round += 1;
+        block_on(YieldNow(false));
+    }
+    want
+}
+
+/// A compaction runs alongside a flush: while one is held inside its merge, a store freezes and its flush commits
+/// (into L0, the compaction's inputs untouched); released, the compaction commits too, and every key reads its last
+/// value, also after a restart.
+#[test_case]
+fn lsm_a_compaction_runs_alongside_a_flush() {
+    let _s = Session::start();
+    freeze_at_all(SMALL);
+    let me = get_cpu_id();
+    let k = keys_of(me, 48, "lsm-along");
+    write_until_paused(me, &k);
+    let i = lsm_info(me);
+    assert!(i.compacting, "{i:?}");
+    // New values in a flush that commits while the compaction is held.
+    let fresh: Vec<(Vec<u8>, Vec<u8>)> = k.iter().map(|key| (key.clone(), value_of(key, 1000, 300))).collect();
+    set_pairs(&fresh);
+    assert_eq!(run_on(me, freeze_now_here, 0).expect("run_on"), 1);
+    let during = wait_for(me, "a flush during the compaction", |j| j.stats.flushes > i.stats.flushes && j.frozen == 0);
+    assert!(during.compacting && during.l0 >= 1, "{during:?}");
+    lsm::COMPACT_PAUSE[me].store(false, Ordering::SeqCst);
+    let after = wait_compactions(me, i.stats.compactions);
+    assert!(!after.broken && after.stats.compactions_stale == 0, "{after:?}");
+    let want: Vec<(Vec<u8>, Option<Vec<u8>>)> = fresh.into_iter().map(|(k, v)| (k, Some(v))).collect();
+    check_all(&want, "after the compaction");
+    restart_all();
+    check_all(&want, "after a restart");
+}
+
+/// FLUSHALL while a compaction is held inside its merge: the tables are removed at once, the compaction goes stale
+/// (abandoned, its outputs freed) instead of committing; nothing comes back, also after a restart.
+#[test_case]
+fn lsm_flushall_during_a_compaction() {
+    let _s = Session::start();
+    freeze_at_all(SMALL);
+    let me = get_cpu_id();
+    let k = keys_of(me, 48, "lsm-fa-cmp");
+    write_until_paused(me, &k);
+    expect(&cmd(&[b"FLUSHALL"]), b"+OK\r\n", "FLUSHALL");
+    expect(&cmd(&[b"DBSIZE"]), &int(0), "DBSIZE");
+    let removed = wait_for(me, "the removal", |i| i.tables == 0 && !i.drop_tables);
+    assert!(removed.compacting, "the compaction ended before FLUSHALL: {removed:?}");
+    lsm::COMPACT_PAUSE[me].store(false, Ordering::SeqCst);
+    let i = wait_for(me, "a stale compaction", |i| i.stats.compactions_stale >= 1 && !i.compacting);
+    assert!(i.tables == 0 && !i.broken && i.used_pages == i.reclaiming, "its outputs were not freed: {i:?}");
+    let gone: Vec<(Vec<u8>, Option<Vec<u8>>)> = k.iter().map(|key| (key.clone(), None)).collect();
+    check_all(&gone, "after FLUSHALL");
+    let after = keys_of(me, 8, "lsm-fa-cmp-after");
+    set_pairs(&after.iter().map(|key| (key.clone(), value_of(key, 7, 64))).collect::<Vec<_>>());
+    flush_all();
+    restart_all();
+    check_all(&gone, "after a restart");
+    expect(&cmd(&[b"DBSIZE"]), &int(after.len() as i64), "DBSIZE after the restart");
+}
+
+/// Writes of new keys beyond the small table area end in `-ERR disk full` (only once the live data exceeds 40 % of
+/// it); then writes that add data are refused at once while DEL is accepted, every acknowledged key reads back; once
+/// three quarters of the data is deleted writes are accepted again; FLUSHALL frees the area so writes, flushes and
+/// compactions go on.
+#[test_case]
+fn lsm_disk_full_only_beyond_the_area_deletes_and_flushall_then() {
+    let _s = Session::start_with_range(SMALL_RANGE);
+    let me = get_cpu_id();
+    run_on(me, freeze_at_here, 512 << 10).expect("run_on");
+    let area = lsm_info(me).area_pages;
+    const LEN: usize = 4000;
+    let full = DISK_FULL;
+    let k = keys_of(me, area as usize * PAGE_BYTES / LEN * 2, "lsm-dfull");
+    let acked = fill_until_full(me, &k, LEN);
+    let i = lsm_info(me);
+    let live: usize = acked.iter().map(|&j| k[j].len() + LEN).sum();
+    info!(
+        "lsm test: disk full after {} keys, {:.0} % of the area ({} pages) live; {} pages used, headroom {}, {} \
+         flushes refused, {} into the headroom, {} compactions",
+        acked.len(),
+        live as f64 * 100.0 / (area as usize * PAGE_BYTES) as f64,
+        area,
+        i.used_pages,
+        i.headroom,
+        i.stats.flushes_refused,
+        i.stats.flushes_headroom,
+        i.stats.compactions
+    );
+    assert!(i.disk_full && live * 5 > area as usize * PAGE_BYTES * 2, "full below 40 %: {i:?}");
+    let flushes_at_full = i.stats.flushes;
+    // Writes that add data are refused at once; DEL is accepted.
+    let next = &k[acked.len() + 1];
+    expect(&cmd(&[b"SET", next, b"x"]), full, "SET while full");
+    expect(&cmd(&[b"APPEND", &k[acked[0]], b"x"]), full, "APPEND while full");
+    // DEL three quarters of the live data: accepted while full (and durable as any write).
+    let ndel = acked.len() * 3 / 4;
+    let dels: Vec<&Vec<u8>> = acked.iter().take(ndel).map(|&j| &k[j]).collect();
+    del_all(&dels, "DEL while full");
+    let mut want: Vec<(Vec<u8>, Option<Vec<u8>>)> = dels.iter().step_by(5).map(|key| ((*key).clone(), None)).collect();
+    want.extend(acked.iter().skip(ndel).step_by(7).map(|&j| (k[j].clone(), Some(value_of(&k[j], 0, LEN)))));
+    check_all(&want, "while full");
+    // The live data now fills about a fifth of the area: writes must be accepted again (roadmap 7.4b-i: no "disk
+    // full" while live data fits) once compactions drop the deleted values, without a FLUSHALL. Checked at the end
+    // so the FLUSHALL part below runs either way.
+    let resumed = writes_come_back(me, &k[acked.len() + 2]);
+    // The deletes' tables overlap every bottom table: room came back through cleanups (`lsm` compaction docs). Full
+    // may end before the cleanup's final drop: let it finish.
+    let cleaned = if resumed.is_none() {
+        wait_for(me, "the cleanup's end", |i| !i.compacting && i.frozen == 0 && i.stats.cleanups > 0).stats
+    } else {
+        lsm_info(me).stats
+    };
+    info!(
+        "lsm test: after the deletes: {} cleanups, {} steps, {} done; resumed: {}",
+        cleaned.cleanups,
+        cleaned.cleanup_steps,
+        cleaned.cleanups_done,
+        resumed.is_none()
+    );
+    // Full again (a floor over the whole area) once every delete is in the tables and the cleanups they are worth
+    // ran (deletes flushed during the first one may be worth another), then one more flush with a few deletes: the
+    // tombstones a shadow-mode cleanup ran against stay above the bottom level and do not count again, so no further
+    // pass rewrites the bottom level.
+    let again = resumed.is_none().then(|| {
+        lsm::FLOOR_PAGES[me].store(area * 2, Ordering::SeqCst);
+        run_on(me, freeze_now_here, 0).expect("run_on");
+        wait_for(me, "full again", |i| i.disk_full && i.frozen == 0 && !i.compacting);
+        idle_ms(300);
+        let cleaned = wait_for(me, "the cleanups' end", |i| i.frozen == 0 && !i.compacting).stats;
+        let more: Vec<&Vec<u8>> = acked.iter().skip(ndel).take(2).map(|&j| &k[j]).collect();
+        del_all(&more, "DEL after the cleanup");
+        assert_eq!(run_on(me, freeze_now_here, 0).expect("run_on"), 1);
+        wait_for(me, "full again", |i| i.disk_full && i.frozen == 0 && !i.compacting);
+        idle_ms(300);
+        let i = lsm_info(me);
+        lsm::FLOOR_PAGES[me].store(0, Ordering::SeqCst);
+        (cleaned, i)
+    });
+    expect(&cmd(&[b"FLUSHALL"]), b"+OK\r\n", "FLUSHALL while full");
+    let i = wait_for(me, "FLUSHALL done", |i| i.tables == 0 && !i.drop_tables && !i.disk_full && i.frozen == 0);
+    assert!(i.stats.disk_fulls >= 1 && !i.broken, "{i:?}");
+    expect(&cmd(&[b"SET", next, b"now"]), b"+OK\r\n", "SET after FLUSHALL");
+    expect(&cmd(&[b"GET", next]), &bulk(b"now"), "GET after FLUSHALL");
+    // Flushes and compactions go on after the full state: L0 reaches its trigger and compacts.
+    let before = lsm_info(me).stats;
+    for round in 1..=4u32 {
+        set_pairs(&k[..8].iter().map(|key| (key.clone(), value_of(key, round, 64))).collect::<Vec<_>>());
+        assert_eq!(run_on(me, freeze_now_here, 0).expect("run_on"), 1);
+        wait_for(me, "a flush after FLUSHALL", |i| i.frozen == 0);
+    }
+    let i = wait_compactions(me, before.compactions);
+    assert!(i.stats.flushes >= before.flushes + 4 && !i.disk_full, "{i:?}");
+    check_all(&k[..8].iter().map(|key| (key.clone(), Some(value_of(key, 4, 64)))).collect::<Vec<_>>(), "refilled");
+    assert!(
+        resumed.is_none(),
+        "writes stayed refused for 10 s after three quarters of the live data was deleted: {:?}",
+        resumed
+    );
+    // The deletes reached the tables while full: flushes landed (into the headroom when they had to: with the floor
+    // kept for the stores that wait they may fit outside it).
+    assert!(cleaned.flushes > flushes_at_full, "no flush landed while full: {cleaned:?}");
+    assert!(
+        cleaned.cleanups > 0 && cleaned.cleanup_steps > 0 && cleaned.cleanups_done > 0,
+        "no cleanup ran to its end after the deletes: {cleaned:?}"
+    );
+    let (settled, again) = again.expect("checked above");
+    assert!(
+        again.disk_full
+            && again.stats.cleanups == settled.cleanups
+            && again.stats.cleanup_steps == settled.cleanup_steps,
+        "a cleanup ran again over the same tombstones: {again:?} after {settled:?}"
+    );
+}
+
+const DISK_FULL: &[u8] = b"-ERR disk full: no room to flush, write refused\r\n";
+
+/// SETs of `len`-byte values of `k` on this core (16 to a pipeline) until one is refused `-ERR disk full`: the
+/// indexes of the acknowledged ones.
+fn fill_until_full(me: usize, k: &[Vec<u8>], len: usize) -> Vec<usize> {
+    let mut acked: Vec<usize> = Vec::new();
+    for (n, chunk) in k.chunks(16).enumerate() {
+        let mut input = Vec::new();
+        for key in chunk {
+            input.extend(cmd(&[b"SET", key, &value_of(key, 0, len)]));
+        }
+        let (mut conn, mut sh) = setup();
+        let mut pipe = MemPipe::new(1 << 16, usize::MAX);
+        let out = serve(&mut conn, &mut sh, &mut pipe, &input, n_replies(chunk.len()));
+        let replies = replies(&out).expect("replies");
+        let mut refused = false;
+        for (j, r) in replies.iter().enumerate() {
+            if r.as_slice() == b"+OK\r\n" {
+                acked.push(n * 16 + j);
+            } else {
+                assert_eq!(r.as_slice(), DISK_FULL, "SET {}", n * 16 + j);
+                refused = true;
+            }
+        }
+        if refused {
+            return acked;
+        }
+    }
+    panic!("never full: {:?}", lsm_info(me));
+}
+
+/// DEL of every key in `keys` (64 to a pipeline), each deleting one.
+fn del_all(keys: &[&Vec<u8>], what: &str) {
+    for chunk in keys.chunks(64) {
+        let mut input = Vec::new();
+        for key in chunk {
+            input.extend(cmd(&[b"DEL", key]));
+        }
+        expect(&input, &int(1).repeat(chunk.len()), what);
+    }
+}
+
+/// Retries a SET of `probe` refused `-ERR disk full` for up to 10 s: `None` once accepted (and read back), else the
+/// core's state.
+fn writes_come_back(me: usize, probe: &[u8]) -> Option<LsmInfo> {
+    let deadline = time::now() + Duration::from_secs(10);
+    loop {
+        let (mut conn, mut sh) = setup();
+        let mut pipe = MemPipe::new(1 << 16, usize::MAX);
+        let out = serve(&mut conn, &mut sh, &mut pipe, &cmd(&[b"SET", probe, b"back"]), n_replies(1));
+        if out.as_slice() == b"+OK\r\n" {
+            expect(&cmd(&[b"GET", probe]), &bulk(b"back"), "GET after the deletes");
+            return None;
+        }
+        assert_eq!(out.as_slice(), DISK_FULL, "SET after the deletes");
+        if time::now() >= deadline {
+            return Some(lsm_info(me));
+        }
+        idle_ms(20);
+    }
+}
+
+/// Lets the cores' tasks run for `ms` milliseconds.
+fn idle_ms(ms: u64) {
+    let until = time::now() + Duration::from_millis(ms);
+    while time::now() < until {
+        block_on(YieldNow(false));
+    }
+}
+
+/// Full through the floor (a flush commit left fewer free pages than it) with no store waiting and the compactor
+/// idle: no flush or compaction is coming, so the DELs that follow must freeze the active store themselves (once
+/// worth a cleanup) for writes to come back without a FLUSHALL.
+#[test_case]
+fn lsm_deletes_end_a_full_state_entered_with_no_store_waiting() {
+    let _s = Session::start_with_range(SMALL_RANGE);
+    let me = get_cpu_id();
+    run_on(me, freeze_at_here, 512 << 10).expect("run_on");
+    let area = lsm_info(me).area_pages;
+    lsm::FLOOR_PAGES[me].store(area / 2, Ordering::SeqCst);
+    const LEN: usize = 4000;
+    let k = keys_of(me, area as usize * PAGE_BYTES / LEN, "lsm-dfloor");
+    let mut acked = fill_until_full(me, &k, LEN);
+    // Held full (a floor over the whole area) until the compactor and the flusher are idle; compactions may have
+    // ended the state since the refusal: a flush commit enters it again.
+    lsm::FLOOR_PAGES[me].store(area * 2, Ordering::SeqCst);
+    if !lsm_info(me).disk_full {
+        let extra = acked.len() + 1;
+        expect(&cmd(&[b"SET", &k[extra], &value_of(&k[extra], 0, LEN)]), b"+OK\r\n", "SET after full ended");
+        acked.push(extra);
+        assert_eq!(run_on(me, freeze_now_here, 0).expect("run_on"), 1);
+    }
+    wait_for(me, "an idle full core", |i| i.disk_full && i.frozen == 0 && !i.compacting);
+    idle_ms(200);
+    let i = lsm_info(me);
+    assert!(i.disk_full && i.frozen == 0 && !i.compacting, "the core did not stay idle: {i:?}");
+    // The floor at the free pages now: room comes back only through what a cleanup drops for the deletes.
+    lsm::FLOOR_PAGES[me].store(area - i.used_pages, Ordering::SeqCst);
+    let ndel = acked.len() * 3 / 4;
+    let dels: Vec<&Vec<u8>> = acked.iter().take(ndel).map(|&j| &k[j]).collect();
+    del_all(&dels, "DEL while full");
+    let resumed = writes_come_back(me, &k[acked.len() + 2]);
+    let after = lsm_info(me);
+    info!(
+        "lsm test: full at {} of {area} pages used, {} keys, {} deleted: {} freezes, {} cleanups ({} steps) after; \
+         writes back: {}",
+        i.used_pages,
+        acked.len(),
+        ndel,
+        after.stats.freezes - i.stats.freezes,
+        after.stats.cleanups - i.stats.cleanups,
+        after.stats.cleanup_steps - i.stats.cleanup_steps,
+        resumed.is_none()
+    );
+    assert!(resumed.is_none(), "writes stayed refused for 10 s after the deletes: {resumed:?}");
+    assert!(after.stats.cleanup_steps > i.stats.cleanup_steps, "no cleanup ran: {after:?}");
+    let mut want: Vec<(Vec<u8>, Option<Vec<u8>>)> = dels.iter().step_by(5).map(|key| ((*key).clone(), None)).collect();
+    want.extend(acked.iter().skip(ndel).step_by(7).map(|&j| (k[j].clone(), Some(value_of(&k[j], 0, LEN)))));
+    check_all(&want, "after the deletes");
+}
+
+/// The block cache on the read path: a repeated read of a table-only key hits (no block read); a compaction drops
+/// its inputs' blocks (the next read goes to the disk again); with the cache off every read goes to the disk; FLUSHALL
+/// drops the removed tables' blocks.
+#[test_case]
+fn lsm_block_cache_hits_and_drops_compacted_tables() {
+    let _s = Session::start();
+    freeze_at_all(SMALL);
+    hold_compactions();
+    let me = get_cpu_id();
+    let k = keys_of(me, 40, "lsm-cache");
+    set_all(&k, 0);
+    flush_all();
+    restart_all();
+    let get = |key: &Vec<u8>| expect(&cmd(&[b"GET", key]), &bulk(&value(key, 0)), "GET");
+    let s0 = lsm_info(me).stats;
+    get(&k[3]);
+    let s1 = lsm_info(me).stats;
+    assert!(s1.blocks_read > s0.blocks_read && s1.cache_inserts > s0.cache_inserts, "a miss: {s1:?}");
+    get(&k[3]);
+    let s2 = lsm_info(me).stats;
+    assert_eq!(s2.blocks_read, s1.blocks_read, "a repeated read read a block: {s2:?}");
+    assert!(s2.cache_hits > s1.cache_hits, "{s2:?}");
+    assert!(lsm_info(me).cached_blocks >= 1);
+    // A compaction of every table drops their blocks.
+    COMPACT_HOLD[me].store(false, Ordering::SeqCst);
+    kick_compactor(me, true);
+    let i = wait_compactions(me, s2.compactions);
+    assert_eq!(i.cached_blocks, 0, "blocks of compacted tables are still cached: {i:?}");
+    get(&k[3]);
+    let s3 = lsm_info(me).stats;
+    assert!(s3.blocks_read > s2.blocks_read, "{s3:?}");
+    // No cache: every read goes to the disk.
+    run_on(me, set_cache_on, 0).expect("run_on");
+    get(&k[3]);
+    get(&k[3]);
+    let s4 = lsm_info(me).stats;
+    assert_eq!((s4.blocks_read - s3.blocks_read, s4.cache_hits), (2, 0), "{s4:?}");
+    assert_eq!(lsm_info(me).cached_blocks, 0);
+    check_all(&k.iter().map(|key| (key.clone(), Some(value(key, 0)))).collect::<Vec<_>>(), "without a cache");
+    // A cache again; FLUSHALL drops the removed tables' blocks with them.
+    run_on(me, set_cache_on, 1 << 20).expect("run_on");
+    get(&k[3]);
+    get(&k[3]);
+    let i = lsm_info(me);
+    assert!(i.cached_blocks >= 1 && i.stats.cache_hits >= 1, "{i:?}");
+    expect(&cmd(&[b"FLUSHALL"]), b"+OK\r\n", "FLUSHALL");
+    let i = wait_for(me, "the removal", |i| i.tables == 0 && !i.drop_tables);
+    assert_eq!(i.cached_blocks, 0, "blocks of removed tables are still cached: {i:?}");
+    expect(&cmd(&[b"GET", &k[3]]), b"$-1\r\n", "GET after FLUSHALL");
+}
+
+/// A compaction whose table write fails breaks the engine (no more flushes or compactions; logged), reads keep
+/// working, and a restart recovers every acknowledged key from the tables it had (the failed outputs unnamed).
+#[test_case]
+fn lsm_a_failed_compaction_write_breaks_the_engine() {
+    let _s = Session::start();
+    freeze_at_all(SMALL);
+    let me = get_cpu_id();
+    hold_compactions();
+    let k = keys_of(me, 60, "lsm-cfail");
+    set_all(&k, 0);
+    flush_all();
+    set_all(&k[..30], 1);
+    flush_all();
+    lsm::COMPACT_FAIL[me].store(true, Ordering::SeqCst);
+    COMPACT_HOLD[me].store(false, Ordering::SeqCst);
+    kick_compactor(me, true);
+    let i = wait_for(me, "a broken engine", |i| i.broken && !i.compacting);
+    assert!(!lsm::COMPACT_FAIL[me].load(Ordering::SeqCst) && i.stats.compactions == 0, "{i:?}");
+    let want: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+        k.iter().enumerate().map(|(j, key)| (key.clone(), Some(value(key, u8::from(j < 30))))).collect();
+    check_all(&want, "with the engine broken");
+    restart_all();
+    assert!(!lsm_info(me).broken);
+    check_all(&want, "after a restart");
+    kick_compactor(me, true);
+    wait_compactions(me, 0);
+    check_all(&want, "after a compaction");
+}
+
+/// Flushes stall at `l0_stop` L0 tables until a compaction catches up: with the compactor held, a core flushes one
+/// table per freeze up to its stop, then a frozen store stays frozen (no flush, L0 not past its stop) however long it
+/// waits; released, the compaction's commit wakes the flusher (nothing else does: no write, no kick of the flusher)
+/// and the store flushes. Every key reads its last value.
+#[test_case]
+fn lsm_flushes_stall_at_l0_stop_until_a_compaction_commits() {
+    let _s = Session::start();
+    freeze_at_all(SMALL);
+    hold_compactions();
+    let me = get_cpu_id();
+    let k = keys_of(me, 8, "lsm-stall");
+    let stop = 12;
+    let mut round = 0u8;
+    while lsm_info(me).l0 < stop {
+        assert!(round < 2 * stop as u8, "L0 never reached its stop: {:?}", lsm_info(me));
+        set_all(&k, round);
+        assert_eq!(run_on(me, freeze_now_here, 0).expect("run_on"), 1);
+        wait_for(me, "a flush", |i| i.frozen == 0);
+        round += 1;
+    }
+    assert_eq!(usize::from(round), stop, "a flush did not add one L0 table: {:?}", lsm_info(me));
+    set_all(&k, round);
+    assert_eq!(run_on(me, freeze_now_here, 0).expect("run_on"), 1);
+    let before = lsm_info(me);
+    // A small flush takes a few ms here; 200 ms of reactor passes give a flush that ignores the stop time to land.
+    let until = time::now() + Duration::from_millis(200);
+    while time::now() < until {
+        block_on(YieldNow(false));
+    }
+    let i = lsm_info(me);
+    assert!(i.frozen == 1 && i.l0 == stop && i.stats.flushes == before.stats.flushes, "flushed past L0's stop: {i:?}");
+    assert!(i.stats.flush_stalls > before.stats.flush_stalls, "the stall was not counted: {i:?}");
+    assert_eq!(i.stats.compactions, 0, "{i:?}");
+    // Released: the compactor runs what is due (not forced) and its commit lets the stalled flush go.
+    COMPACT_HOLD[me].store(false, Ordering::SeqCst);
+    kick_compactor(me, false);
+    let i = wait_for(me, "the stalled flush", |i| i.frozen == 0 && i.stats.flushes > before.stats.flushes);
+    assert!(i.stats.compactions >= 1 && i.l0 < stop && !i.disk_full && !i.broken, "{i:?}");
+    check_all(&k.iter().map(|key| (key.clone(), Some(value(key, round)))).collect::<Vec<_>>(), "after the stall");
+}
+
+/// A scan (DBSIZE) that took its version before a compaction keeps the compacted tables' extents from reuse until it
+/// ends: with the readers held, a forced compaction commits and leaves its inputs reclaiming, flushes of new values
+/// meanwhile take other pages, and the scan, released, reads the old tables intact (the exact count); its end gives
+/// the pages back.
+#[test_case]
+fn lsm_a_scan_keeps_compacted_tables_until_it_ends() {
+    let _s = Session::start();
+    freeze_at_all(SMALL);
+    hold_compactions();
+    let c = (get_cpu_id() + 1) % cpu_count();
+    let k = keys_of(c, 64, "lsm-hold");
+    set_all(&k, 0);
+    flush_all();
+    set_all(&k, 1);
+    flush_all();
+    assert!(lsm_info(c).l0 >= 2, "{:?}", lsm_info(c));
+    lsm::READ_HOLD[c].store(true, Ordering::SeqCst);
+    let (mut conn, mut sh) = setup();
+    let mut pipe = MemPipe::new(4096, usize::MAX);
+    let mut out = pump(&mut conn, &mut sh, &mut pipe, &cmd(&[b"DBSIZE"]), 2);
+    let deadline = time::now() + Duration::from_secs(20);
+    while lsm_info(c).jobs == 0 {
+        assert!(time::now() < deadline, "the scan never waited for a reader: {:?}", lsm_info(c));
+        out.extend(pump(&mut conn, &mut sh, &mut pipe, b"", 2));
+    }
+    COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    kick_compactor(c, true);
+    let i = wait_compactions(c, 0);
+    assert!(i.reclaiming > 0 && i.l0 == 0, "the scan's tables were not kept: {i:?}");
+    // New tables: none may take the held extents.
+    for round in 2..4 {
+        set_all(&k, round);
+        flush_all();
+    }
+    let j = lsm_info(c);
+    assert_eq!(j.reclaiming, i.reclaiming, "{j:?}");
+    assert!(j.used_pages >= j.levels_pages + j.reclaiming, "{j:?}");
+    out.extend(pump(&mut conn, &mut sh, &mut pipe, b"", 20));
+    assert!(out.is_empty(), "DBSIZE answered with the readers held: {:?}", String::from_utf8_lossy(&out));
+    lsm::READ_HOLD[c].store(false, Ordering::SeqCst);
+    wake_readers(c);
+    let got = serve(&mut conn, &mut sh, &mut pipe, b"", |o| o.ends_with(b"\r\n"));
+    assert_eq!(got, int(k.len() as i64), "the scan over the compacted tables");
+    let i = wait_for(c, "the held tables' pages", |i| i.reclaiming == 0 && i.jobs == 0);
+    assert!(!i.broken, "{i:?}");
+    check_all(&k.iter().map(|key| (key.clone(), Some(value(key, 3)))).collect::<Vec<_>>(), "after the scan");
+}
+
+/// A compaction refused `NoSpace` while no flush waited (test hook), then a flush refused for room (test hook): the
+/// verdict is revisited, the forced compaction is refused too and the core ends full (not a hang with writes parked).
+/// While full: SET gets `-ERR disk full` at once, DEL lands, a DEL that would leave the log less than a FLUSHALL's
+/// record gets `-ERR disk full` (not Busy), and FLUSHALL lands with the log nearly full and ends the state.
+#[test_case]
+fn lsm_a_refused_flush_after_a_stuck_compaction_ends_full_and_flushall_lands() {
+    let _s = Session::start();
+    freeze_at_all(SMALL);
+    let me = get_cpu_id();
+    let k = keys_of(me, 24, "lsm-stuck");
+    set_all(&k, 0);
+    flush_all();
+    lsm::COMPACT_NOSPACE[me].store(true, Ordering::SeqCst);
+    let s0 = lsm_info(me).stats;
+    kick_compactor(me, false);
+    let i = wait_for(me, "a refused compaction", |i| i.stats.compactions_refused > s0.compactions_refused);
+    assert!(!i.disk_full && !i.broken, "full without a waiting flush: {i:?}");
+    TABLE_LIMIT[me].store(i.used_pages.max(1), Ordering::SeqCst);
+    set_all(&k, 1);
+    assert_eq!(run_on(me, freeze_now_here, 0).expect("run_on"), 1);
+    let i = wait_for(me, "the full state", |i| i.disk_full);
+    assert!(i.stats.flushes_refused > s0.flushes_refused && i.frozen == 1 && !i.broken, "{i:?}");
+    let full = b"-ERR disk full: no room to flush, write refused\r\n".as_slice();
+    expect(&cmd(&[b"SET", &k[0], b"x"]), full, "SET while full");
+    expect(&cmd(&[b"DEL", &k[1]]), &int(1), "DEL while full");
+    crate::kv::wal::FREE_LIMIT[me].store(8, Ordering::SeqCst);
+    expect(&cmd(&[b"DEL", &k[2]]), full, "DEL past the log's FLUSHALL reserve");
+    expect(&cmd(&[b"FLUSHALL"]), b"+OK\r\n", "FLUSHALL with the log nearly full");
+    crate::kv::wal::FREE_LIMIT[me].store(0, Ordering::SeqCst);
+    TABLE_LIMIT[me].store(0, Ordering::SeqCst);
+    lsm::COMPACT_NOSPACE[me].store(false, Ordering::SeqCst);
+    let i = wait_for(me, "FLUSHALL done", |i| !i.disk_full && !i.drop_tables && i.tables == 0 && i.frozen == 0);
+    assert!(i.stats.disk_fulls > s0.disk_fulls && !i.broken, "{i:?}");
+    expect(&cmd(&[b"SET", &k[0], b"back"]), b"+OK\r\n", "SET after FLUSHALL");
+    expect(&cmd(&[b"GET", &k[0]]), &bulk(b"back"), "GET after FLUSHALL");
+}
+
+/// Compaction faults (test hooks): an output that finds no room mid-way and memory running out abandon the
+/// compaction (its outputs freed, counted as refused) without breaking the engine, and the next one commits; a
+/// failing input read breaks the engine cleanly (logged, reads go on, a restart recovers every key).
+#[test_case]
+fn lsm_compaction_faults_abandon_or_break() {
+    let _s = Session::start();
+    freeze_at_all(SMALL);
+    hold_compactions();
+    let me = get_cpu_id();
+    let k = keys_of(me, 48, "lsm-fault");
+    set_all(&k, 0);
+    flush_all();
+    set_all(&k[..24], 1);
+    flush_all();
+    COMPACT_HOLD[me].store(false, Ordering::SeqCst);
+    let want = |round: u8| -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        k.iter().enumerate().map(|(j, key)| (key.clone(), Some(value(key, if j < 24 { round } else { 0 })))).collect()
+    };
+    for (fault, what) in [(lsm::FAULT_NOSPACE, "an abandoned compaction (no room)"), (lsm::FAULT_OOM, "(no memory)")] {
+        let before = lsm_info(me);
+        lsm::COMPACT_FAULT[me].store(fault, Ordering::SeqCst);
+        kick_compactor(me, true);
+        let i = wait_for(me, what, |i| i.stats.compactions_refused > before.stats.compactions_refused && !i.compacting);
+        assert!(!i.broken && !i.disk_full && i.stats.compactions == before.stats.compactions, "{what}: {i:?}");
+        assert_eq!(i.used_pages, before.used_pages, "{what}: its outputs were not freed: {i:?}");
+    }
+    let s = lsm_info(me).stats;
+    kick_compactor(me, true);
+    wait_compactions(me, s.compactions);
+    check_all(&want(1), "after the abandoned compactions");
+    // New L0 tables, then a compaction whose first read fails.
+    set_all(&k[..24], 2);
+    flush_all();
+    lsm::COMPACT_FAULT[me].store(lsm::FAULT_READ, Ordering::SeqCst);
+    kick_compactor(me, true);
+    let i = wait_for(me, "a broken engine", |i| i.broken && !i.compacting);
+    assert_eq!(i.stats.compactions, s.compactions + 1, "{i:?}");
+    check_all(&want(2), "with the engine broken");
+    restart_all();
+    assert!(!lsm_info(me).broken);
+    check_all(&want(2), "after a restart");
+}
+
+/// A point read whose block was asked for before a compaction installed (held right before its device read, test
+/// hook) reads the old table, still held, and does not put the removed table's block back into the cache.
+#[test_case]
+fn lsm_a_read_across_a_compaction_does_not_cache_removed_blocks() {
+    let _s = Session::start();
+    freeze_at_all(SMALL);
+    hold_compactions();
+    let c = (get_cpu_id() + 1) % cpu_count();
+    let k = keys_of(c, 32, "lsm-recache");
+    set_all(&k, 0);
+    flush_all();
+    set_all(&k, 1);
+    flush_all();
+    lsm::READ_PAUSE[c].store(true, Ordering::SeqCst);
+    let (mut conn, mut sh) = setup();
+    let mut pipe = MemPipe::new(1 << 16, usize::MAX);
+    let mut out = pump(&mut conn, &mut sh, &mut pipe, &cmd(&[b"GET", &k[5]]), 2);
+    let deadline = time::now() + Duration::from_secs(20);
+    while !lsm::READ_PAUSED[c].load(Ordering::SeqCst) {
+        assert!(time::now() < deadline, "the read never reached its device read: {:?}", lsm_info(c));
+        out.extend(pump(&mut conn, &mut sh, &mut pipe, b"", 2));
+    }
+    let before = lsm_info(c);
+    COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    kick_compactor(c, true);
+    let i = wait_compactions(c, before.stats.compactions);
+    assert!(i.reclaiming > 0 && i.cached_blocks == 0, "the read's tables were not kept: {i:?}");
+    lsm::READ_PAUSE[c].store(false, Ordering::SeqCst);
+    let want = bulk(&value(&k[5], 1));
+    let got = [out.clone(), serve(&mut conn, &mut sh, &mut pipe, b"", |o| o.len() + out.len() >= want.len())].concat();
+    assert_eq!(got, want, "the read across the compaction");
+    let j = wait_for(c, "the read's end", |i| i.jobs == 0 && i.reclaiming == 0);
+    assert_eq!(j.cached_blocks, 0, "a removed table's block came back into the cache: {j:?}");
+    assert_eq!(j.stats.cache_inserts, before.stats.cache_inserts, "{j:?}");
+    check_all(&k.iter().map(|key| (key.clone(), Some(value(key, 1)))).collect::<Vec<_>>(), "after the compaction");
 }

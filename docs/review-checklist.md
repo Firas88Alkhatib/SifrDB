@@ -153,3 +153,7 @@ these issues are fixed before review instead of after it. Add an item when a rev
   deadlock).
 - A change that grows a kernel struct moved by value (`Engine`, recovery results) is built as every image ci builds
   (debug and release kernel bins, not only the test binary): the 16 KiB frame budget is checked on each.
+- A state that refuses or holds input until a task acts (disk full, a stalled flush, a compaction stuck for room):
+  the input that can end it (a DEL while full, a new waiter, a freed extent) wakes that task by name, and the flag is
+  cleared by every event that changes the verdict, not only by the one that set it (else a lost wakeup leaves the
+  core refused for good).

@@ -1,5 +1,6 @@
 //! Crash at every write and flush of a table flush, a manifest compaction, a log wrap, a table removal and table
-//! compactions (L0 into the bottom level, a level into the next, one whose commit is a manifest snapshot), under
+//! compactions (L0 into the bottom level, a level into the next, one whose commit is a manifest snapshot) and cleanups
+//! (every step and the final drop of the merge mode, every step of the shadow mode), under
 //! every crash mode of the simulated disk: recovery gives exactly the acknowledged state (the write in flight all or
 //! nothing), the extents agree with the tables (nothing leaks or overlaps), levels hold tables apart, and the
 //! recovered database keeps working.
@@ -606,4 +607,106 @@ fn crash_at_every_write_of_a_compaction_committed_as_a_snapshot() {
     };
     let cuts = sweep_with(cfg, Opts::tiny(), setup, phase);
     assert!(cuts >= 4, "{cuts}");
+}
+
+/// Tables of about 10 pages fill the area, every other one is removed: the free pages are holes of one table each,
+/// none holding a larger flush.
+fn fragment(db: &mut Db, m: &mut Model) {
+    let mut k = 0;
+    while db.engine.extents().free_pages() > 24 {
+        for _ in 0..12 {
+            m.write(db, &key(k), Some(&value(k, 0, 3000))).unwrap();
+            k += 1;
+        }
+        db.flush().unwrap();
+    }
+    let ids: Vec<u64> = db.engine.version().tables().iter().map(|t| t.id()).step_by(2).collect();
+    db.remove(&ids).unwrap();
+    for id in &ids {
+        // Their keys are gone with them.
+        for k in (id - 1) * 12..*id * 12 {
+            m.acked.remove(&key(k));
+        }
+    }
+}
+
+/// A flush larger than any free run, with the free pages enough (a fragmented area, no headroom): the flush splits
+/// into L0 tables of disjoint ranges, committed at once; a power cut at any write leaves all of them or none.
+#[test]
+fn crash_at_every_write_of_a_split_flush() {
+    let cfg = config(layout(8, 256, 256));
+    let opts = Opts::l0_only(&cfg);
+    let setup = |db: &mut Db, m: &mut Model| {
+        fragment(db, m);
+        let largest = db.engine.extents().largest_free();
+        assert!(largest < 36 && db.engine.extents().free_pages() > 100, "not fragmented: {largest}");
+    };
+    let phase = |db: &mut Db, m: &mut Model| {
+        for k in 0..40 {
+            m.write(db, &key(5000 + k), Some(&value(k, 1, 4000)))?;
+        }
+        let tables = db.engine.version().tables().len();
+        let done = db.flush()?;
+        assert!(done.tables > 1 && db.counts.cuts > 0, "not split: {done:?}");
+        assert_eq!(db.engine.version().tables().len(), tables + done.tables as usize);
+        Ok(())
+    };
+    assert!(sweep_with(cfg, opts, setup, phase) > 4);
+}
+
+/// A bottom level of several tables, and deletes, overwrites and new keys (in the gaps and beyond) above it in L0.
+fn cleanup_setup(db: &mut Db, m: &mut Model) {
+    db.opts.compact = false;
+    for k in 0..60u64 {
+        m.write(db, &key(100 + k * 10), Some(&value(k, 1, 900))).unwrap();
+    }
+    db.flush().unwrap();
+    db.compact(true).unwrap().expect("into the bottom level");
+    assert!(db.engine.version().level(lsm::MAX_LEVEL as usize).len() >= 3);
+    for k in (0..60u64).step_by(2) {
+        m.write(db, &key(100 + k * 10), None).unwrap();
+    }
+    for k in (1..60u64).step_by(5) {
+        m.write(db, &key(100 + k * 10 + 5), Some(&value(k, 2, 400))).unwrap();
+        m.write(db, &key(100 + k * 10), Some(&value(k, 3, 300))).unwrap();
+    }
+    m.write(db, &key(1), Some(&value(1, 4, 200))).unwrap();
+    m.write(db, &key(99_999), Some(&value(2, 4, 200))).unwrap();
+    db.flush().unwrap();
+    // The memtable keeps a write of its own across the phase.
+    m.write(db, &key(7), Some(&value(7, 5, 100))).unwrap();
+}
+
+/// Every step of a merge-mode cleanup and its final drop: after any cut recovery gives exactly the acknowledged
+/// state (some ranges rewritten, the tables above still there; or all of it with them dropped).
+#[test]
+fn crash_at_every_write_of_a_cleanup() {
+    let cfg = config(layout(8, 64, 1024));
+    let phase = |db: &mut Db, _: &mut Model| {
+        db.cleanup_keep = Some(0);
+        let d = db.cleanup()?.expect("a cleanup");
+        let p = d.cleanup.unwrap();
+        assert!(p.merge && p.dropped && p.steps >= 3, "{p:?}");
+        assert!(db.engine.version().level(0).is_empty());
+        Ok(())
+    };
+    let cuts = sweep_with(cfg, Opts::tiny(), cleanup_setup, phase);
+    // Per step: output pages, the table flush, the commit's write and flush; then the drop's write and flush.
+    assert!(cuts >= 14, "{cuts}");
+}
+
+/// Every step of a shadow-mode cleanup: the bottom tables lose what the tables above shadow, one commit each.
+#[test]
+fn crash_at_every_write_of_a_shadow_cleanup() {
+    let cfg = config(layout(8, 64, 1024));
+    let phase = |db: &mut Db, _: &mut Model| {
+        db.cleanup_keep = Some(db.shadow_keep().expect("room for the shadow mode"));
+        let d = db.cleanup()?.expect("a cleanup");
+        let p = d.cleanup.unwrap();
+        assert!(!p.merge && !p.dropped && p.steps >= 3, "{p:?}");
+        assert!(!db.engine.version().level(0).is_empty());
+        Ok(())
+    };
+    let cuts = sweep_with(cfg, Opts::tiny(), cleanup_setup, phase);
+    assert!(cuts >= 12, "{cuts}");
 }

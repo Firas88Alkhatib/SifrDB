@@ -297,7 +297,7 @@ fn compaction_and_block_cache() {
                 }
                 c.io_done(&mut e).unwrap();
             }
-            CompactStep::Yield => {}
+            CompactStep::Yield | CompactStep::Committed(_) => {}
             CompactStep::Done(d) => break d,
         }
     };

@@ -43,8 +43,9 @@ impl OwnedIndex {
         &self.keys[start..self.ends[i] as usize]
     }
 
-    /// The handle of the only block that can hold `key`: the first whose separator is `>= key`.
-    fn locate(&self, key: &[u8]) -> Option<BlockHandle> {
+    /// The position of the only block that can hold `key`: the first whose separator is `>= key` (the block count
+    /// when `key` is above the table's largest key).
+    pub(crate) fn find(&self, key: &[u8]) -> usize {
         let (mut lo, mut hi) = (0, self.handles.len());
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -54,7 +55,18 @@ impl OwnedIndex {
                 hi = mid;
             }
         }
-        self.handles.get(lo).copied()
+        lo
+    }
+
+    /// The handle of the only block that can hold `key`: the first whose separator is `>= key`.
+    fn locate(&self, key: &[u8]) -> Option<BlockHandle> {
+        self.handles.get(self.find(key)).copied()
+    }
+
+    /// The table's largest key exactly: the last separator is the last key (`sstable`'s index). `None` for a table
+    /// without blocks.
+    pub(crate) fn largest(&self) -> Option<&[u8]> {
+        self.handles.len().checked_sub(1).map(|i| self.key(i))
     }
 
     fn memory(&self) -> usize {
@@ -477,6 +489,15 @@ impl<'k> Get<'k> {
             }
             None => GetStep::Absent,
         }
+    }
+
+    /// The id of the table whose block [`GetStep::Read`] or [`CachedStep::Read`] asked for (`None` when none is
+    /// pending): a caller whose read crossed a compaction's install checks it is still live before it caches the
+    /// block ([`feed`](Self::feed) instead of [`feed_cached`](Self::feed_cached)), so removed tables' blocks never
+    /// come back into the cache.
+    pub fn pending_table(&self) -> Option<u64> {
+        let (i, _) = self.pending?;
+        self.version.tables.get(i).map(|t| t.meta.id)
     }
 
     /// [`step`](Self::step) through `cache`: blocks found there are searched at once (no read, no CRC), until a

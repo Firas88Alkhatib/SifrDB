@@ -1,5 +1,11 @@
 //! Flush: a frozen memtable's entries, sorted by the caller, become an SSTable in a fresh extent, then a manifest
 //! commit adds the table and moves the checkpoint. A step machine with no I/O of its own (crate docs: the steps).
+//!
+//! Split flushes: when no free run outside the compaction headroom holds the table but the free pages there do (a
+//! fragmented area), the flush takes the largest run and cuts the table into parts, each ending where its extent may
+//! not hold the next entry (the compaction's conservative count: data, index, filter, footer), the next part in the
+//! next largest run. The parts are L0 tables with disjoint key ranges and the plan's LSN range; one commit adds them
+//! all (so recovery sees all or none).
 
 use alloc::{rc::Rc, vec::Vec};
 
@@ -114,6 +120,8 @@ impl Sink for Staging {
 enum Phase {
     /// Taking entries; staged pages go out as they fill.
     Building,
+    /// A split flush finished a part: its last pages are staged; once written the next part starts (`io_done`).
+    Cut,
     /// Writing the last staged pages (the last data block, index, filter, footer).
     Writing,
     /// The table's pages are written: flush the device's cache.
@@ -133,7 +141,10 @@ enum Phase {
 /// durable. The log may reuse every sector before `checkpoint.position` (`wal::Writer::release`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlushDone {
+    /// The (last part's) table id.
     pub table: Option<u64>,
+    /// Tables the flush added: 0 for an empty memtable, more than 1 for a split flush (module docs).
+    pub tables: u32,
     pub checkpoint: Checkpoint,
 }
 
@@ -165,7 +176,46 @@ pub struct Flush {
     next: Option<Version>,
     /// Restarts into a larger extent so far.
     restarts: u32,
+    /// A split flush (module docs): its finished parts (written, not committed), and what `fits` needs of the
+    /// current one.
+    split: Option<Split>,
+    /// The footer of the part a split flush just finished (`Phase::Cut`).
+    cut_footer: Option<Footer>,
+    /// The flush began with the compaction headroom off (the caller let it into the headroom): its later parts
+    /// may use it too.
+    in_headroom: bool,
 }
+
+/// A split flush's state (module docs).
+#[derive(Debug)]
+struct Split {
+    parts: Vec<Rc<OpenTable>>,
+    /// Entries added so far (the next part's filter is sized for the rest).
+    added: u64,
+    /// The longest key, the pages a block of the last entry may still take, the filter's pages (as `Output::fits`).
+    max_key: usize,
+    open_block: u64,
+    filter_pages: u64,
+}
+
+/// Pages of a data block holding one entry of `key` and `value` bytes (as `compact::entry_pages`).
+fn entry_pages(key: usize, value: usize) -> u64 {
+    (15 + key + value + 4 + 12).div_ceil(PAGE) as u64
+}
+
+/// Pages of a filter for `keys` keys at `bits` bits per key.
+fn filter_pages(keys: u64, bits: u8) -> u64 {
+    let blocks = keys.saturating_mul(u64::from(bits)).div_ceil(512).max(1);
+    blocks.saturating_mul(64).saturating_add(4).div_ceil(PAGE as u64)
+}
+
+/// Pages of an index over at most `data` data pages whose keys are at most `max_key` bytes.
+fn index_pages(data: u64, max_key: usize) -> u64 {
+    data.saturating_mul(max_key as u64 + 1 + 15 + 10 + 4).saturating_add(12).div_ceil(PAGE as u64).max(1)
+}
+
+/// The fewest pages a split part needs: one small entry's block and an open one, an index, a filter, a footer.
+const MIN_PART: u64 = 8;
 
 /// Copies the bound of `key` into `b` (its buffer reserved for `MAX_BOUND` bytes).
 pub(crate) fn set_bound(b: &mut OwnedBound, key: &[u8]) {
@@ -194,10 +244,11 @@ impl Engine {
         let id = self.next_id.max(self.manifest.state().next_table_id);
         let mut smallest = OwnedBound::default();
         smallest.key.try_reserve_exact(crate::MAX_BOUND).map_err(|_| FlushError::OutOfMemory)?;
+        let mut split = None;
         let (extent, builder) = if plan.entries == 0 {
             (Extent { page: 0, pages: 0 }, None)
         } else {
-            let c = &self.cfg;
+            let c = self.cfg;
             let opts = Options {
                 table_id: id,
                 hash_seed: c.hash_seed,
@@ -206,22 +257,68 @@ impl Engine {
                 restart_interval: c.restart_interval,
                 crc: c.crc,
             };
-            let builder = Builder::new(opts).map_err(|_| FlushError::OutOfMemory)?;
             let (min, max) = plan.page_bounds(c.bits_per_key);
-            (self.flush_extent(min, max, max)?, Some(builder))
+            match self.flush_extent(min, max, max) {
+                Ok(e) => {
+                    let Ok(builder) = Builder::new(opts) else {
+                        let _ = self.extents.free(e);
+                        return Err(FlushError::OutOfMemory);
+                    };
+                    (e, Some(builder))
+                }
+                // A fragmented area: split the table over several runs (module docs).
+                Err(FlushError::NoSpace { needed, largest }) => {
+                    let room = self.room_outside_headroom(min);
+                    if room < min || largest < MIN_PART {
+                        return Err(FlushError::NoSpace { needed, largest });
+                    }
+                    let mut parts = Vec::new();
+                    parts.try_reserve(4).map_err(|_| FlushError::OutOfMemory)?;
+                    let e = self.extents.alloc(largest).ok_or(FlushError::State)?;
+                    let expected = part_keys(plan.entries, e.pages, min);
+                    let opts = Options { expected_keys: expected, ..opts };
+                    let Ok(builder) = Builder::new(opts) else {
+                        let _ = self.extents.free(e);
+                        return Err(FlushError::OutOfMemory);
+                    };
+                    let filter_pages = filter_pages(expected, c.bits_per_key);
+                    split = Some(Split { parts, added: 0, max_key: 0, open_block: 0, filter_pages });
+                    (e, Some(builder))
+                }
+                Err(e) => return Err(e),
+            }
         };
         self.next_id = id + 1;
         self.busy = true;
         let sink = Staging { buf: Vec::new(), first: 0, limit: extent.pages };
         let phase = Phase::Building;
-        Ok(Flush { id, plan, extent, builder, sink, phase, smallest, table: None, next: None, restarts: 0 })
+        Ok(Flush {
+            id,
+            plan,
+            extent,
+            builder,
+            sink,
+            phase,
+            smallest,
+            table: None,
+            next: None,
+            restarts: 0,
+            split,
+            cut_footer: None,
+            in_headroom: !self.levels.headroom,
+        })
+    }
+
+    /// Free pages outside the compaction headroom (for a flush of at least `min` pages).
+    fn room_outside_headroom(&self, min: u64) -> u64 {
+        let reserve = crate::levels::reserve(&self.levels, &self.version, self.cfg.layout.table_pages(), min);
+        self.extents.free_pages().saturating_sub(reserve)
     }
 
     /// Allocates a flush's extent of `want` pages (at least `min`, at most `max`), outside the compaction headroom:
     /// `want` if a run holds it, else the largest run if it holds `min`.
     fn flush_extent(&mut self, min: u64, want: u64, max: u64) -> Result<Extent, FlushError> {
-        let reserve = crate::levels::reserve(&self.levels, &self.version, self.cfg.layout.table_pages(), min);
-        let room = self.extents.free_pages().saturating_sub(reserve);
+        let room = self.room_outside_headroom(min);
         let largest = self.extents.largest_free().min(room);
         if largest < min {
             return Err(FlushError::NoSpace { needed: min, largest });
@@ -234,15 +331,32 @@ impl Engine {
     }
 }
 
+/// Keys a part in an extent of `pages` is sized for, of a flush of `entries` entries needing at least `min` pages
+/// in one table (its share, and a little more: a filter too small only raises the false-positive rate).
+fn part_keys(entries: u64, pages: u64, min: u64) -> u64 {
+    (entries.saturating_mul(pages) / min.max(1)).saturating_mul(5).div_ceil(4).clamp(1, entries.max(1))
+}
+
 impl Flush {
+    /// Whether this flush is split into parts (module docs), and the parts finished so far.
+    pub fn parts(&self) -> Option<usize> {
+        self.split.as_ref().map(|s| s.parts.len())
+    }
+
     /// The id the table gets.
     pub fn table_id(&self) -> u64 {
         self.id
     }
 
-    /// The extent the table is written into (its tail is given back at `finish`).
+    /// The extent the table is written into (its tail is given back at `finish`); a split flush's current part's.
     pub fn extent(&self) -> Extent {
         self.extent
+    }
+
+    /// Pages of every extent the flush holds: the table's, or a split flush's parts and current part.
+    pub fn pages(&self) -> u64 {
+        let parts = self.split.as_ref().map_or(0, |s| s.parts.iter().map(|t| t.meta.extent.pages).sum());
+        parts + self.extent.pages
     }
 
     /// Adds the next entry (keys strictly ascending). May stage pages: write them before the next `add`.
@@ -252,6 +366,46 @@ impl Flush {
         }
         if !self.sink.buf.is_empty() {
             return Err(FlushError::Pending);
+        }
+        let vlen = if let Lookup::Value(v) = value { v.len() } else { 0 };
+        if let (Some(sp), Some(b)) = (self.split.as_ref(), self.builder.as_ref())
+            && b.entries() == 0
+        {
+            // A part's first entry: its run must hold it alone.
+            let data = entry_pages(key.len(), vlen) + sstable::MAX_SMALL_PAGES as u64;
+            let needed = data + index_pages(data, key.len()) + sp.filter_pages + 1;
+            if needed >= self.extent.pages {
+                self.phase = Phase::Failed;
+                return Err(FlushError::NoSpace { needed: needed + 1, largest: self.extent.pages });
+            }
+        }
+        if let (Some(sp), Some(b)) = (self.split.as_ref(), self.builder.as_ref())
+            && b.entries() > 0
+        {
+            let data = u64::from(b.pages_written()) + sp.open_block + entry_pages(key.len(), vlen);
+            let index = index_pages(data, sp.max_key.max(key.len()));
+            if data + index + sp.filter_pages >= self.extent.pages {
+                // The part ends here: its last pages are staged, and once written (`io_done`) the next part
+                // starts; then this entry is added again.
+                let Some(b) = self.builder.as_mut() else { return Err(FlushError::State) };
+                match b.finish(&mut self.sink, self.plan.min_lsn, self.plan.max_lsn) {
+                    Ok(f) => {
+                        self.builder = None;
+                        self.cut_footer = Some(f);
+                        self.phase = Phase::Cut;
+                        return Err(FlushError::Pending);
+                    }
+                    Err(BuildError::Sink(SinkError::OutOfMemory) | BuildError::OutOfMemory) => {
+                        self.phase = Phase::Failed;
+                        return Err(FlushError::OutOfMemory);
+                    }
+                    // The count above said it fits: anything else is a bug.
+                    Err(_) => {
+                        self.phase = Phase::Failed;
+                        return Err(FlushError::State);
+                    }
+                }
+            }
         }
         let Some(b) = self.builder.as_mut() else { return Err(FlushError::State) };
         let first = b.entries() == 0;
@@ -276,6 +430,12 @@ impl Flush {
         if first {
             set_bound(&mut self.smallest, key);
         }
+        if let Some(sp) = self.split.as_mut() {
+            sp.added += 1;
+            sp.max_key = sp.max_key.max(key.len());
+            let pages = entry_pages(key.len(), vlen);
+            sp.open_block = if pages > 1 { pages } else { sstable::MAX_SMALL_PAGES as u64 };
+        }
         Ok(())
     }
 
@@ -286,8 +446,13 @@ impl Flush {
         if self.phase != Phase::Outgrown {
             return Err(FlushError::State);
         }
-        let c = &engine.cfg;
-        let opts = Options {
+        // A split flush cuts its parts before they outgrow their extents (never here): no larger run is left.
+        if self.split.is_some() {
+            self.phase = Phase::Failed;
+            return Err(FlushError::NoSpace { needed: self.extent.pages + 1, largest: self.extent.pages });
+        }
+        let c = engine.cfg;
+        let mut opts = Options {
             table_id: self.id,
             hash_seed: c.hash_seed,
             expected_keys: self.plan.entries,
@@ -295,7 +460,7 @@ impl Flush {
             restart_interval: c.restart_interval,
             crc: c.crc,
         };
-        let builder = Builder::new(opts).map_err(|_| FlushError::OutOfMemory)?;
+        self.in_headroom |= !engine.levels.headroom;
         let old = self.extent;
         let _ = engine.extents.free(old);
         self.extent.pages = 0;
@@ -303,10 +468,32 @@ impl Flush {
         let want = old.pages.saturating_mul(2).max(max);
         let extent = match engine.flush_extent(old.pages + 1, want, want) {
             Ok(e) => e,
+            // No run holds it, the free pages do: split it (module docs), from the first entry again.
+            Err(FlushError::NoSpace { needed, largest })
+                if largest >= MIN_PART && engine.room_outside_headroom(needed) >= needed =>
+            {
+                let e = engine.extents.alloc(largest).ok_or(FlushError::State)?;
+                let expected = part_keys(self.plan.entries, e.pages, needed);
+                opts.expected_keys = expected;
+                let mut parts = Vec::new();
+                if parts.try_reserve(4).is_err() {
+                    let _ = engine.extents.free(e);
+                    self.phase = Phase::Failed;
+                    return Err(FlushError::OutOfMemory);
+                }
+                let filter_pages = filter_pages(expected, c.bits_per_key);
+                self.split = Some(Split { parts, added: 0, max_key: 0, open_block: 0, filter_pages });
+                e
+            }
             Err(e) => {
                 self.phase = Phase::Failed;
                 return Err(e);
             }
+        };
+        let Ok(builder) = Builder::new(opts) else {
+            let _ = engine.extents.free(extent);
+            self.phase = Phase::Failed;
+            return Err(FlushError::OutOfMemory);
         };
         self.extent = extent;
         self.builder = Some(builder);
@@ -330,6 +517,7 @@ impl Flush {
         }
         let empty = self.builder.as_ref().is_none_or(|b| b.entries() == 0);
         if empty {
+            self.builder = None;
             if self.extent.pages > 0 {
                 let _ = engine.extents.free(self.extent);
                 self.extent.pages = 0;
@@ -370,16 +558,30 @@ impl Flush {
 
     fn stage_commit(&mut self, engine: &mut Engine) -> Result<(), FlushError> {
         let cp = Edit::Checkpoint(self.plan.checkpoint);
-        let r = match &self.table {
-            Some(t) => match engine.version.with(t.clone()) {
-                Some(v) => {
-                    self.next = Some(v);
-                    let next = Edit::NextTableId((self.id + 1).max(engine.manifest.state().next_table_id));
-                    engine.stage(&[next, Edit::AddTable(t.meta().as_edit()), cp])
+        let parts: &[Rc<OpenTable>] = self.split.as_ref().map_or(&[], |s| &s.parts);
+        let r = if self.table.is_none() && parts.is_empty() {
+            engine.stage(&[cp])
+        } else {
+            // Every table of the flush (a split flush's parts first) in one commit.
+            let tables = || parts.iter().chain(self.table.iter());
+            let mut next = None;
+            for t in tables() {
+                next = next.as_ref().unwrap_or(&*engine.version).with(t.clone());
+                if next.is_none() {
+                    break;
                 }
-                None => Err(CommitError::OutOfMemory),
-            },
-            None => engine.stage(&[cp]),
+            }
+            let mut edits = Vec::new();
+            match next {
+                Some(v) if edits.try_reserve_exact(parts.len() + 3).is_ok() => {
+                    self.next = Some(v);
+                    edits.push(Edit::NextTableId((self.id + 1).max(engine.manifest.state().next_table_id)));
+                    edits.extend(tables().map(|t| Edit::AddTable(t.meta().as_edit())));
+                    edits.push(cp);
+                    engine.stage(&edits)
+                }
+                _ => Err(CommitError::OutOfMemory),
+            }
         };
         match r {
             Ok(()) => {
@@ -404,7 +606,7 @@ impl Flush {
     /// end: done).
     pub fn io<'a>(&'a self, engine: &'a Engine) -> Option<Io<'a>> {
         match self.phase {
-            Phase::Building | Phase::Writing if !self.sink.buf.is_empty() => {
+            Phase::Building | Phase::Writing | Phase::Cut if !self.sink.buf.is_empty() => {
                 let page = self.extent.page + self.sink.first;
                 let l = &engine.cfg.layout;
                 Some(Io::Write { lba: l.tables.start + page * l.blocks_per_page(), bytes: &self.sink.buf })
@@ -418,6 +620,13 @@ impl Flush {
     /// The I/O [`io`](Self::io) gave is done. Returns the result once the commit is durable.
     pub fn io_done(&mut self, engine: &mut Engine) -> Result<Option<FlushDone>, FlushError> {
         match self.phase {
+            Phase::Cut if !self.sink.buf.is_empty() => {
+                let r = self.next_part(engine);
+                if r.is_err() {
+                    self.phase = Phase::Failed;
+                }
+                r.map(|()| None)
+            }
             Phase::Building | Phase::Writing if !self.sink.buf.is_empty() => {
                 self.sink.first += (self.sink.buf.len() / PAGE) as u64;
                 self.sink.buf.clear();
@@ -438,8 +647,10 @@ impl Flush {
                 if let Some(v) = self.next.take() {
                     engine.version = Rc::new(v);
                 }
-                let table = (self.extent.pages > 0).then_some(self.id);
-                Ok(Some(FlushDone { table, checkpoint: self.plan.checkpoint }))
+                let parts = self.split.take().map_or(Vec::new(), |s| s.parts);
+                let table = (self.extent.pages > 0).then_some(self.id).or(parts.last().map(|t| t.meta.id));
+                let tables = parts.len() as u32 + u32::from(self.extent.pages > 0);
+                Ok(Some(FlushDone { table, tables, checkpoint: self.plan.checkpoint }))
             }
             _ => Err(FlushError::State),
         }
@@ -459,10 +670,67 @@ impl Flush {
                 if self.extent.pages > 0 {
                     let _ = engine.extents.free(self.extent);
                 }
+                // A split flush's finished parts: written, never named.
+                for t in self.split.take().iter().flat_map(|s| s.parts.iter()) {
+                    let _ = engine.extents.free(t.meta.extent);
+                }
                 engine.busy = false;
             }
         }
         self.phase = Phase::Done;
+    }
+
+    /// A split flush's part is written (`Phase::Cut`): opens it from its staged pages, gives its extent's tail back,
+    /// and starts the next part in the largest free run outside the headroom (module docs).
+    fn next_part(&mut self, engine: &mut Engine) -> Result<(), FlushError> {
+        let footer = self.cut_footer.take().ok_or(FlushError::State)?;
+        let table = open_staged(engine, &self.sink, &footer, self.id, 0, self.extent.page, &self.smallest)?;
+        let Some(sp) = self.split.as_mut() else { return Err(FlushError::State) };
+        sp.parts.try_reserve(1).map_err(|_| FlushError::OutOfMemory)?;
+        let pages = u64::from(footer.total_pages);
+        let kept = engine.extents.shrink(self.extent, pages).map_err(|_| FlushError::State)?;
+        sp.parts.push(Rc::new(table));
+        debug_assert_eq!(kept.pages, pages);
+        self.extent.pages = 0;
+        // The next part: the largest run outside the headroom.
+        let c = engine.cfg;
+        let (min, _) = self.plan.page_bounds(c.bits_per_key);
+        let rest = self.plan.entries.saturating_sub(sp.added).max(1);
+        let room = if self.in_headroom { engine.extents.free_pages() } else { engine.room_outside_headroom(MIN_PART) };
+        let largest = engine.extents.largest_free().min(room);
+        if largest < MIN_PART {
+            return Err(FlushError::NoSpace { needed: MIN_PART, largest });
+        }
+        let rest_min = (min.saturating_mul(rest) / self.plan.entries.max(1)).max(1);
+        // The whole run (its unused tail goes back when the part ends): the next entry's size is not known here.
+        let extent = engine.extents.alloc(largest).ok_or(FlushError::State)?;
+        let expected = part_keys(rest, extent.pages, rest_min);
+        let id = engine.next_id.max(engine.manifest.state().next_table_id);
+        let opts = Options {
+            table_id: id,
+            hash_seed: c.hash_seed,
+            expected_keys: expected,
+            bits_per_key: c.bits_per_key,
+            restart_interval: c.restart_interval,
+            crc: c.crc,
+        };
+        let Ok(builder) = Builder::new(opts) else {
+            let _ = engine.extents.free(extent);
+            return Err(FlushError::OutOfMemory);
+        };
+        engine.next_id = id + 1;
+        self.id = id;
+        self.extent = extent;
+        self.builder = Some(builder);
+        self.smallest.key.clear();
+        let mut buf = core::mem::take(&mut self.sink.buf);
+        buf.clear();
+        self.sink = Staging { buf, first: 0, limit: extent.pages };
+        sp.max_key = 0;
+        sp.open_block = 0;
+        sp.filter_pages = filter_pages(expected, c.bits_per_key);
+        self.phase = Phase::Building;
+        Ok(())
     }
 }
 

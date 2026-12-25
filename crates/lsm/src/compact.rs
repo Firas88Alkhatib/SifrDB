@@ -25,6 +25,61 @@
 //! commits take turns ([`CompactStep::Yield`] while a flush's commit is staged; a flush's commit while a
 //! compaction's is staged gets `CommitError::Busy`, which it retries). A crash at any step before the commit is
 //! durable leaves the outputs unnamed by the manifest: recovery frees their extents, the inputs stay.
+//!
+//! # Cleanup
+//!
+//! A compaction writes its outputs before its inputs go, so it needs free pages about the size of what it reads.
+//! When the bottom level holds most of the area and newer tables above it delete keys spread over all of it, the
+//! only pick that frees space (all of L0 and every bottom table it overlaps) needs about the whole area free: no pick
+//! fits, yet most of the data is dead. A *cleanup* ([`Engine::begin_cleanup`]) frees that space one bottom table at a
+//! time. The caller starts one only as the fallback, when no compaction of a pick fits (refused
+//! [`CompactError::NoSpace`] at its begin or mid-way) or none can drop what the deletes free, and only when it is
+//! worth it ([`Engine::cleanup_worth`]: the tables above hold tombstones for at least one in [`CLEANUP_DELETES`] of
+//! the bottom level's entries; without deletes a cleanup only rewrites). It does not apply when no level below L0
+//! holds tables or no table lies above the deepest one that does (the *bottom* level here).
+//!
+//! - **Snapshot** (in memory only): the set `S` of every table above the bottom level, and a partition of the key
+//!   space by the bottom tables `T_0..T_n` in key order: `T_i` owns the keys above `T_{i-1}`'s largest key up to its
+//!   own largest key (exact: the last index separator is the last key); the first range starts at the smallest key,
+//!   the last runs to the largest. So every key of `S`, in a gap between bottom tables or beyond them, lies in
+//!   exactly one range.
+//! - **Step `i`**: reads `S`'s entries inside range `i` (each run starts at the first block that may hold one and
+//!   leaves the range by key) and `T_i`, newest first by the usual rules, and writes the bottom level's new tables
+//!   for the range (split as usual); one commit replaces `T_i` with them ([`CompactStep::Committed`]); `S` stays.
+//!   `T_i`'s extent comes back once no read holds it, for the next step. A range no table of `S` may hold a key of
+//!   (by its bounds) is skipped: nothing to drop there. Two modes, chosen at the begin:
+//!   - *merge*: the outputs take the newest version of every key of the range, `S`'s included, and drop
+//!     tombstones (nothing lies below the bottom level); once every range is done, a final commit removes all of
+//!     `S`, writing nothing. It may add up to `S`'s live entries before that drop, so it is taken only when the free
+//!     pages (less the caller's `keep`) hold [`room_for`](crate::LevelConfig::room_for)`(pages(S) + largest T_i)`.
+//!   - *shadow*: the outputs keep only `T_i`'s entries whose key no table of `S` holds (newer values and tombstones
+//!     shadow alike); `S` stays for good (later compactions move it down as usual). A step never writes more than
+//!     `T_i`, so it frees what the deletes free and needs room for that much only.
+//! - **Resume**: one abandoned partway (out of room) leaves its done ranges committed; the caller may start the next
+//!   one over the same `S` after the last done range ([`Compaction::cleanup_resume`], `after`), which skips them and
+//!   takes the shadow mode (a done shadow range lacks `S`'s keys, which a merge mode's final drop would lose).
+//!
+//! Why it is right:
+//! - Between steps a read sees `S` above the bottom level unchanged; in range `i` the outputs hold, for a key `S`
+//!   holds, its version in `S` (merge) or nothing (shadow), and for the others what `T_i` held: `S` answers first,
+//!   so answers do not change. After the merge mode's final drop the outputs answer alone, with the same versions.
+//! - A crash or restart leaves some ranges rewritten and `S` in place; nothing of a cleanup is persisted, so the
+//!   next one starts over from a new snapshot, and redoing a range gives the same result (merging `S` into an output
+//!   that already holds its versions, or dropping keys already gone: idempotent). A compaction of a pick that later
+//!   merges a table of `S` with such an output is right too: `S` is newer, and its versions equal the output's or
+//!   the output lacks the key.
+//! - Flushes during a cleanup add L0 tables that are not in `S`: they stay above everything it writes or drops.
+//!   Only one compaction runs at a time: the engine stays `compacting` from the begin to the end (or an abandon). A
+//!   FLUSHALL that removes a table of `S` or the next bottom table makes the cleanup stale: the next step or commit
+//!   fails [`CompactError::Stale`] and the caller abandons it (done steps stay; they are right alone).
+//!
+//! Room: the outputs leave the caller's `keep` pages free (room for a flush, so deletes can still land); one that
+//! would take them fails [`CompactError::NoSpace`]. A merge-mode step writes at most `T_i` plus the entries of `S` in
+//! its range, a shadow-mode step at most `T_i` (less what it drops), plus each output's slack; with `S`'s deletes
+//! spread over the key space (random keys) a step's outputs are about `T_i` times the share of keys left, under the
+//! reserve's deep term [`room_for`](crate::LevelConfig::room_for)`((ratio + 2) T)`. An output takes the largest free
+//! run when its target extent does not fit (down to one entry's table), and after the first step the extent of the
+//! table it replaced is free for the next.
 
 use alloc::{rc::Rc, vec::Vec};
 
@@ -88,6 +143,9 @@ pub enum CompactStep {
     Io,
     /// The step budget is used up, or a flush's commit is in flight: call `step` again later.
     Yield,
+    /// A cleanup step's commit is durable (its outputs replaced one bottom table; module docs, "Cleanup"): call
+    /// `step` again for the next one.
+    Committed(CompactDone),
     /// The commit is durable: the outputs replaced the inputs.
     Done(CompactDone),
 }
@@ -115,6 +173,63 @@ pub struct CompactDone {
     /// The new tables' ids.
     pub outputs: Vec<u64>,
     pub stats: CompactStats,
+    /// Of a cleanup: where it stands after this commit.
+    pub cleanup: Option<CleanupProgress>,
+}
+
+/// How far a cleanup got (module docs, "Cleanup").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CleanupProgress {
+    /// Ranges done or skipped (the next one to do); `ranges` once only the final drop is left or done.
+    pub range: usize,
+    /// Bottom tables in the snapshot: one range each.
+    pub ranges: usize,
+    /// Ranges skipped: no table above the bottom level may hold a key there.
+    pub skipped: usize,
+    /// Steps committed (ranges rewritten).
+    pub steps: usize,
+    /// Whether the final drop of the tables above the bottom level is durable.
+    pub dropped: bool,
+    /// Ranges a resumed cleanup took as done ([`Engine::begin_cleanup`]'s `after`).
+    pub resumed: usize,
+    /// The mode (module docs, "Cleanup"): merging the tables above into the bottom level and dropping them, or only
+    /// dropping the bottom entries they shadow.
+    pub merge: bool,
+}
+
+/// A cleanup's snapshot (module docs, "Cleanup"): the tables above the bottom level and the bottom tables in key
+/// order, each owning the range up to its largest key (kept apart: a done range lets go of its table so its extent
+/// can be reclaimed).
+#[derive(Debug)]
+struct Cleanup {
+    upper: Vec<Rc<OpenTable>>,
+    bottom: Vec<Option<Rc<OpenTable>>>,
+    /// The bottom tables' largest keys, back to back, and their ends.
+    keys: Vec<u8>,
+    ends: Vec<usize>,
+    /// Free pages its outputs leave (room for a flush: a cleanup must not take what deletes need to land).
+    keep: u64,
+    progress: CleanupProgress,
+}
+
+impl Cleanup {
+    fn key(&self, i: usize) -> &[u8] {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.keys[start..self.ends[i]]
+    }
+
+    /// Range `i`: keys above `lo` and at most `hi` (`None`: unbounded); the first range starts at the smallest key,
+    /// the last runs to the largest.
+    fn bounds(&self, i: usize) -> (Option<&[u8]>, Option<&[u8]>) {
+        let lo = i.checked_sub(1).filter(|&p| p < self.ends.len()).map(|p| self.key(p));
+        let hi = if i + 1 < self.ends.len() { Some(self.key(i)) } else { None };
+        (lo, hi)
+    }
+
+    /// Whether every range is done (in the merge mode, the final drop is next).
+    fn finishing(&self) -> bool {
+        self.progress.range >= self.bottom.len()
+    }
 }
 
 /// One entry of a run's buffer: the key is `arena[start..key_end]` (start: the previous entry's `end`), the value
@@ -281,6 +396,8 @@ enum Phase {
     Stage,
     Commit,
     Installed,
+    /// A cleanup in the shadow mode did its last range (module docs, "Cleanup"): only the end is left.
+    Ended,
     Done,
     Failed,
 }
@@ -322,6 +439,23 @@ pub struct Compaction {
     gp_seen: bool,
     phase: Phase,
     stats: CompactStats,
+    /// A cleanup's snapshot and progress; `None` for a compaction of a pick.
+    cleanup: Option<Cleanup>,
+}
+
+/// [`Engine::cleanup_worth`]: tombstones above the bottom level for at least one in `CLEANUP_DELETES` of its entries.
+pub const CLEANUP_DELETES: u64 = 16;
+
+/// The new tables' sizing and LSNs from the tables a merge reads: the entries (bounds the filters), the expected keys
+/// per output, the inputs' LSN range.
+fn sizing<'a>(target_pages: u64, tables: impl Iterator<Item = &'a Rc<OpenTable>> + Clone) -> (u64, u64, u64, u64) {
+    let entries: u64 = tables.clone().map(|t| t.meta.entries).sum();
+    let data: u64 = tables.clone().map(|t| u64::from(t.footer().data_pages)).sum();
+    let avg = (data * PAGE as u64 / entries.max(1)).max(1);
+    let per_output = (target_pages * PAGE as u64 / avg).saturating_mul(5) / 4 + 16;
+    let min_lsn = tables.clone().map(|t| t.meta.min_lsn).min().unwrap_or(0);
+    let max_lsn = tables.map(|t| t.meta.max_lsn).max().unwrap_or(0);
+    (entries, per_output, min_lsn, max_lsn)
 }
 
 impl Engine {
@@ -379,9 +513,17 @@ impl Engine {
                 Vec::from_iter(v.level(level).iter().min_by_key(cost))
             }
         };
+        // The output level's tables that overlap the inputs' whole key range, not only one input each: the outputs
+        // span that range, so a table lying in a gap between two inputs (e.g. two L0 tables) would end up overlapping
+        // them in its level.
         let upper = inputs.len();
+        let Some(lo) = inputs.iter().map(|i| i.meta.smallest.key.as_slice()).min() else {
+            return Pick { level, out_level, score, inputs: Vec::new(), pages: 0 };
+        };
         for t in below {
-            if inputs[..upper].iter().any(|i| overlaps(&i.meta, &t.meta)) {
+            let after_lo = !t.meta.largest.as_bound().is_below(lo);
+            let before_hi = !inputs[..upper].iter().all(|i| i.meta.largest.as_bound().is_below(&t.meta.smallest.key));
+            if after_lo && before_hi {
                 inputs.push(t);
             }
         }
@@ -431,12 +573,7 @@ impl Engine {
             r.tables.try_reserve(1).map_err(|_| CompactError::OutOfMemory)?;
             r.tables.push(t.clone());
         }
-        let entries: u64 = inputs.iter().map(|t| t.meta.entries).sum();
-        let data: u64 = inputs.iter().map(|t| u64::from(t.footer().data_pages)).sum();
-        let avg = (data * PAGE as u64 / entries.max(1)).max(1);
-        let per_output = (self.levels.target_table_pages * PAGE as u64 / avg).saturating_mul(5) / 4 + 16;
-        let min_lsn = inputs.iter().map(|t| t.meta.min_lsn).min().unwrap_or(0);
-        let max_lsn = inputs.iter().map(|t| t.meta.max_lsn).max().unwrap_or(0);
+        let (entries, per_output, min_lsn, max_lsn) = sizing(self.levels.target_table_pages, inputs.iter());
         let mut cur = Vec::new();
         cur.try_reserve(256).map_err(|_| CompactError::OutOfMemory)?;
         self.compacting = true;
@@ -463,7 +600,133 @@ impl Engine {
             gp_seen: false,
             phase: Phase::Merging,
             stats: CompactStats::default(),
+            cleanup: None,
         }))
+    }
+
+    /// The tombstones of the tables above the deepest level holding tables, and that level's entries (0, 0 when no
+    /// level below L0 holds tables).
+    pub fn cleanup_counts(&self) -> (u64, u64) {
+        let v = &self.version;
+        let Some(bottom) = (1..crate::LEVELS).rev().find(|&l| !v.level(l).is_empty()) else { return (0, 0) };
+        let tombstones: u64 = v.tables[..v.starts[bottom]].iter().map(|t| t.meta.tombstones).sum();
+        (tombstones, v.level(bottom).iter().map(|t| t.meta.entries).sum())
+    }
+
+    /// Whether a cleanup is worth it (module docs, "Cleanup"): the tables above the deepest level holding tables hold
+    /// more than `cleaned` tombstones (those a shadow-mode cleanup already ran against; 0 for none), and the rest are
+    /// at least one in [`CLEANUP_DELETES`] of its entries (what a cleanup frees comes from deletes: while full only
+    /// deletes come in).
+    pub fn cleanup_worth(&self, cleaned: u64) -> bool {
+        let (tombstones, entries) = self.cleanup_counts();
+        let new = tombstones.saturating_sub(cleaned);
+        new > 0 && new.saturating_mul(CLEANUP_DELETES) >= entries
+    }
+
+    /// Starts a cleanup (module docs, "Cleanup"): the fallback when no compaction of a pick fits; its outputs leave
+    /// `keep` pages free (an output that would take them fails [`CompactError::NoSpace`]). With `after`, it resumes
+    /// one abandoned over the same tables above the bottom level ([`Compaction::cleanup_resume`]: the caller checks
+    /// they are the same): ranges ending at or below that key are done, and it takes the shadow mode. `Ok(None)` when it does not apply: no level
+    /// below L0 holds tables, no table lies above the deepest one that does, or nothing is left to do.
+    pub fn begin_cleanup(&mut self, keep: u64, after: Option<&[u8]>) -> Result<Option<Compaction>, CompactError> {
+        if self.manifest.is_poisoned() {
+            return Err(CompactError::Commit(CommitError::Poisoned));
+        }
+        if self.compacting {
+            return Err(CompactError::Busy);
+        }
+        self.reclaim();
+        let v = self.version.clone();
+        let Some(bottom) = (1..crate::LEVELS).rev().find(|&l| !v.level(l).is_empty()) else { return Ok(None) };
+        let above = v.starts[bottom];
+        if above == 0 || v.level(bottom).iter().any(|t| t.index.largest().is_none()) {
+            return Ok(None);
+        }
+        let mut upper = Vec::new();
+        upper.try_reserve_exact(above).map_err(|_| CompactError::OutOfMemory)?;
+        upper.extend(v.tables[..above].iter().cloned());
+        let mut lower = Vec::new();
+        lower.try_reserve_exact(v.level(bottom).len()).map_err(|_| CompactError::OutOfMemory)?;
+        lower.extend(v.level(bottom).iter().cloned());
+        // Key order by the actual largest keys: tables whose cut bounds tie may lie in any order in the version.
+        lower.sort_by(|a, b| a.index.largest().cmp(&b.index.largest()));
+        let mut keys = Vec::new();
+        let mut ends = Vec::new();
+        let bytes = lower.iter().map(|t| t.index.largest().map_or(0, <[u8]>::len)).sum();
+        keys.try_reserve_exact(bytes).map_err(|_| CompactError::OutOfMemory)?;
+        ends.try_reserve_exact(lower.len()).map_err(|_| CompactError::OutOfMemory)?;
+        for t in &lower {
+            keys.extend_from_slice(t.index.largest().unwrap_or_default());
+            ends.push(keys.len());
+        }
+        let mut bottom_tables = Vec::new();
+        bottom_tables.try_reserve_exact(lower.len()).map_err(|_| CompactError::OutOfMemory)?;
+        bottom_tables.extend(lower.into_iter().map(Some));
+        // The merge mode when the free pages (less `keep`) hold everything above the bottom level and its largest
+        // table: it may add that much before its final drop. Else the shadow mode, whose steps never grow.
+        let upper_pages: u64 = upper.iter().map(|t| t.meta.extent.pages).sum();
+        let largest = bottom_tables.iter().flatten().map(|t| t.meta.extent.pages).max().unwrap_or(0);
+        // A resumed one stays in the shadow mode: ranges an abandoned shadow-mode pass did lack the keys of `S`,
+        // which a merge mode's final drop would lose.
+        let merge = after.is_none()
+            && self.levels.room_for(upper_pages + largest) <= self.extents.free_pages().saturating_sub(keep);
+        let mut cur = Vec::new();
+        cur.try_reserve(256).map_err(|_| CompactError::OutOfMemory)?;
+        let ranges = bottom_tables.len();
+        self.compacting = true;
+        let mut c = Compaction {
+            level: usize::from(upper[0].meta.level),
+            out_level: bottom,
+            inputs: Vec::new(),
+            runs: Vec::new(),
+            version: v,
+            pending: None,
+            cur,
+            out: None,
+            sink: Staging { buf: Vec::new(), first: 0, limit: 0 },
+            sink_extent: 0,
+            outputs: Vec::new(),
+            taken: Vec::new(),
+            min_lsn: 0,
+            max_lsn: 0,
+            remaining: 0,
+            per_output: 0,
+            next: None,
+            gp: 0,
+            gp_pages: 0,
+            gp_seen: false,
+            phase: Phase::Merging,
+            stats: CompactStats::default(),
+            cleanup: Some(Cleanup {
+                upper,
+                bottom: bottom_tables,
+                keys,
+                ends,
+                keep,
+                progress: CleanupProgress { ranges, merge, ..CleanupProgress::default() },
+            }),
+        };
+        if let (Some(after), Some(cl)) = (after, c.cleanup.as_mut()) {
+            // Ranges wholly at or below `after` were done against these tables (their keys of `S` with them).
+            let done = (0..ranges).take_while(|&i| i + 1 < ranges && cl.key(i) <= after).count();
+            cl.progress.range = done;
+            cl.progress.resumed = done;
+            for t in &mut cl.bottom[..done] {
+                *t = None;
+            }
+        }
+        match c.start_range(self) {
+            // Nothing to drop anywhere (the shadow mode).
+            Ok(()) if c.phase == Phase::Ended => {
+                c.abandon(self);
+                Ok(None)
+            }
+            Ok(()) => Ok(Some(c)),
+            Err(e) => {
+                c.abandon(self);
+                Err(e)
+            }
+        }
     }
 }
 
@@ -497,6 +760,136 @@ impl Compaction {
         self.stats
     }
 
+    /// Of a cleanup ([`Engine::begin_cleanup`]): how far it got; `None` for a compaction of a pick.
+    pub fn cleanup(&self) -> Option<CleanupProgress> {
+        self.cleanup.as_ref().map(|c| c.progress)
+    }
+
+    /// Of a cleanup about to be abandoned: the largest key of the last range done or skipped (`None` before any),
+    /// for [`Engine::begin_cleanup`]'s `after` when the next one runs over the same tables above the bottom level.
+    pub fn cleanup_resume(&self) -> Option<Vec<u8>> {
+        let cl = self.cleanup.as_ref()?;
+        let last = cl.progress.range.checked_sub(1)?;
+        // The last range runs to the largest key: a resume does it again.
+        (last < cl.ends.len()).then(|| cl.key(last).to_vec())
+    }
+
+    /// Sets up the cleanup's next range that needs work (skipping those no table above the bottom level overlaps),
+    /// or the final drop once every range is done.
+    fn start_range(&mut self, engine: &Engine) -> Result<(), CompactError> {
+        let Some(mut cl) = self.cleanup.take() else { return Err(CompactError::State) };
+        let r = self.start_range_of(&mut cl, engine);
+        self.cleanup = Some(cl);
+        r
+    }
+
+    fn start_range_of(&mut self, cl: &mut Cleanup, engine: &Engine) -> Result<(), CompactError> {
+        self.inputs.clear();
+        self.runs.clear();
+        self.outputs.clear();
+        self.taken.clear();
+        self.out = None;
+        self.pending = None;
+        self.next = None;
+        self.gp = 0;
+        self.gp_pages = 0;
+        self.gp_seen = false;
+        self.stats = CompactStats::default();
+        self.version = engine.version.clone();
+        self.phase = Phase::Merging;
+        let live = |t: &Rc<OpenTable>| engine.version.tables.iter().any(|x| Rc::ptr_eq(x, t));
+        // A table of `S` or the next bottom table gone (a FLUSHALL removed it): `Stale`. The caller (`step` marks the
+        // compaction failed, or `begin_cleanup` itself) abandons it: it frees the extents this range took (none yet)
+        // and lets the engine go; the ranges done stay, right alone.
+        if !cl.upper.iter().all(live) {
+            return Err(CompactError::Stale);
+        }
+        loop {
+            let i = cl.progress.range;
+            if i >= cl.bottom.len() && !cl.progress.merge {
+                // Every range is done; in the shadow mode nothing is left to commit.
+                self.phase = Phase::Ended;
+                return Ok(());
+            }
+            if i >= cl.bottom.len() {
+                // Every range is done: the final commit removes the tables above the bottom level, writing nothing.
+                self.inputs.try_reserve_exact(cl.upper.len()).map_err(|_| CompactError::OutOfMemory)?;
+                self.inputs.extend(cl.upper.iter().cloned());
+                self.remaining = 0;
+                return Ok(());
+            }
+            let (lo, hi) = cl.bounds(i);
+            let in_range = |t: &&Rc<OpenTable>| {
+                lo.is_none_or(|lo| !t.meta.largest.as_bound().is_below(lo))
+                    && hi.is_none_or(|hi| !t.meta.smallest.as_bound().is_above(hi))
+            };
+            let n = cl.upper.iter().filter(in_range).count();
+            if n == 0 {
+                cl.progress.skipped += 1;
+                cl.progress.range += 1;
+                continue;
+            }
+            let Some(t) = cl.bottom[i].as_ref().filter(|t| live(t)) else { return Err(CompactError::Stale) };
+            self.inputs.try_reserve_exact(1).map_err(|_| CompactError::OutOfMemory)?;
+            self.inputs.push(t.clone());
+            // Runs newest first, as a read sees them: each L0 table alone, a level's tables in key order as one (one
+            // whose cut bounds overlap the previous one's starts its own), the bottom table last. Each run starts at
+            // the first block that may hold a key of the range.
+            self.runs.try_reserve_exact(n + 1).map_err(|_| CompactError::OutOfMemory)?;
+            let mut prev: Option<&Rc<OpenTable>> = None;
+            for u in cl.upper.iter().filter(in_range).chain(core::iter::once(t)) {
+                let joins = prev.is_some_and(|p| {
+                    p.meta.level == u.meta.level
+                        && p.meta.level >= 1
+                        && !Rc::ptr_eq(u, t)
+                        && !overlaps(&p.meta, &u.meta)
+                });
+                if !joins {
+                    let mut run = Run::new(Vec::new());
+                    run.block = lo.map_or(0, |lo| u.index.find(lo));
+                    self.runs.push(run);
+                }
+                let Some(r) = self.runs.last_mut() else { return Err(CompactError::State) };
+                r.tables.try_reserve(1).map_err(|_| CompactError::OutOfMemory)?;
+                r.tables.push(u.clone());
+                prev = Some(u);
+            }
+            for run in &mut self.runs {
+                // A first table with no block from the range: the run starts at its next table.
+                while run.t < run.tables.len() && run.block >= run.tables[run.t].index.handles.len() {
+                    run.t += 1;
+                    run.block = 0;
+                }
+            }
+            let tables = self.runs.iter().flat_map(|r| r.tables.iter());
+            let (entries, per_output, min_lsn, max_lsn) = sizing(engine.levels.target_table_pages, tables);
+            self.remaining = entries;
+            self.per_output = per_output;
+            self.min_lsn = min_lsn;
+            self.max_lsn = max_lsn;
+            return Ok(());
+        }
+    }
+
+    /// In a cleanup, moves every run past the keys outside the current range (module docs, "Cleanup").
+    fn clip(&mut self) {
+        let Some(cl) = &self.cleanup else { return };
+        let (lo, hi) = cl.bounds(cl.progress.range);
+        for run in &mut self.runs {
+            while let Some(k) = run.key() {
+                if lo.is_some_and(|lo| k <= lo) {
+                    run.pos += 1;
+                    continue;
+                }
+                if hi.is_some_and(|hi| k > hi) {
+                    run.pos = run.entries.len();
+                    run.t = run.tables.len();
+                }
+                break;
+            }
+        }
+    }
+
     /// The extents its outputs took so far (allocated, not yet named by the manifest; freed by
     /// [`abandon`](Self::abandon) before the commit, live tables after it).
     pub fn extents(&self) -> &[Extent] {
@@ -518,15 +911,37 @@ impl Compaction {
             Phase::Writing | Phase::TableFlush | Phase::Commit => Ok(CompactStep::Io),
             Phase::Stage => self.stage(engine),
             Phase::Installed => {
-                self.phase = Phase::Done;
                 let outputs = self.outputs.iter().map(|t| t.id()).collect();
-                let done = CompactDone {
+                let mut done = CompactDone {
                     level: self.level,
                     out_level: self.out_level,
                     inputs: self.inputs.len(),
                     outputs,
                     stats: self.stats,
+                    cleanup: None,
                 };
+                if let Some(cl) = &mut self.cleanup {
+                    if !cl.finishing() {
+                        // A range is done: its bottom table's extent comes back once no read holds it, then the
+                        // next range (the engine stays `compacting`).
+                        if let Some(t) = cl.bottom.get_mut(cl.progress.range) {
+                            *t = None;
+                        }
+                        cl.progress.steps += 1;
+                        cl.progress.range += 1;
+                        done.cleanup = Some(cl.progress);
+                        self.inputs.clear();
+                        self.runs.clear();
+                        self.outputs.clear();
+                        self.version = engine.version.clone();
+                        engine.reclaim();
+                        self.start_range(engine)?;
+                        return Ok(CompactStep::Committed(done));
+                    }
+                    cl.progress.dropped = true;
+                    done.cleanup = Some(cl.progress);
+                }
+                self.phase = Phase::Done;
                 // Let go of the inputs (the old version holds them too) so their extents can be reclaimed now.
                 self.inputs.clear();
                 self.runs.clear();
@@ -534,6 +949,19 @@ impl Compaction {
                 self.version = engine.version.clone();
                 engine.reclaim();
                 Ok(CompactStep::Done(done))
+            }
+            Phase::Ended => {
+                self.phase = Phase::Done;
+                engine.compacting = false;
+                let progress = self.cleanup.as_ref().map(|c| c.progress);
+                Ok(CompactStep::Done(CompactDone {
+                    level: self.level,
+                    out_level: self.out_level,
+                    inputs: 0,
+                    outputs: Vec::new(),
+                    stats: CompactStats::default(),
+                    cleanup: progress,
+                }))
             }
             Phase::Done | Phase::Failed => Err(CompactError::State),
         }
@@ -548,6 +976,7 @@ impl Compaction {
             if self.pending.is_some() {
                 return Err(CompactError::State);
             }
+            self.clip();
             if let Some(r) = self.runs.iter().position(Run::needs_read) {
                 let (lba, blocks) = self.runs[r].read(&self.version, engine.levels.read_pages);
                 self.pending = Some(r);
@@ -589,6 +1018,14 @@ impl Compaction {
                     stats.shadowed += 1;
                     *remaining = remaining.saturating_sub(1);
                 }
+            }
+            // A cleanup in the shadow mode keeps only the bottom table's keys no table above holds (the bottom run is
+            // the last one).
+            if self.cleanup.as_ref().is_some_and(|c| !c.progress.merge) && w + 1 < runs.len() {
+                runs[w].pos += 1;
+                *remaining = remaining.saturating_sub(1);
+                n += 1;
+                continue;
             }
             let Some((_, value)) = runs[w].entry(runs[w].pos) else { return Err(CompactError::State) };
             if value == Lookup::Deleted && !version.deeper_may_hold(*out_level, cur) {
@@ -693,12 +1130,15 @@ impl Compaction {
         smallest.key.try_reserve_exact(crate::MAX_BOUND).map_err(|_| CompactError::OutOfMemory)?;
         self.taken.try_reserve(1).map_err(|_| CompactError::OutOfMemory)?;
         self.outputs.try_reserve(1).map_err(|_| CompactError::OutOfMemory)?;
+        // A cleanup's outputs leave its `keep` pages free.
+        let avail = self.cleanup.as_ref().map_or(u64::MAX, |c| engine.extents.free_pages().saturating_sub(c.keep));
         // The target's extent; with the free space in smaller runs, the largest run (the output then ends sooner,
         // its filter sized to match).
-        let (extent, expected) = match engine.extents.alloc(want) {
+        let target = if want <= avail { engine.extents.alloc(want) } else { None };
+        let (extent, expected) = match target {
             Some(e) => (e, full),
             None => {
-                let largest = engine.extents.largest_free();
+                let largest = engine.extents.largest_free().min(avail);
                 if largest < alone(1) {
                     return Err(CompactError::NoSpace { needed: alone(1), free: largest });
                 }
@@ -706,7 +1146,8 @@ impl Compaction {
                 if alone(expected) > largest {
                     expected = 1;
                 }
-                (engine.extents.alloc(largest).ok_or(CompactError::State)?, expected)
+                let e = engine.extents.alloc(largest).ok_or(CompactError::State)?;
+                (e, expected)
             }
         };
         let opts = Options {
@@ -765,7 +1206,8 @@ impl Compaction {
             return Ok(CompactStep::Yield);
         }
         let live = &engine.version;
-        if !self.inputs.iter().all(|i| live.tables.iter().any(|t| Rc::ptr_eq(t, i))) {
+        let is_live = |i: &Rc<OpenTable>| live.tables.iter().any(|t| Rc::ptr_eq(t, i));
+        if !self.inputs.iter().all(is_live) || self.cleanup.as_ref().is_some_and(|c| !c.upper.iter().all(is_live)) {
             return Err(CompactError::Stale);
         }
         let mut edits = Vec::new();
@@ -861,7 +1303,10 @@ impl Compaction {
             }
         }
         self.taken.clear();
-        engine.compacting = false;
+        // A cleanup holds the engine until its final drop.
+        if self.cleanup.as_ref().is_none_or(Cleanup::finishing) {
+            engine.compacting = false;
+        }
         self.phase = Phase::Installed;
     }
 
@@ -881,6 +1326,8 @@ impl Compaction {
     /// the manifest, and the extents stay in use.
     pub fn abandon(mut self, engine: &mut Engine) {
         match self.phase {
+            Phase::Installed if self.cleanup.as_ref().is_some_and(|c| !c.finishing()) => engine.compacting = false,
+            Phase::Ended => engine.compacting = false,
             Phase::Done | Phase::Installed => {}
             Phase::Commit => {
                 engine.manifest.fail();

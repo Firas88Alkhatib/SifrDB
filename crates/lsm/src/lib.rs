@@ -95,7 +95,9 @@ mod sort;
 mod table;
 
 pub use cache::{BlockCache, CacheAllocError, CacheStats};
-pub use compact::{CompactDone, CompactError, CompactStats, CompactStep, Compaction, Pick};
+pub use compact::{
+    CLEANUP_DELETES, CleanupProgress, CompactDone, CompactError, CompactStats, CompactStep, Compaction, Pick,
+};
 pub use edit::{
     Bound, Checkpoint, DecodeError, Edit, Extent, MAX_BOUND, MAX_EDIT, MAX_LEVEL, MIN_TABLE_PAGES, OwnedBound, State,
     StateError, TableEdit, TableMeta, decode, encode, encoded_len,

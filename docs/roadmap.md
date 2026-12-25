@@ -65,9 +65,10 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 - [x] **7.3b-i Store as memtable**: [notes](history.md#73b-i-store-as-memtable) (host logic in `crates/kv`)
 - [x] **7.3b-ii LSM in the kernel**: [notes](history.md#73b-ii-lsm-in-the-kernel)
 - [x] **7.4a Compaction and block cache logic**: [notes](history.md#74a-compaction-and-block-cache-logic) (host, `crates/lsm`)
-- [ ] **7.4b Compaction and block cache in the kernel**: a compaction task per core, the cache on the read path, no
-  more `-ERR disk full` while live data fits. Tests: QEMU tests, the crash loop with compactions, a long overwrite run
-  within the space bound, bench of the durable path (`bench --wal on`).
+- [x] **7.4b-i Compaction and block cache in the kernel**: [notes](history.md#74b-i-compaction-and-block-cache-in-the-kernel)
+- [ ] **7.4b-ii Durable path benchmark**: `bench --wal on` with its own baseline, against Redis with AOF
+  `appendfsync always` in the same VM shape; cache speed-ups guided by the numbers (prefetch while probing, skip
+  `Block::parse` on a hit). Ends M7 (`ci --full`).
 
 ## M8 Completing the string commands
 

@@ -720,7 +720,14 @@ pub(crate) fn log_room(bound: usize) -> Option<LogRoom> {
         let wr = &w.log.writer;
         let need =
             if bound == 0 { 0 } else { (wr.pending_bytes() + RECORD_HEADER_LEN + bound).div_ceil(PAYLOAD) as u64 };
-        LogRoom { need, free: wr.free_sectors(), seq: wr.oldest_seq() + wr.used_sectors(), used: wr.used_sectors() }
+        let free = wr.free_sectors();
+        // Test hook: admission sees at most this many free sectors.
+        #[cfg(test)]
+        let free = match FREE_LIMIT[get_cpu_id()].load(Ordering::Relaxed) {
+            0 => free,
+            limit => free.min(limit),
+        };
+        LogRoom { need, free, seq: wr.oldest_seq() + wr.used_sectors(), used: wr.used_sectors() }
     })
 }
 
@@ -769,6 +776,28 @@ pub(crate) static FAIL_NEXT: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(f
 /// `crates/wal`).
 #[cfg(test)]
 pub(crate) static FULL: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Test hook: this core's range is at most this many blocks (0: its whole share), so a format lays out a small table
+/// area that a test can fill and compact many times over. Set before the format (`Session`), kept until the end.
+#[cfg(test)]
+pub(crate) static RANGE_LIMIT: [core::sync::atomic::AtomicU64; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
+/// Test hook: `log_room` (write admission) sees at most this many free sectors (0: the real count), so a test can
+/// bring a core's log near full without writing it.
+#[cfg(test)]
+pub(crate) static FREE_LIMIT: [core::sync::atomic::AtomicU64; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
+
+/// The blocks of this core's range the log and the engine use: the disk's share (tests: at most `RANGE_LIMIT`).
+fn range_blocks(d: &Disk) -> u64 {
+    #[cfg(test)]
+    {
+        let limit = RANGE_LIMIT[get_cpu_id()].load(Ordering::Relaxed);
+        if limit != 0 {
+            return d.blocks().min(limit);
+        }
+    }
+    d.blocks()
+}
 
 impl CoreWal {
     fn ready_to_seal(&self) -> bool {
@@ -847,7 +876,7 @@ async fn write_batch(sb: Superblock, per_sector: u64, job: Job, flight: &mut [Op
         return Err(IoError::Broken);
     }
     let disk = disk().ok_or(IoError::NoQueue)?;
-    if disk.blocks() != sb.range_blocks || disk.block_size() != sb.block_size {
+    if range_blocks(&disk) != sb.range_blocks || disk.block_size() != sb.block_size {
         // Storage was set up again with another layout: this log's blocks are not where they were.
         return Err(IoError::NoQueue);
     }
@@ -1037,7 +1066,7 @@ fn geometry(d: &Disk) -> Geometry {
         core: get_cpu_id() as u32,
         cores: cpu_count() as u32,
         block_size: d.block_size(),
-        range_blocks: d.blocks(),
+        range_blocks: range_blocks(d),
     }
 }
 

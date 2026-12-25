@@ -25,15 +25,20 @@
 //! flushes free log space, so a log wraps instead of filling (`-ERR WAL full` or `-ERR disk full` fails the check).
 //! Each write kill is either at a random time or anchored on a flush (`FLUSH_KILL_ODDS`): once the writers' time is up
 //! the loop waits for the next `FLUSH_BEGINS` line and kills within the last flush's duration after it, so the kill
-//! tends to land inside that flush or its manifest commit (counted from the killed boot's lines: `kill_in_flush`). A disk whose busiest log passed `ROTATE_AT` sectors (two laps of a
+//! tends to land inside that flush or its manifest commit (counted from the killed boot's lines: `kill_in_flush`).
+//! Half the anchored kills wait for a compaction's `COMPACTION_BEGINS` line instead (`COMPACTION_KILL_ODDS`) and kill
+//! within the last compaction's duration (`kill_in_compaction` counts those inside one and inside its commit). With
+//! the default 1 MiB memtable every written-to boot must begin a compaction: the writers go on past their time until
+//! one began (at most `COMPACTION_WAIT`). A disk whose busiest log passed
+//! `ROTATE_AT` sectors (two laps of a
 //! core's log: the wraps were exercised) is replaced by a fresh one after its verification: its first boot is killed
 //! mid-format (`format_kill`), and the writers start from an empty model. Format kills also run when the schedule
 //! kills the very first boot (always, in runs of `LONG_RUN` iterations or more).
 //!
 //! The write timer of step 3 starts once every writer has had a reply (so a slow first big value under TCG is not a
 //! writer without acknowledgements). Runs of `LONG_RUN` iterations or more must also show at least one kill in
-//! recovery (the last iteration retries kills until one lands there), one finished format, and unanswered commands
-//! at every write kill.
+//! recovery (the last iteration retries kills until one lands there), one finished format, unanswered commands at
+//! every write kill, and kills inside a flush, inside a compaction and inside a compaction's commit.
 //!
 //! # The oracle
 //!
@@ -156,6 +161,19 @@ const FLUSHED: &str = ": flushed ";
 const FLUSH_BEGINS: &str = " begins";
 const FLUSH_COMMITS: &str = " commits";
 const FLUSH_OF: &str = ": flush of table ";
+/// What the kernel prints when a compaction begins (`kernel/src/kv/lsm.rs`, `compact_one`: `kv: CPU <c>: compaction
+/// of L<a> into L<b> begins (...)`), when its commit begins (merged: the last output pages, the device flush and the
+/// manifest write follow: `... commits`), when it committed (`kv: CPU <c>: compacted L<a> into L<b>: ... in <t> us;
+/// table area ...`) and when it was given up (`... abandoned (<why>)`).
+const COMPACTION_OF: &str = ": compaction of L";
+const COMPACTION_BEGINS: &str = " begins (";
+const COMPACTION_COMMITS: &str = " commits";
+const COMPACTION_ABANDONED: &str = " abandoned (";
+const COMPACTED: &str = ": compacted L";
+/// How long the writers go on past their time for a compaction to begin (with the default memtable).
+const COMPACTION_WAIT: Duration = Duration::from_secs(30);
+/// Odds that an anchored write kill is anchored on a compaction rather than a flush.
+const COMPACTION_KILL_ODDS: (u64, u64) = (1, 2);
 /// Where a failing run keeps the serial output of its boots.
 const KEPT_LOGS: &str = "e2e-crash";
 
@@ -167,11 +185,14 @@ pub struct CrashOptions {
     pub seed: Option<u64>,
     /// The guests' memtable size in MiB (also the restart check's).
     pub memtable: u32,
+    /// The guests' block cache per core in MiB (`--cache`; also the restart check's and the overwrite run's; `None`:
+    /// the kernel's default).
+    pub cache: Option<u32>,
 }
 
 impl Default for CrashOptions {
     fn default() -> Self {
-        CrashOptions { iterations: DEFAULT_ITERATIONS, seed: None, memtable: E2E_MEMTABLE_MIB }
+        CrashOptions { iterations: DEFAULT_ITERATIONS, seed: None, memtable: E2E_MEMTABLE_MIB, cache: None }
     }
 }
 
@@ -211,6 +232,14 @@ pub struct CrashNumbers {
     /// those of them in its commit (`FLUSH_COMMITS` printed too). The boot after each verifies every key.
     pub in_flush_kills: usize,
     pub in_commit_kills: usize,
+    /// Compactions the written-to boots began and committed, write kills anchored on a compaction, those that landed
+    /// inside one (a core had printed `COMPACTION_BEGINS` and neither `COMPACTED` nor `COMPACTION_ABANDONED` after
+    /// it), and those of them in its commit (`COMPACTION_COMMITS` printed too).
+    pub compactions_begun: usize,
+    pub compactions: usize,
+    pub compaction_kills: usize,
+    pub in_compaction_kills: usize,
+    pub in_compaction_commit_kills: usize,
     /// Boots where a core replayed log records on top of recovered tables (manifest + log tail), and boots where a
     /// core skipped records of its checkpoint's batch that its tables already hold (the LSN skip of a freeze without
     /// a seal).
@@ -226,7 +255,9 @@ pub fn summary(n: &CrashNumbers) -> String {
          records; {} fresh disks) in {:.1} s ({:.1} s each); {} commands acknowledged of {} sent; {} unanswered at \
          the kills, {} of them applied; {} keys verified each time; {} cores replayed records; busiest log reached \
          sector {} ({LOG_SECTORS} per lap); {} flushes, {} kills anchored on one, {} kills inside a flush ({} in its \
-         commit), up to {} tables recovered; {} boots replayed a log over tables, {} skipped records already in tables",
+         commit), up to {} tables recovered; {} compactions begun, {} committed, {} kills anchored on one, {} kills \
+         inside a compaction ({} in its commit); {} boots replayed a log over tables, {} skipped records already in \
+         tables",
         n.seed,
         n.iterations,
         n.boot_kills,
@@ -248,6 +279,11 @@ pub fn summary(n: &CrashNumbers) -> String {
         n.in_flush_kills,
         n.in_commit_kills,
         n.max_tables,
+        n.compactions_begun,
+        n.compactions,
+        n.compaction_kills,
+        n.in_compaction_kills,
+        n.in_compaction_commit_kills,
         n.table_replays,
         n.skip_replays
     )
@@ -276,6 +312,7 @@ pub fn run(image: &Path, boot_timeout: Duration, opts: CrashOptions, log: &Tagge
         steps: schedule(seed, opts.iterations),
         disk: PersistentImage::create()?,
         memtable: opts.memtable,
+        cache: opts.cache,
         image_boots: 0,
         writers: (0..WRITERS).map(Writer::new).collect(),
         window: DEFAULT_WINDOW,
@@ -931,23 +968,71 @@ fn kill_in_flush(output: &[u8]) -> Option<bool> {
     state.into_iter().flatten().reduce(|a, b| a || b)
 }
 
+/// Whether a kill that ended `output` landed inside a compaction: some core's last `COMPACTION_BEGINS` line has no
+/// `COMPACTED` or `COMPACTION_ABANDONED` line of that core after it; `Some(true)` if its `COMPACTION_COMMITS` line
+/// came too (the kill was in the commit).
+fn kill_in_compaction(output: &[u8]) -> Option<bool> {
+    let text = String::from_utf8_lossy(output);
+    let mut state: Vec<Option<bool>> = vec![None; qemu::VM_SMP as usize];
+    for line in text.lines() {
+        let Some(cpu) = line.split("kv: CPU ").nth(1).and_then(|r| r.split(':').next()?.parse::<usize>().ok()) else {
+            continue;
+        };
+        let Some(s) = state.get_mut(cpu) else { continue };
+        if line.contains(COMPACTION_OF) && line.contains(COMPACTION_BEGINS) {
+            *s = Some(false);
+        } else if line.contains(COMPACTION_OF) && line.ends_with(COMPACTION_COMMITS) {
+            *s = Some(true);
+        } else if line.contains(COMPACTED) || (line.contains(COMPACTION_OF) && line.contains(COMPACTION_ABANDONED)) {
+            *s = None;
+        }
+    }
+    state.into_iter().flatten().reduce(|a, b| a || b)
+}
+
+/// How many compactions `output` shows begun and committed.
+fn compaction_counts(output: &[u8]) -> (usize, usize) {
+    let text = String::from_utf8_lossy(output);
+    let begun = text.lines().filter(|l| l.contains(COMPACTION_OF) && l.contains(COMPACTION_BEGINS)).count();
+    (begun, text.lines().filter(|l| l.contains(COMPACTED)).count())
+}
+
+/// The duration a `COMPACTED` line reports (`... in <t> us; table area ...`).
+fn compaction_micros(line: &str) -> Option<u64> {
+    line.split("; table area").next()?.rsplit(" in ").next()?.strip_suffix(" us")?.trim().parse().ok()
+}
+
+/// What an anchored kill waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KillAnchor {
+    Flush,
+    Compaction,
+}
+
 /// The duration a `FLUSHED` line reports (`... in <t> us`).
 fn flush_micros(line: &str) -> Option<u64> {
     line.rsplit(" in ").next()?.strip_suffix(" us")?.trim().parse().ok()
 }
 
-/// Waits (at most `FLUSH_WAIT`) for the next `FLUSH_BEGINS` line of `service`, then for a random part of the last
-/// finished flush's duration (1 ms before any), so the kill that follows tends to land inside that flush or its
-/// manifest commit. Whether a flush began.
-fn flush_anchor(service: &Service, rng: &mut Rng) -> bool {
-    let begins = |text: &str| text.lines().filter(|l| l.contains(FLUSH_OF) && l.ends_with(FLUSH_BEGINS)).count();
-    let before = begins(&String::from_utf8_lossy(&service.output()));
+/// Waits (at most `FLUSH_WAIT`) for the next line of `service` that begins a flush (`FLUSH_BEGINS`) or a compaction
+/// (`COMPACTION_BEGINS`), by `anchor`, then for a random part of the last finished one's duration (1 ms before any),
+/// so the kill that follows tends to land inside it or its manifest commit. Whether one began.
+fn kill_anchor(service: &Service, rng: &mut Rng, anchor: KillAnchor) -> bool {
+    let begins = |l: &str| match anchor {
+        KillAnchor::Flush => l.contains(FLUSH_OF) && l.ends_with(FLUSH_BEGINS),
+        KillAnchor::Compaction => l.contains(COMPACTION_OF) && l.contains(COMPACTION_BEGINS),
+    };
+    let took = |l: &str| match anchor {
+        KillAnchor::Flush => l.contains(FLUSHED).then(|| flush_micros(l)).flatten(),
+        KillAnchor::Compaction => l.contains(COMPACTED).then(|| compaction_micros(l)).flatten(),
+    };
+    let before = String::from_utf8_lossy(&service.output()).lines().filter(|l| begins(l)).count();
     let deadline = Instant::now() + FLUSH_WAIT;
     while Instant::now() < deadline {
         let out = service.output();
         let text = String::from_utf8_lossy(&out);
-        if begins(&text) > before {
-            let took = text.lines().rev().filter(|l| l.contains(FLUSHED)).find_map(flush_micros).unwrap_or(1000);
+        if text.lines().filter(|l| begins(l)).count() > before {
+            let took = text.lines().rev().find_map(took).unwrap_or(1000);
             thread::sleep(Duration::from_micros(rng.below(took + 1)));
             return true;
         }
@@ -1067,8 +1152,9 @@ struct Loop<'a> {
     seed: u64,
     steps: Vec<Step>,
     disk: PersistentImage,
-    /// The guests' memtable size in MiB.
+    /// The guests' memtable size in MiB, and block cache in MiB.
     memtable: u32,
+    cache: Option<u32>,
     /// Boots on `disk` so far (killed ones included).
     image_boots: usize,
     writers: Vec<Writer>,
@@ -1087,7 +1173,12 @@ struct Loop<'a> {
 
 impl Loop<'_> {
     fn options(&self) -> QemuOptions {
-        QemuOptions { disk: self.disk.disk(), memtable: Some(self.memtable), ..QemuOptions::default() }
+        QemuOptions {
+            disk: self.disk.disk(),
+            memtable: Some(self.memtable),
+            cache: self.cache,
+            ..QemuOptions::default()
+        }
     }
 
     fn long(&self) -> bool {
@@ -1159,6 +1250,15 @@ impl Loop<'_> {
             }
             if n.in_flush_kills == 0 {
                 return Err("no write kill landed inside a flush".into());
+            }
+            if n.compaction_kills == 0 {
+                return Err("no write kill was anchored on a compaction".into());
+            }
+            if n.in_compaction_kills == 0 {
+                return Err("no write kill landed inside a compaction".into());
+            }
+            if n.in_compaction_commit_kills == 0 {
+                return Err("no write kill landed inside a compaction's commit".into());
             }
             if n.skip_replays == 0 {
                 return Err("no boot skipped log records already in tables (a checkpoint inside a batch)".into());
@@ -1337,6 +1437,7 @@ impl Loop<'_> {
         let flags = Flags::default();
         let seed = self.seed;
         let iteration = self.iteration as u64;
+        let must_compact = self.memtable <= E2E_MEMTABLE_MIB;
         let (output, results, wrote, anchored) = thread::scope(|s| {
             let flags = &flags;
             let handles: Vec<_> = self
@@ -1363,10 +1464,25 @@ impl Loop<'_> {
             {
                 thread::sleep(Duration::from_millis(2));
             }
-            let mut rng = Rng::derive(seed, iteration, 3000);
-            let anchored = rng.chance(FLUSH_KILL_ODDS.0, FLUSH_KILL_ODDS.1)
+            // Every iteration compacts: the writers go on until a compaction began.
+            let deadline = Instant::now() + COMPACTION_WAIT;
+            while must_compact
+                && flags.answered.load(Ordering::Acquire) == WRITERS
                 && !flags.stop.load(Ordering::Acquire)
-                && flush_anchor(&service, &mut rng);
+                && Instant::now() < deadline
+                && compaction_counts(&service.output()).0 == 0
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let mut rng = Rng::derive(seed, iteration, 3000);
+            let anchor = if rng.chance(COMPACTION_KILL_ODDS.0, COMPACTION_KILL_ODDS.1) {
+                KillAnchor::Compaction
+            } else {
+                KillAnchor::Flush
+            };
+            let anchored = (rng.chance(FLUSH_KILL_ODDS.0, FLUSH_KILL_ODDS.1) && !flags.stop.load(Ordering::Acquire))
+                .then(|| kill_anchor(&service, &mut rng, anchor).then_some(anchor))
+                .flatten();
             let wrote = start.elapsed();
             flags.crashed.store(true, Ordering::Release);
             let output = service.crash();
@@ -1381,10 +1497,17 @@ impl Loop<'_> {
             (output, results, wrote, anchored)
         });
         self.numbers.flushes += count(&output, FLUSHED);
-        self.numbers.flush_kills += usize::from(anchored);
+        self.numbers.flush_kills += usize::from(anchored == Some(KillAnchor::Flush));
+        self.numbers.compaction_kills += usize::from(anchored == Some(KillAnchor::Compaction));
         let in_flush = kill_in_flush(&output);
         self.numbers.in_flush_kills += usize::from(in_flush.is_some());
         self.numbers.in_commit_kills += usize::from(in_flush == Some(true));
+        let in_compaction = kill_in_compaction(&output);
+        self.numbers.in_compaction_kills += usize::from(in_compaction.is_some());
+        self.numbers.in_compaction_commit_kills += usize::from(in_compaction == Some(true));
+        let (begun, compacted) = compaction_counts(&output);
+        self.numbers.compactions_begun += begun;
+        self.numbers.compactions += compacted;
         self.kept.current = Some(output.clone());
         let failures: Vec<&str> = results.iter().filter_map(|r| r.failure.as_deref()).collect();
         if !failures.is_empty() {
@@ -1403,13 +1526,30 @@ impl Loop<'_> {
         self.numbers.sent += sent;
         self.numbers.acked += acked;
         self.log.line(&format!(
-            "e2e: iteration {}: wrote {} ms: {acked} commands acknowledged, {} unanswered at the kill{}; {} flushes",
+            "e2e: iteration {}: wrote {} ms: {acked} commands acknowledged, {} unanswered at the kill{}{}; {} \
+             flushes, {begun} compactions begun, {compacted} committed",
             self.iteration,
             wrote.as_millis(),
             sent - acked,
-            if anchored { " (anchored on a flush)" } else { "" },
+            match anchored {
+                Some(KillAnchor::Flush) => " (anchored on a flush)",
+                Some(KillAnchor::Compaction) => " (anchored on a compaction)",
+                None => "",
+            },
+            match in_compaction {
+                Some(true) => ", inside a compaction's commit",
+                Some(false) => ", inside a compaction",
+                None => "",
+            },
             count(&output, FLUSHED)
         ));
+        if begun == 0 && self.memtable <= E2E_MEMTABLE_MIB {
+            return Err(format!(
+                "iteration {}: no compaction began (memtable {} MiB: every iteration should compact)",
+                self.iteration, self.memtable
+            )
+            .into());
+        }
         self.kept.previous = output;
         self.kept.current = None;
         Ok(())
@@ -1709,6 +1849,23 @@ mod tests {
         assert_eq!(kill_in_flush(format!("{begins}{done}{out}").as_bytes()), None);
         let other = "[INFO] kv: CPU 1: flush of table 9 begins\n";
         assert_eq!(kill_in_flush(format!("{other}{begins}{commits}{done}").as_bytes()), Some(false));
+        let cb = "[INFO] kv: CPU 1: compaction of L0 into L1 begins (4 tables, 120 pages)\n";
+        let cc = "[INFO] kv: CPU 1: compaction of L0 into L1 commits\n";
+        let cd = "[INFO] kv: CPU 1: compacted L0 into L1: 4 tables (480 KiB) into 1 tables (300 KiB), 10 older copies \
+                  and 2 tombstones dropped, in 4321 us; table area 900/6400 pages, levels 700 pages, L0 1 tables\n";
+        let ca = "[INFO] kv: CPU 1: compaction of L0 into L1 abandoned (stale)\n";
+        assert_eq!(kill_in_compaction(out.as_bytes()), None);
+        assert_eq!(kill_in_compaction(format!("{begins}{commits}").as_bytes()), None);
+        assert_eq!(kill_in_compaction(cb.as_bytes()), Some(false));
+        assert_eq!(kill_in_compaction(format!("{cb}{cc}").as_bytes()), Some(true));
+        assert_eq!(kill_in_compaction(format!("{cb}{cc}{cd}").as_bytes()), None);
+        assert_eq!(kill_in_compaction(format!("{cb}{ca}").as_bytes()), None);
+        assert_eq!(kill_in_compaction(format!("{cb}{cc}{cd}{cb}").as_bytes()), Some(false));
+        // A compaction's lines are not a flush's, and the other way round.
+        assert_eq!(kill_in_flush(format!("{cb}{cc}").as_bytes()), None);
+        assert_eq!(compaction_counts(format!("{cb}{cc}{cd}{cb}{ca}").as_bytes()), (2, 1));
+        assert_eq!(compaction_micros(cd.trim_end()), Some(4321));
+        assert_eq!(compaction_micros("kv: CPU 1: compacted L0 into L1"), None);
         let flushed = out.lines().find(|l| l.contains(FLUSHED)).unwrap();
         assert_eq!(flush_micros(flushed), Some(3954));
         assert_eq!(flush_micros("kv: CPU 1: flushed 1 entries"), None);
@@ -1722,6 +1879,17 @@ mod tests {
         let lsm = read("kernel/src/kv/lsm.rs");
         assert!(lsm.contains(&format!("\"kv: CPU {{}}{FLUSH_OF}{{}}{FLUSH_BEGINS}\"")));
         assert!(lsm.contains(&format!("\"kv: CPU {{}}{FLUSH_OF}{{}}{FLUSH_COMMITS}\"")));
+        assert!(lsm.contains(&format!(
+            "\"kv: CPU {{}}{COMPACTION_OF}{{level}} into L{{out_level}}{COMPACTION_BEGINS}{{inputs}} tables"
+        )));
+        assert!(
+            lsm.contains(&format!("\"kv: CPU {{}}{COMPACTION_OF}{{level}} into L{{out_level}}{COMPACTION_COMMITS}\""))
+        );
+        assert!(lsm.contains(&format!(
+            "\"kv: CPU {{}}{COMPACTION_OF}{{level}} into L{{out_level}}{COMPACTION_ABANDONED}{{why}})\""
+        )));
+        assert!(lsm.contains(&format!("\"kv: CPU {{}}{COMPACTED}{{level}} into L{{out_level}}: {{}} tables")));
+        assert!(lsm.contains("dropped, in {} us; table area {used}/{total} pages, levels {levels} pages, L0 {l0} \\"));
         assert!(
             lsm.contains("\"kv: CPU {}: flushed {entries} entries ({} KiB) into table {:?} ({table} pages) in {} us\"")
         );

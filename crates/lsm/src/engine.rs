@@ -167,6 +167,12 @@ impl Engine {
         LevelSizes::of(&self.levels, &self.version)
     }
 
+    /// Pages the compaction headroom keeps free when a flush adds a table of `flush_pages` pages (0 with the headroom
+    /// off; `levels` module docs, "Headroom"): what a flush may not take.
+    pub fn headroom(&self, flush_pages: u64) -> u64 {
+        crate::levels::reserve(&self.levels, &self.version, self.cfg.layout.table_pages(), flush_pages)
+    }
+
     /// The block cache reads may use.
     pub fn cache(&self) -> &BlockCache {
         &self.cache

@@ -14,8 +14,10 @@
 //!    (`crate::redis`: every command and its errors, pipelining across cores, large values, protocol errors, figures).
 //!
 //! Alongside, on the release image: the restart check (`crate::e2e_restart`: writes, SIGKILL, reboot on the same
-//! disk, every acknowledged write read back) and the crash loop (`crate::e2e_crash`: SIGKILL while clients write, a
-//! few times over, boots killed too; nothing acknowledged may be lost). Every boot runs with the write-ahead log on
+//! disk, every acknowledged write read back), the crash loop (`crate::e2e_crash`: SIGKILL while clients write, a
+//! few times over, boots killed too; nothing acknowledged may be lost) and the overwrite run (`crate::e2e_overwrite`:
+//! a key set of 40 % of the table areas overwritten until each was flushed three times over, never a full disk, the
+//! levels within a space bound). Every boot runs with the write-ahead log on
 //! (the kernel's default).
 //!
 //! A connection the server could not take (all sockets busy: slirp accepts on the host, then the guest resets it) is
@@ -35,7 +37,7 @@ use std::{
 };
 
 use crate::{
-    BuildOptions, Profile, Result, e2e_crash, e2e_restart, image,
+    BuildOptions, Profile, Result, e2e_crash, e2e_overwrite, e2e_restart, image,
     output::Log,
     qemu::{self, QemuOptions, Service, Wait},
     redis::{self, RedisNumbers},
@@ -125,12 +127,13 @@ pub fn run(boot_timeout: Duration, crash: e2e_crash::CrashOptions, log: &Log) ->
 
 /// The restart check's outcome, as its thread hands it back.
 type RestartResult = std::result::Result<e2e_restart::RestartNumbers, String>;
-/// What `run_images`' threads hand back: each image's run, the restart check's, the crash loop's failure.
-type Outcomes = (Vec<(Profile, Result<Numbers>)>, Option<RestartResult>, Option<String>);
+/// What `run_images`' threads hand back: each image's run, the restart check's, the crash loop's and the overwrite
+/// run's failures.
+type Outcomes = (Vec<(Profile, Result<Numbers>)>, Option<RestartResult>, Option<String>, Option<String>);
 
 /// `run_image` for every image at once (each its own VM and host port), and alongside them the restart check
-/// (`e2e_restart`) and the crash loop (`e2e_crash`, with `crash`) on the release image; the numbers in the order
-/// given, or every failure.
+/// (`e2e_restart`), the crash loop (`e2e_crash`, with `crash`) and the overwrite run (`e2e_overwrite`) on the release
+/// image; the numbers in the order given, or every failure.
 pub fn run_images(
     images: &[(Profile, PathBuf)],
     boot_timeout: Duration,
@@ -139,7 +142,17 @@ pub fn run_images(
 ) -> Result<Vec<(Profile, Numbers)>> {
     redis::redis_cli_available()?;
     let release = images.iter().find(|(p, _)| *p == Profile::Release).map(|(_, image)| image);
-    let (results, restart, crashed): Outcomes = thread::scope(|s| {
+    let (results, restart, crashed, overwrote): Outcomes = thread::scope(|s| {
+        let overwrote = release.map(|image| {
+            let log = Tagged::new(log, "overwrite");
+            s.spawn(move || match e2e_overwrite::run(image, boot_timeout, crash.cache, &log) {
+                Ok(n) => {
+                    log.line(&format!("e2e: ok: {}", e2e_overwrite::summary(&n)));
+                    None
+                }
+                Err(e) => Some(e.to_string()),
+            })
+        });
         let crashed = release.map(|image| {
             let log = Tagged::new(log, "crash");
             s.spawn(move || match e2e_crash::run(image, boot_timeout, crash, &log) {
@@ -153,7 +166,8 @@ pub fn run_images(
         let restart = release.map(|image| {
             let log = Tagged::new(log, "restart");
             s.spawn(move || {
-                let n = e2e_restart::run(image, boot_timeout, crash.memtable, &log).map_err(|e| e.to_string())?;
+                let n = e2e_restart::run(image, boot_timeout, crash.memtable, crash.cache, &log)
+                    .map_err(|e| e.to_string())?;
                 log.line(&format!(
                     "e2e: ok: {} keys read back after SIGKILL and reboot; {} records replayed on {} cores, {} tables; \
                      reboot to marker {:.1} s",
@@ -182,7 +196,9 @@ pub fn run_images(
             .collect();
         let restart = restart.map(|r| r.join().unwrap_or_else(|_| Err("the restart check panicked".to_owned())));
         let crashed = crashed.and_then(|c| c.join().unwrap_or_else(|_| Some("the crash loop panicked".to_owned())));
-        (results, restart, crashed)
+        let overwrote =
+            overwrote.and_then(|o| o.join().unwrap_or_else(|_| Some("the overwrite run panicked".to_owned())));
+        (results, restart, crashed, overwrote)
     });
     let mut failures: Vec<String> = results
         .iter()
@@ -192,6 +208,7 @@ pub fn run_images(
         failures.push(e);
     }
     failures.extend(crashed);
+    failures.extend(overwrote);
     if !failures.is_empty() {
         return Err(failures.join("; ").into());
     }

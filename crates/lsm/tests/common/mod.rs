@@ -317,6 +317,14 @@ pub struct Counts {
     pub no_room: u64,
     /// Compactions that took a cheaper pick than the picker's (it did not fit).
     pub fallbacks: u64,
+    /// Parts a split flush ended (no free run held its table whole).
+    pub cuts: u64,
+    /// Cleanups begun, their committed range steps, and those that ended with the final drop.
+    pub cleanups: u64,
+    pub cleanup_steps: u64,
+    pub cleanups_done: u64,
+    /// Flushes let into the headroom ([`Opts::headroom_flush`]).
+    pub headroom_flushes: u64,
 }
 
 /// How a test database runs its engine.
@@ -336,6 +344,9 @@ pub struct Opts {
     /// With `compact`: no compaction after each flush; the caller advances one ([`Db::step_running`]) between
     /// other ops, and flushes stall at `l0_stop` until compactions caught up.
     pub interleave: bool,
+    /// With [`allow_full`](Self::allow_full): a flush no compaction or cleanup makes room for may go into the
+    /// headroom while half of it stays free (the kernel's rule while full), before the flush is refused.
+    pub headroom_flush: bool,
 }
 
 impl Opts {
@@ -373,6 +384,8 @@ pub enum Progress {
     Done(CompactDone),
     /// A removal took one of its inputs: abandon it.
     Stale,
+    /// An output found no room (a cleanup run by [`Db::cleanup`] with [`Opts::allow_full`]): abandon it.
+    NoSpace,
 }
 
 /// A read of the tables left open across ops ([`Db::open_get`]).
@@ -404,6 +417,14 @@ pub struct Db {
     pub full: bool,
     /// The compaction running across ops ([`Opts::interleave`]).
     pub running: Option<Compaction>,
+    /// [`Db::drive`] returns [`Progress::NoSpace`] instead of panicking.
+    no_space_ok: bool,
+    /// Pages of the largest flush so far (a cleanup leaves them free, as the kernel's leaves a flush's room).
+    pub flush_pages: u64,
+    /// The next flush may go into the headroom ([`Opts::headroom_flush`]).
+    headroom_once: bool,
+    /// The free pages cleanups leave (`None`: [`flush_pages`](Self::flush_pages)).
+    pub cleanup_keep: Option<u64>,
     /// Reads left open across ops.
     pub gets: Vec<OpenGet>,
 }
@@ -478,6 +499,10 @@ impl Db {
             opts: Opts::default(),
             full: false,
             running: None,
+            no_space_ok: false,
+            flush_pages: 0,
+            headroom_once: false,
+            cleanup_keep: None,
             gets: Vec::new(),
         }
     }
@@ -521,6 +546,10 @@ impl Db {
             opts: Opts::default(),
             full: false,
             running: None,
+            no_space_ok: false,
+            flush_pages: 0,
+            headroom_once: false,
+            cleanup_keep: None,
             gets: Vec::new(),
         })
     }
@@ -633,6 +662,7 @@ impl Db {
             max_lsn: checkpoint.lsn,
             checkpoint,
         };
+        self.flush_pages = self.flush_pages.max((plan.key_bytes + plan.value_bytes) / PAGE as u64 * 9 / 8 + 8);
         let r = self.flush_entries(plan, &entries);
         if r.is_err() {
             // Not flushed: the frozen memtable is still the data (a crash follows in these tests).
@@ -647,8 +677,25 @@ impl Db {
         plan: FlushPlan,
         entries: &[(&Vec<u8>, &Option<Vec<u8>>)],
     ) -> Result<FlushDone, Dead> {
+        // The stall the kernel applies at `l0_stop`: no flush begins until compactions caught up (before the flush,
+        // as the kernel does, so L0 never passes the stop; a stall checked after the flush let a power cut in its
+        // compaction leave `l0_stop + 1` tables and the next op see them).
+        if self.opts.compact
+            && self.opts.interleave
+            && self.engine.version().level(0).len() >= self.engine.level_config().l0_stop
+        {
+            self.finish_running()?;
+            self.compact_all()?;
+        }
         loop {
-            let mut f = match self.engine.begin_flush(plan) {
+            let lc = *self.engine.level_config();
+            if std::mem::take(&mut self.headroom_once) {
+                self.engine.set_level_config(LevelConfig { headroom: false, ..lc });
+                self.counts.headroom_flushes += 1;
+            }
+            let begun = self.engine.begin_flush(plan);
+            self.engine.set_level_config(lc);
+            let mut f = match begun {
                 Ok(f) => f,
                 Err(FlushError::NoSpace { .. }) => {
                     self.make_room()?;
@@ -662,12 +709,6 @@ impl Db {
                     self.counts.flushes += 1;
                     self.counts.tables += u64::from(done.table.is_some());
                     if self.opts.compact && !self.opts.interleave {
-                        self.compact_all()?;
-                    } else if self.opts.compact
-                        && self.engine.version().level(0).len() >= self.engine.level_config().l0_stop
-                    {
-                        // The stall the kernel applies at `l0_stop`: compactions catch up before the next flush.
-                        self.finish_running()?;
                         self.compact_all()?;
                     }
                     return Ok(done);
@@ -692,7 +733,23 @@ impl Db {
             self.counts.forced += 1;
             return Ok(());
         }
+        // The fallback the kernel takes: a cleanup, one bottom table at a time (when deletes make it worth it).
+        if self.opts.compact && self.engine.cleanup_worth(0) && self.cleanup()?.is_some() {
+            self.counts.forced += 1;
+            return Ok(());
+        }
         if self.opts.allow_full {
+            let lc = self.engine.level_config();
+            let reserve = self.engine.headroom(self.flush_pages);
+            let free = self.engine.extents().free_pages();
+            if self.opts.headroom_flush
+                && lc.headroom
+                && reserve > 0
+                && free.saturating_sub(self.flush_pages) >= reserve / 2
+            {
+                self.headroom_once = true;
+                return Ok(());
+            }
             self.full = true;
             return Err(Dead);
         }
@@ -705,22 +762,39 @@ impl Db {
         'build: loop {
             for (k, v) in entries {
                 let value = v.as_deref().map_or(Lookup::Deleted, Lookup::Value);
-                match f.add(k, value) {
-                    Ok(()) => {}
-                    Err(FlushError::Outgrown) => {
-                        if !self.restart(f) {
-                            return Ok(None);
+                loop {
+                    let added = match f.add(k, value) {
+                        Ok(()) => true,
+                        Err(FlushError::Outgrown) => {
+                            if !self.restart(f) {
+                                return Ok(None);
+                            }
+                            continue 'build;
                         }
-                        continue 'build;
+                        // A split flush ended a part: write it (the next part starts), then add the entry again.
+                        Err(FlushError::Pending) => {
+                            self.counts.cuts += 1;
+                            false
+                        }
+                        // A split part's run cannot hold the entry: room first.
+                        Err(FlushError::NoSpace { .. }) => return Ok(None),
+                        Err(e) => panic!("add: {e:?}"),
+                    };
+                    while let Some(io) = f.io(&self.engine) {
+                        match io {
+                            Io::Write { lba, bytes } => self.disk.write(lba, bytes)?,
+                            Io::Flush => unreachable!("a flush while building"),
+                        }
+                        match f.io_done(&mut self.engine) {
+                            Ok(None) => {}
+                            // No run for a split flush's next part.
+                            Err(FlushError::NoSpace { .. }) => return Ok(None),
+                            r => panic!("io_done while building: {r:?}"),
+                        }
                     }
-                    Err(e) => panic!("add: {e:?}"),
-                }
-                while let Some(io) = f.io(&self.engine) {
-                    match io {
-                        Io::Write { lba, bytes } => self.disk.write(lba, bytes)?,
-                        Io::Flush => unreachable!("a flush while building"),
+                    if added {
+                        break;
                     }
-                    assert_eq!(f.io_done(&mut self.engine).unwrap(), None);
                 }
             }
             match f.finish(&mut self.engine) {
@@ -730,6 +804,9 @@ impl Db {
                         return Ok(None);
                     }
                 }
+                // An empty flush stages its commit in `finish`: a compaction's staged commit (`Busy`) or a full
+                // manifest leaves it waiting, and `io_done` below retries it.
+                Err(FlushError::Commit(CommitError::Busy | CommitError::Full)) => break,
                 Err(e) => panic!("finish: {e:?}"),
             }
         }
@@ -792,13 +869,21 @@ impl Db {
                     c.io_done(&mut self.engine).expect("io_done");
                 }
                 Ok(CompactStep::Yield) => {}
+                Ok(CompactStep::Committed(d)) => {
+                    assert!(d.cleanup.is_some(), "a step commit outside a cleanup");
+                    self.counts.cleanup_steps += 1;
+                }
                 Ok(CompactStep::Done(d)) => {
+                    if d.cleanup.is_some_and(|c| c.dropped) {
+                        self.counts.cleanups_done += 1;
+                    }
                     self.counts.compactions += 1;
                     self.counts.into[d.out_level] += 1;
                     return Ok(Progress::Done(d));
                 }
                 // A removal took an input meanwhile.
                 Err(CompactError::Stale) => return Ok(Progress::Stale),
+                Err(CompactError::NoSpace { .. }) if self.no_space_ok => return Ok(Progress::NoSpace),
                 Err(e) => panic!("compaction step: {e:?}"),
             }
         }
@@ -833,8 +918,16 @@ impl Db {
             self.running = self.begin(false);
         }
         let Some(mut c) = self.running.take() else { return Ok(()) };
-        match self.drive(&mut c, Some(steps)) {
+        // A cleanup is the fallback for want of room: it may find none either.
+        self.no_space_ok = c.cleanup().is_some();
+        let r = self.drive(&mut c, Some(steps));
+        self.no_space_ok = false;
+        match r {
             Ok(Progress::Running) => self.running = Some(c),
+            Ok(Progress::NoSpace) => {
+                self.counts.no_room += 1;
+                c.abandon(&mut self.engine);
+            }
             Ok(Progress::Done(_)) => c.abandon(&mut self.engine),
             Ok(Progress::Stale) => {
                 self.counts.stale += 1;
@@ -860,11 +953,76 @@ impl Db {
     pub fn compact(&mut self, force: bool) -> Result<Option<CompactDone>, Dead> {
         self.finish_running()?;
         let Some(mut c) = self.begin(force) else { return Ok(None) };
-        let r = self.drive(&mut c, None);
+        let r = self.drive_until_room(&mut c);
         c.abandon(&mut self.engine);
         match r? {
-            Progress::Done(d) => Ok(Some(d)),
-            p => panic!("a compaction alone ended {p:?}"),
+            Some(Progress::Done(d)) => Ok(Some(d)),
+            None => Ok(None),
+            Some(p) => panic!("a compaction alone ended {p:?}"),
+        }
+    }
+
+    /// The `keep` that makes a cleanup take the shadow mode (just less free than the merge mode wants) while its
+    /// outputs still have room for a bottom table's worth; `None` if there is no such room.
+    pub fn shadow_keep(&self) -> Option<u64> {
+        let v = self.engine.version();
+        let bottom = (1..lsm::LEVELS).rev().find(|&l| !v.level(l).is_empty())?;
+        let upper: u64 =
+            v.tables().iter().filter(|t| usize::from(t.meta().level) < bottom).map(|t| t.extent().pages).sum();
+        let largest = v.level(bottom).iter().map(|t| t.extent().pages).max()?;
+        let lc = self.engine.level_config();
+        let free = self.engine.extents().free_pages();
+        let keep = free.checked_sub(lc.room_for(upper + largest))? + 1;
+        (free - keep >= lc.room_for(largest)).then_some(keep)
+    }
+
+    /// Starts a cleanup (after the running compaction; `None`: it does not apply). It runs alongside other ops,
+    /// advanced by [`step_running`](Self::step_running).
+    pub fn begin_cleanup(&mut self) -> Result<bool, Dead> {
+        self.finish_running()?;
+        match self.engine.begin_cleanup(self.cleanup_keep.unwrap_or(self.flush_pages), None) {
+            Ok(Some(c)) => {
+                self.counts.cleanups += 1;
+                self.running = Some(c);
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            // No room to finish one: as full as it gets.
+            Err(CompactError::NoSpace { .. }) => {
+                self.counts.no_room += 1;
+                Ok(false)
+            }
+            Err(e) => panic!("begin_cleanup: {e:?} ({:?})", self.engine.level_sizes()),
+        }
+    }
+
+    /// Runs a cleanup to its end (`None`: it does not apply), after the running compaction. A power cut abandons it.
+    /// Out of room mid-way: `None` with [`Opts::allow_full`] (counted in `no_room`), else a panic.
+    pub fn cleanup(&mut self) -> Result<Option<CompactDone>, Dead> {
+        if !self.begin_cleanup()? {
+            return Ok(None);
+        }
+        let Some(mut c) = self.running.take() else { unreachable!() };
+        let r = self.drive_until_room(&mut c);
+        c.abandon(&mut self.engine);
+        match r? {
+            Some(Progress::Done(d)) => Ok(Some(d)),
+            None => Ok(None),
+            Some(p) => panic!("a cleanup alone ended {p:?}"),
+        }
+    }
+
+    /// [`drive`](Self::drive) to the end; `None` if an output found no room and [`Opts::allow_full`] is set.
+    fn drive_until_room(&mut self, c: &mut Compaction) -> Result<Option<Progress>, Dead> {
+        self.no_space_ok = self.opts.allow_full;
+        let r = self.drive(c, None);
+        self.no_space_ok = false;
+        match r {
+            Ok(Progress::NoSpace) => {
+                self.counts.no_room += 1;
+                Ok(None)
+            }
+            r => r.map(Some),
         }
     }
 

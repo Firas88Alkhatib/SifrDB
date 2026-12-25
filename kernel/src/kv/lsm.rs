@@ -25,10 +25,43 @@
 //! the log's existing `Busy` path (a local request stays in its socket, a remote one is queued unexecuted) until a
 //! flush frees room; nothing changed. A command that waits for a job or a scan slot (none free), and a remote job's
 //! answer that met a full ring, are run again by the retrier task when a job or a slot comes free or the ring has
-//! room (`want_retry`); `retry_q` is also run after every log batch and every flush. Only a table area with no room
-//! for a flush (or a broken table write) turns
-//! that into an error: `-ERR disk full` (reads keep working; compaction, roadmap 7.4, will reclaim space, a FLUSHALL
-//! frees it).
+//! room (`want_retry`); `retry_q` is also run after every log batch and every flush. Flushes stall while L0 holds
+//! `l0_stop` tables or a level below it holds twice its target ([`STALL_SCORE`]; one above the base level holding
+//! anything too): the flusher waits for the compactor (woken by each compaction commit), writes park as above.
+//! Without the second rule a fast writer kept L0 at its stop while the base level, picked first for its score, grew
+//! to about the size of the bottom one (twice the live data below L0, measured). Only a full table area (below,
+//! "Disk full") or a broken table write turn that into an error (`-ERR disk full`, `-ERR table read failed`).
+//!
+//! # Disk full
+//!
+//! A flush refused for room (`FlushError::NoSpace`, at its begin or when its table moves to a larger extent) or
+//! for manifest room (`CommitError::Full`) is abandoned (its store stays frozen) and forces a compaction
+//! (`begin_compaction(true)`); the flusher tries again once something changed (`changes`: a flush, compaction or
+//! removal committed, or a reclaim freed pages), forcing another while still refused: each forced compaction moves
+//! data a level down, so they end with everything in the bottom level. When no compaction of a pick fits while one
+//! is needed, a *cleanup* is tried (`lsm` compaction docs, "Cleanup": the bottom level rewritten one table at a time
+//! without what the tables above delete; only when they hold enough tombstones). The core is *full* when the free
+//! pages fall under a floor (after a flush or compaction commit, or a refused flush: room for every store that may
+//! wait, `MAX_FROZEN` frozen and the active one, plus one flush and half a deep compaction's room; at most a fifth
+//! of the area), when a forced compaction cannot run (nothing to compact, or none fits), or when flushes stall at
+//! `l0_stop` and none fits. The floor keeps room for the acknowledged writes in the stores and for the deletes that
+//! end the state. While full (like Redis at `maxmemory` with its deny-OOM commands):
+//!
+//! - writes that add data (every write but DEL and FLUSHALL) are refused at once with `-ERR disk full`, even when
+//!   the active store has room; DEL is accepted (logged and durable like any write) while the active store is under
+//!   its hard cap (`kv::MEMORY_CAP`, past its freeze size while a store waits) and the memory budget, and the log has
+//!   room for it and a FLUSHALL's record; with no store waiting, a DEL freezes the active store at its freeze size or
+//!   once its entries make the tombstones above the bottom level worth a cleanup (those a shadow-mode cleanup already
+//!   ran against left out; not when they are worth one without it); FLUSHALL always (it needs only log room) and
+//!   removes every table;
+//! - a flush the headroom refused may go into the headroom (`LevelConfig::headroom`) if at least half of it stays
+//!   free afterwards: so the stores that met the full area and the deletes behind them still reach the tables;
+//! - the compactor tries a cleanup first (picks only rewrite in a nearly full area, and do not drop what the deletes
+//!   free in the bottom level; one abandoned for room resumes where it stopped while the tables above stay); with
+//!   no compaction to run and no store waiting it freezes the active store (once worth a cleanup, as above) so its
+//!   deletes reach the tables;
+//! - the state ends once the free pages hold the headroom (or the floor, if larger) plus a flush, after a compaction
+//!   or cleanup step commits, a flush, or a reclaim; or with a table removal (FLUSHALL); reads keep working.
 //!
 //! # Flushing
 //!
@@ -50,6 +83,34 @@
 //! data block at a time into the core's DMA pages) and run the command again with what they found; a scan task steps
 //! the merge scan. Replies still wait for durability: a local job's reply carries its log tag; a remote one waits
 //! here until the tag is durable.
+//!
+//! # Compaction
+//!
+//! A compactor task per core (beside the flusher, the readers and the retrier) runs `lsm::Compaction`s (policy in
+//! `lsm::levels`, the merge in `lsm::compact`; the headroom is on): after each flush commit and each compaction
+//! commit (`compact_want`: the picker decides whether one is due), and when a flush was refused for room
+//! (`compact_force`). It steps the merge [`COMPACT_STEP`] entries at a time (yielding between steps), reads inputs
+//! over the core's NVMe queue in reads of up to `LevelConfig::read_pages` (32 pages, 128 KiB) into DMA pages, and
+//! writes outputs, the device flush and the manifest commit through the same gathered writes as a flush (`Batch`,
+//! up to [`IO_PAGES`] pages per command). It runs alongside a flush (their commits take turns: `Yield`,
+//! `Commit(Busy)`). A FLUSHALL makes it stale (abandoned at its next step, its outputs freed). No compaction fits the
+//! free pages (`NoSpace`): the compactor waits until `changes` moves (a flush, compaction or removal committed, or a
+//! reader's `reclaim` freed pages). A failed read or write breaks the engine (`broke`, like a flush). Lines: `kv: CPU
+//! <c>: compaction of L<a> into L<b> begins (...)`, `... commits` (merged: the device flush and the manifest write
+//! follow), then `compacted L<a> into L<b>: ...; table area <used>/<total> pages, levels <p> pages, L0 <n> tables`
+//! or `... abandoned (<why>)`; xtask's crash loop anchors kills on them.
+//!
+//! # Block cache
+//!
+//! One `lsm::BlockCache` per core (`Engine::set_cache`, charged with the heap's `footprint`), of fw_cfg
+//! [`CACHE_FILE`] MiB ([`CACHE_DEFAULT_MIB`] without it; 0: off). Point reads look in it first (`Get::step_cached`
+//! inside the engine's borrow: a hit searches the cached block, no read, no CRC, no allocation; a value found is
+//! copied into the reader's buffer, which grows only for a larger value) and insert what they read
+//! (`Get::feed_cached`). Scans and compactions read through without inserting (a scan must not evict the hot set).
+//! Commits that remove tables drop their blocks. Memory: the VM has 4 GiB for 4 cores, all heaps drawing from one
+//! frame allocator; a core holds at most `BUDGET` (2 x 24 MiB) of stores, the cache's budget (64 MiB) plus its table
+//! (about 2 % over), the tables' indexes and filters and its DMA pools (up to 16 MiB of block buffers): about 150
+//! MiB per core, 600 MiB for four.
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -59,7 +120,10 @@ use core::{
     task::{Poll, Waker},
 };
 
-use ::lsm::{Checkpoint, CommitError, Engine, FlushError, Found, GetStep};
+use ::lsm::{
+    BlockCache, CachedStep, Checkpoint, CommitError, CompactError, CompactStep, Compaction, Engine, FlushError, Found,
+    LevelConfig,
+};
 use ::wal::superblock::Superblock;
 use kvstore::{
     Memtables,
@@ -86,16 +150,32 @@ use crate::{
     time,
 };
 #[cfg(test)]
-use core::sync::atomic::{AtomicBool, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 
 /// The fw_cfg file with the memtable's freeze size in MiB (xtask's `--memtable`; tests force many flushes with it).
 pub const MEMTABLE_FILE: &str = "opt/sifrdb/memtable";
 /// The freeze size without the fw_cfg file (also capped at a third of the log).
 pub const FREEZE_DEFAULT: usize = 16 << 20;
+/// The fw_cfg file with each core's block cache budget in MiB (xtask's `--cache`; 0: no cache).
+pub const CACHE_FILE: &str = "opt/sifrdb/cache";
+/// The block cache budget per core without the fw_cfg file, in MiB (module docs, "Block cache").
+pub const CACHE_DEFAULT_MIB: usize = 64;
+/// The largest budget [`CACHE_FILE`] may ask for, in MiB.
+pub const CACHE_MAX_MIB: usize = 1024;
+/// Entries a compaction merges per step before it yields.
+pub const COMPACT_STEP: usize = 512;
+/// The score (per mille of its target) at which a level below L0 stalls flushes until compactions bring it down
+/// (module docs, "Back-pressure"): bounds what the levels above the bottom hold beyond their targets.
+pub const STALL_SCORE: u64 = 2000;
 /// Bytes the active and the frozen stores may charge together (module docs).
 pub const BUDGET: usize = 2 * MEMORY_CAP;
 /// Deferred commands per core at once (module docs); also the sequencer's capacity.
 pub const MAX_JOBS: usize = 64;
+/// Bytes a reader keeps of its block and value copies between jobs ([`ReadBuf::trim`]).
+const READ_KEEP: usize = 64 << 10;
+/// Log sectors a DEL accepted while the core is full must leave free: a FLUSHALL's record (header, padding, the
+/// pending batch's last sector) always fits, so it can end the full state.
+const FLUSHALL_LOG_RESERVE: u64 = 8;
 /// Reader tasks per core.
 pub const READERS: usize = 8;
 /// Scans begun and not yet taken by a reader, per core.
@@ -104,8 +184,10 @@ const SCANS: usize = 4;
 const SORT_STEP: usize = 4096;
 const ADD_STEP: usize = 512;
 const SCAN_STEP: usize = 1024;
-/// Pages one write command of a flush carries at most (larger staged runs go out in pieces).
-const IO_PAGES: usize = 64;
+/// Pages one write command of a flush or a compaction carries at most (larger staged runs go out in pieces).
+pub const IO_PAGES: usize = 64;
+/// DMA pages the compactor keeps for its reads (`LevelConfig::read_pages` of the kernel's areas).
+const COMPACT_READ_PAGES: usize = 32;
 /// Bytes of a page.
 const PAGE: usize = ::lsm::PAGE;
 /// Key positions a multi-key job tracks (the server's argument limit).
@@ -117,12 +199,14 @@ const _: () = assert!(super::server::MAX_ARGS % 64 == 0, "a multi-key job tracks
 
 /// The freeze size from fw_cfg (bytes; 0: the default), read once by `kv::init`.
 static FREEZE_AT: AtomicUsize = AtomicUsize::new(0);
+/// The block cache budget from fw_cfg in MiB (`usize::MAX`: the default), read once by `kv::init`.
+static CACHE_MIB: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// Reads [`MEMTABLE_FILE`] (module docs).
+/// Reads [`MEMTABLE_FILE`] and [`CACHE_FILE`] (module docs).
 ///
 /// # Panics
 ///
-/// If the file is there but is not a whole number of MiB in `1..=1024`.
+/// If a file is there but is not a whole number of MiB in its range (`1..=1024`, `0..=CACHE_MAX_MIB`).
 pub fn read_fw_cfg() {
     let mut buf = [0u8; 16];
     if let Some(s) = fw_cfg::read_string(MEMTABLE_FILE, &mut buf).map(str::trim) {
@@ -134,6 +218,29 @@ pub fn read_fw_cfg() {
             _ => panic!("fw_cfg {MEMTABLE_FILE} is `{s}`: expected MiB in 1..=1024"),
         }
     }
+    let mut buf = [0u8; 16];
+    if let Some(s) = fw_cfg::read_string(CACHE_FILE, &mut buf).map(str::trim) {
+        match s.parse::<usize>() {
+            Ok(mib) if mib <= CACHE_MAX_MIB => {
+                CACHE_MIB.store(mib, Ordering::Relaxed);
+                info!("kv: block cache of {mib} MiB per core (fw_cfg {CACHE_FILE})");
+            }
+            _ => panic!("fw_cfg {CACHE_FILE} is `{s}`: expected MiB in 0..={CACHE_MAX_MIB}"),
+        }
+    }
+}
+
+/// Each core's block cache budget in bytes (0: no cache).
+fn cache_budget() -> usize {
+    match CACHE_MIB.load(Ordering::Relaxed) {
+        usize::MAX => CACHE_DEFAULT_MIB << 20,
+        mib => mib << 20,
+    }
+}
+
+/// What a cached block's copy takes in the kernel heap (`Box<[u8]>`: the size class, or the page run).
+fn block_footprint(n: usize) -> usize {
+    heap::footprint(n, 1)
 }
 
 /// The freeze size for a log of `log_bytes`: the configured one (or the default), at most a third of the log.
@@ -355,6 +462,37 @@ pub struct LsmStats {
     pub read_max_ns: u64,
     /// Remote answers a full ring refused (each sent again by the retrier).
     pub answer_retries: u64,
+    /// Compactions committed, the bytes they read (input blocks) and wrote (output pages), and their time from the
+    /// begin to the commit (total and largest, ns).
+    pub compactions: u64,
+    pub compact_read_bytes: u64,
+    pub compact_written_bytes: u64,
+    pub compact_ns: u64,
+    pub compact_max_ns: u64,
+    /// Compactions abandoned because a FLUSHALL removed an input (stale), and refused or abandoned for room or memory
+    /// (none fitted the free pages, an output found none mid-way, memory ran out, the manifest was full).
+    pub compactions_stale: u64,
+    pub compactions_refused: u64,
+    /// Times the flusher began to wait on a stall (`l0_stop`, or a level at [`STALL_SCORE`]).
+    pub flush_stalls: u64,
+    /// Flushes refused for room (each forced a compaction or waited for a change), flushes that went into the
+    /// headroom while the core was full, and times the core became full (module docs, "Disk full").
+    pub flushes_refused: u64,
+    pub flushes_headroom: u64,
+    pub disk_fulls: u64,
+    /// Flushes split into several tables because no free run held the table whole (`lsm` flush docs).
+    pub flushes_split: u64,
+    /// Cleanups begun (`lsm` compaction docs, "Cleanup": no compaction of a pick fitted), their committed steps
+    /// (one bottom table rewritten each), and those that reached their final drop.
+    pub cleanups: u64,
+    pub cleanup_steps: u64,
+    pub cleanups_done: u64,
+    /// The block cache's counters (point reads; module docs, "Block cache"): blocks found, not found, inserted,
+    /// evicted for room.
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_inserts: u64,
+    pub cache_evictions: u64,
 }
 
 struct LsmCore {
@@ -371,8 +509,34 @@ struct LsmCore {
     generation: u64,
     /// A FLUSHALL asked for the tables to be removed; no freeze until that is durable.
     drop_tables: bool,
-    /// The table area had no room for a flush (cleared by a removal or a later flush).
+    /// The core is full (module docs, "Disk full"): set under the floor of free pages or when a forced compaction
+    /// could not make room, cleared once the free pages hold the headroom (or the floor) and a flush, or a removal.
     disk_full: bool,
+    /// Bumped whenever a refused flush or compaction may fit now: a flush, compaction or table removal committed,
+    /// or a reclaim freed pages ([`LsmCore::changed`]).
+    changes: u64,
+    /// The last flush was refused for room when `changes` was this: the flusher waits until it moves.
+    flush_blocked: Option<u64>,
+    /// No compaction fitted (or one ran out of room or memory) when `changes` was this: the compactor waits until it
+    /// moves. The flag: a flush waited for that compaction (refused for room, or stalled); a verdict reached without
+    /// one is revisited when one starts waiting (`refused`, the flusher's stall).
+    compact_stuck: Option<(u64, bool)>,
+    /// The flusher waits on a stall (`LsmStats::flush_stalls` counts each start).
+    stalled: bool,
+    /// A compaction may be due (a flush or a compaction committed): the compactor asks the picker.
+    compact_want: bool,
+    /// A flush was refused for room: the next compaction is forced (`begin_compaction(true)`).
+    compact_force: bool,
+    /// No compaction of a pick fitted while one was needed (refused or out of room mid-way, forced or with a flush
+    /// waiting): the next attempt is a cleanup (`begin_cleanup`).
+    compact_cleanup: bool,
+    /// The tombstones above the bottom level a shadow-mode cleanup last ran to its end against (they stay there):
+    /// the next cleanup waits for enough new ones (`Engine::cleanup_worth`). Lowered as compactions move them down.
+    cleaned: u64,
+    /// Where a cleanup abandoned partway stopped, with the tables above the bottom level it ran against
+    /// (`upper_tables`): one over the same tables resumes there (`Engine::begin_cleanup`'s `after`).
+    cleanup_resume: Option<(Upper, Vec<u8>)>,
+    compactor: Option<Waker>,
     /// A table or manifest write failed: no more flushes until a restart.
     broken: bool,
     seq: Sequencer<u16>,
@@ -405,6 +569,104 @@ impl LsmCore {
     fn wake_flusher(&mut self) {
         if let Some(w) = self.flusher.take() {
             w.wake();
+        }
+    }
+
+    fn wake_compactor(&mut self) {
+        if let Some(w) = self.compactor.take() {
+            w.wake();
+        }
+    }
+
+    /// Something a refused flush or compaction waits for happened (`changes`): both look again.
+    fn changed(&mut self) {
+        self.changes = self.changes.wrapping_add(1);
+        self.wake_flusher();
+        self.wake_compactor();
+    }
+
+    /// Gives back the pages of removed tables no read holds any more (module docs); a change if any came free.
+    fn reclaim(&mut self) {
+        if self.engine.reclaim() > 0 {
+            self.end_full_if_room();
+            self.changed();
+        }
+    }
+
+    /// Ends the full state once the table area holds a freeze-size flush outside the compaction headroom (module
+    /// docs, "Disk full"): after a compaction commit, a flush into the headroom, or a reclaim. Not on `changed` itself,
+    /// which `no_room` calls: a verdict of full must stand until space came free.
+    fn end_full_if_room(&mut self) {
+        if !self.disk_full {
+            return;
+        }
+        let flush = self.flush_pages();
+        let free = self.engine.extents().free_pages();
+        if free >= self.engine.headroom(flush).max(self.full_floor()).saturating_add(flush) {
+            self.disk_full = false;
+            self.close_window();
+            info!("kv: CPU {}: the table area has room again ({free} pages free): writes are accepted", get_cpu_id());
+        }
+    }
+
+    /// Pages a flush of a full store takes (its data, the table's slack).
+    fn flush_pages(&self) -> u64 {
+        (self.freeze_at as u64).div_ceil(PAGE as u64) * 9 / 8 + 8
+    }
+
+    /// Free pages under which a refused flush makes the core full at once (module docs, "Disk full"): room for
+    /// every store that may wait (the frozen ones and the active one) and one more flush, plus half a deep
+    /// compaction's room for the cleanups that drop what deletes free.
+    fn full_floor(&self) -> u64 {
+        #[cfg(test)]
+        if let f @ 1.. = FLOOR_PAGES[get_cpu_id()].load(Ordering::Relaxed) {
+            return f;
+        }
+        let lc = self.engine.level_config();
+        let deep = lc.room_for(lc.target_table_pages.saturating_mul(lc.ratio + 2));
+        let floor = (MAX_FROZEN as u64 + 2).saturating_mul(self.flush_pages()).saturating_add(deep / 2);
+        // Large stores against a small area: at most a fifth of it (recovery from full is then not assured).
+        floor.min(self.engine.extents().total() / 5)
+    }
+
+    /// Enters the full state once the free pages fall under [`full_floor`](Self::full_floor) (module docs, "Disk
+    /// full"): after a flush or compaction commit, and when a flush is refused.
+    fn full_if_low(&mut self) {
+        let (free, floor) = (self.engine.extents().free_pages(), self.full_floor());
+        if !self.disk_full && free < floor {
+            no_room(self, format_args!("{free} pages free, under the {floor} kept for the stores that wait"));
+        }
+    }
+
+    /// A flush now waits for a compaction (refused for room, or stalled): a "no compaction fits" verdict reached
+    /// while none waited is revisited (it may now mean full).
+    fn flush_waits(&mut self) {
+        if matches!(self.compact_stuck, Some((_, false))) {
+            self.compact_stuck = None;
+        }
+        self.wake_compactor();
+    }
+
+    /// Whether flushes stall until a compaction catches up (module docs, "Back-pressure"): L0 holds `l0_stop`
+    /// tables, or a level below it holds [`STALL_SCORE`] per mille of its target (or must drain).
+    fn flush_stalled(&self) -> bool {
+        let cfg = self.engine.level_config();
+        if self.engine.version().level(0).len() >= cfg.l0_stop {
+            return true;
+        }
+        let sizes = self.engine.level_sizes();
+        (1..::lsm::LEVELS - 1).any(|level| sizes.score(cfg, level) >= STALL_SCORE)
+    }
+
+    /// The counters, with the block cache's.
+    fn stats(&self) -> LsmStats {
+        let c = self.engine.cache().stats();
+        LsmStats {
+            cache_hits: c.hits,
+            cache_misses: c.misses,
+            cache_inserts: c.inserts,
+            cache_evictions: c.evictions,
+            ..self.stats
         }
     }
 
@@ -461,8 +723,9 @@ impl LsmCore {
         if FLUSH_HOLD[get_cpu_id()].load(Ordering::Relaxed) {
             return false;
         }
-        // A failed log makes no checkpoint durable: no flush can finish (and the flusher must sleep, ADR 0009).
-        !self.disk_full && !self.broken && !wal::failed()
+        // A failed log makes no checkpoint durable: no flush can finish (and the flusher must sleep, ADR 0009). A
+        // refused flush waits for a change (module docs, "Disk full").
+        !self.broken && !wal::failed() && self.flush_blocked.is_none_or(|at| at != self.changes)
     }
 }
 
@@ -522,7 +785,7 @@ fn with_core<R>(f: impl FnOnce(&mut LsmCore) -> R) -> Option<R> {
 
 /// This core's counters.
 pub fn stats() -> LsmStats {
-    with_core(|l| l.stats).unwrap_or_default()
+    with_core(|l| l.stats()).unwrap_or_default()
 }
 
 /// Test hooks: hold the flusher before it starts a flush (per core); a table area of at most this many pages (0:
@@ -539,6 +802,39 @@ pub(crate) static READ_HOLD: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(f
 pub(crate) static COMMIT_HOLD: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 #[cfg(test)]
 pub(crate) static COMMIT_WAITING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Test hooks: the compactor begins no compaction (per core; `kick_compactor_here` after clearing it); a begun
+/// compaction waits right after its begin line, before its first step, and says so in `COMPACT_PAUSED`; the
+/// compactor's next table write fails (an I/O error).
+#[cfg(test)]
+pub(crate) static COMPACT_HOLD: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+#[cfg(test)]
+pub(crate) static COMPACT_PAUSE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+#[cfg(test)]
+pub(crate) static COMPACT_PAUSED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+#[cfg(test)]
+pub(crate) static COMPACT_FAIL: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Test hooks: every compaction begin is refused `NoSpace` while set (per core); the compactor's next input read
+/// meets a fault instead (`FAULT_*`, taken once); a table read of a point lookup waits right before its device read
+/// while `READ_PAUSE` is set (its block asked for), saying so in `READ_PAUSED`.
+#[cfg(test)]
+pub(crate) static COMPACT_NOSPACE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+#[cfg(test)]
+pub(crate) static COMPACT_FAULT: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(FAULT_NONE) }; MAX_CPUS];
+#[cfg(test)]
+pub(crate) const FAULT_NONE: u8 = 0;
+#[cfg(test)]
+pub(crate) const FAULT_READ: u8 = 1;
+#[cfg(test)]
+pub(crate) const FAULT_NOSPACE: u8 = 2;
+#[cfg(test)]
+pub(crate) const FAULT_OOM: u8 = 3;
+#[cfg(test)]
+pub(crate) static READ_PAUSE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+#[cfg(test)]
+pub(crate) static READ_PAUSED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Test hook: the full state's floor in pages instead of `LsmCore::full_floor`'s (per core, 0: off).
+#[cfg(test)]
+pub(crate) static FLOOR_PAGES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Admission and freezing
@@ -546,15 +842,26 @@ pub(crate) static COMMIT_WAITING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::
 /// Why a write cannot run now (as `wal::Room`).
 pub(crate) use super::wal::Room;
 
-/// Makes room for a write that may grow the active store by `grow` bytes and log a record of up to `bound` bytes
-/// (module docs, "Freezing" and "Back-pressure"): may freeze the active store. `Err(Busy)`: park it; nothing
-/// changed. Call right before the write, in the same synchronous step.
-pub(crate) fn admit(grow: usize, bound: usize) -> Result<(), Room> {
+/// What a write does to the data, for admission while the core is full (module docs, "Disk full").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteKind {
+    /// Adds or replaces data (SET, APPEND, INCRBY, ...): refused while the core is full.
+    Adds,
+    /// DEL: accepted while the memtables have room.
+    Deletes,
+    /// FLUSHALL: needs only log room (it empties the memtables and removes the tables).
+    FlushAll,
+}
+
+/// Makes room for a write of `kind` that may grow the active store by `grow` bytes and log a record of up to
+/// `bound` bytes (module docs, "Freezing", "Back-pressure" and "Disk full"): may freeze the active store.
+/// `Err(Busy)`: park it; nothing changed. Call right before the write, in the same synchronous step.
+pub(crate) fn admit(grow: usize, bound: usize, kind: WriteKind) -> Result<(), Room> {
     let Some(cell) = here() else { return Ok(()) };
-    // The fast window: room the last full check left (one borrow, no store or log access).
+    // The fast window: room the last full check left (one borrow, no store or log access); never while full.
     let sectors = wal::sectors_for(bound);
     let fast = cell.with(|l| {
-        let ok = grow <= l.fast_mem && sectors <= l.fast_sectors;
+        let ok = !l.disk_full && grow <= l.fast_mem && sectors <= l.fast_sectors;
         if ok {
             l.fast_mem -= grow;
             l.fast_sectors -= sectors;
@@ -564,23 +871,47 @@ pub(crate) fn admit(grow: usize, bound: usize) -> Result<(), Room> {
     if fast != Some(false) {
         return Ok(());
     }
-    let Some((freeze_at, log_third, active_seq, may_freeze)) =
-        cell.with(|l| (l.freeze_at, l.log_third, l.active_seq, !l.drop_tables && !l.broken))
+    let Some((freeze_at, log_third, active_seq, may_freeze, full)) =
+        cell.with(|l| (l.freeze_at, l.log_third, l.active_seq, !l.drop_tables && !l.broken, l.disk_full))
     else {
         return Ok(());
     };
-    let Some((used, cap, has, nfrozen)) = super::with_store(|m| {
+    if full && kind == WriteKind::Adds {
+        cell.with(|l| l.stats.refused += 1);
+        return Err(Room::Fail(Fail::DiskFull));
+    }
+    let Some((used, cap, has, nfrozen, entries)) = super::with_store(|m| {
         let a = m.active();
-        (a.used(), a.cap(), a.entries() > 0 || a.lsn_range().is_some(), m.frozen().len())
+        (a.used(), a.cap(), a.entries() > 0 || a.lsn_range().is_some(), m.frozen().len(), a.entries())
     }) else {
         return Ok(());
     };
     let Some(log) = wal::log_room(bound) else { return Ok(()) };
     let tight = log.need > log.free;
-    let want = used >= freeze_at
-        || used.saturating_add(grow) > cap
-        || log.seq.saturating_sub(active_seq) >= log_share(freeze_at, log_third)
-        || tight;
+    if kind == WriteKind::FlushAll {
+        // It drops every store and table: only its record needs room.
+        return if tight { Err(park(cell)) } else { Ok(()) };
+    }
+    // While full a DEL may grow the active store past its freeze size, up to its cap, while a store waits (module
+    // docs, "Disk full").
+    let want = if full && kind == WriteKind::Deletes {
+        // Flushes may not free the log soon: leave a FLUSHALL its record's room.
+        let tight = log.need.saturating_add(FLUSHALL_LOG_RESERVE) > log.free;
+        if used.saturating_add(grow) > cap || tight {
+            cell.with(|l| l.stats.refused += 1);
+            return Err(Room::Fail(Fail::DiskFull));
+        }
+        // The deletes must reach the tables for a cleanup to drop what they free: the store freezes (its flush may go
+        // into the headroom) at its freeze size, or once its entries are worth a cleanup, when no store waits.
+        may_freeze
+            && nfrozen == 0
+            && (used >= freeze_at || cell.with(|l| deletes_wait(l, entries as u64)).unwrap_or(false))
+    } else {
+        used >= freeze_at
+            || used.saturating_add(grow) > cap
+            || log.seq.saturating_sub(active_seq) >= log_share(freeze_at, log_third)
+            || tight
+    };
     // A full store that cannot freeze (`MAX_FROZEN` wait for their flush, or a FLUSHALL's table removal is not
     // durable yet) parks the write.
     let stuck = want && has && !(may_freeze && nfrozen < MAX_FROZEN && freeze(cell));
@@ -789,6 +1120,8 @@ pub(crate) fn cancel(p: Pending) {
                 *s = None;
             }
         }
+        // A dropped scan may have held the last reference to removed tables.
+        l.reclaim();
         // `release` wakes the retrier (a job and maybe a scan slot came free).
         l.release(p.id);
     });
@@ -894,7 +1227,12 @@ pub(crate) fn to_read(id: u16) {
 /// slot is free (the scan is dropped: run the job again later).
 pub(crate) fn to_scan(id: u16, scan: Scan) -> bool {
     with_core(|l| {
-        let Some(slot) = l.scans.iter_mut().find(|s| s.is_none()) else { return false };
+        let Some(slot) = l.scans.iter_mut().find(|s| s.is_none()) else {
+            // The scan goes: it may have held the last reference to removed tables.
+            drop(scan);
+            l.reclaim();
+            return false;
+        };
         *slot = Some((id, scan));
         let j = &mut l.jobs[usize::from(id)];
         if let Some(t) = j.ticket.take() {
@@ -1054,16 +1392,34 @@ async fn flush_disk(d: &Disk) -> Result<(), IoError> {
     if storage::volatile_cache() { d.flush().await } else { Ok(()) }
 }
 
-/// A table read's buffer: one page kept for one-page blocks, a contiguous copy for larger ones.
+/// A table read's buffer: one page kept for one-page blocks, a contiguous copy for larger ones; and the copy of a
+/// value found in the block cache (`hit`, grown only for a larger value).
 struct ReadBuf {
     one: [Option<DmaBuf>; 1],
     many: Pages,
     big: Vec<u8>,
+    hit: Vec<u8>,
 }
 
 impl ReadBuf {
     fn new() -> ReadBuf {
-        ReadBuf { one: [None], many: Pages::new(0), big: Vec::new() }
+        ReadBuf::keeping(0)
+    }
+
+    /// A buffer that keeps up to `keep` DMA pages between multi-page reads (the compactor's).
+    fn keeping(keep: usize) -> ReadBuf {
+        ReadBuf { one: [None], many: Pages::new(keep), big: Vec::new(), hit: Vec::new() }
+    }
+
+    /// Gives back the copies a large block or value grew past [`READ_KEEP`] bytes (after each job: a reader holds at
+    /// most one large value at a time, not the largest it ever met).
+    fn trim(&mut self) {
+        if self.hit.capacity() > READ_KEEP {
+            self.hit = Vec::new();
+        }
+        if self.big.capacity() > READ_KEEP {
+            self.big = Vec::new();
+        }
     }
 
     /// Reads `blocks` blocks at `lba`: their bytes.
@@ -1200,22 +1556,20 @@ impl Batch {
     }
 }
 
-/// Carries out the flush's next I/O: staged table pages go into `batch` (written later), anything else (a block
-/// larger than a batch, the device flush, the manifest commit's writes) after the batch is written. The flush's
-/// answer to it: `Some` once the commit is durable. A commit the manifest refuses for now (`Busy`: another commit is
-/// staged) is retried by the next call; one it cannot take (`Full`: not even a snapshot fits a half) is
-/// [`FlushFail::Full`].
-async fn flush_io(
+/// Carries out a step machine's next I/O (a flush's or a compaction's; `req` and `copy` reach it while they borrow
+/// the engine): staged table pages go into `batch` (written later), anything else (a block larger than a batch, the
+/// device flush, the manifest commit's writes) after the batch is written. Returns the request carried out.
+async fn table_io(
     cell: &LsmCell,
-    flush: &mut ::lsm::Flush,
+    req: impl Fn(&LsmCore) -> Option<IoReq>,
+    copy: impl Fn(&LsmCore, usize, &mut [Option<DmaBuf>]) -> Result<(), IoError>,
     batch: &mut Batch,
     pages: &mut Pages,
-) -> Result<Option<::lsm::FlushDone>, FlushFail> {
-    let req = cell.with(|l| (req_of(flush.io(&l.engine)), l.engine.config().layout)).ok_or("no engine")?;
-    let (req, layout) = req;
+) -> Result<Option<IoReq>, alloc::string::String> {
+    let (r, layout) = cell.with(|l| (req(l), l.engine.config().layout)).ok_or("no engine")?;
     let per_page = layout.blocks_per_page();
     let table_page = |lba: u64| lba >= layout.tables.start && lba < layout.tables.start + layout.tables.blocks;
-    match req {
+    match r {
         Some(IoReq::Write { lba, len }) if table_page(lba) && len % PAGE == 0 && len / PAGE <= IO_PAGES => {
             let np = len / PAGE;
             if batch.n > 0 && (lba != batch.lba + batch.n as u64 * per_page || batch.n + np > IO_PAGES) {
@@ -1226,27 +1580,44 @@ async fn flush_io(
             }
             let at = batch.n;
             let ps = pages.take(at + np).map_err(|e| alloc::format!("no pages for a table write ({e:?})"))?;
-            cell.with(|l| copy_into(flush.io(&l.engine), 0, &mut ps[at..]))
+            cell.with(|l| copy(l, 0, &mut ps[at..]))
                 .ok_or("no engine")?
                 .map_err(|e| alloc::format!("staging a table page failed ({e:?})"))?;
             batch.n += np;
         }
         Some(_) => {
             batch.write(pages).await.map_err(|e| alloc::format!("a table write failed ({e:?})"))?;
-            do_io(cell, |l| req_of(flush.io(&l.engine)), |l, at, ps| copy_into(flush.io(&l.engine), at, ps), pages)
+            do_io(cell, &req, &copy, pages)
                 .await
                 .map_err(|e| alloc::format!("a table or manifest write failed ({e:?})"))?;
         }
         None => {}
     }
-    match cell.with(|l| flush.io_done(&mut l.engine)).unwrap_or(Err(FlushError::State)) {
+    Ok(r)
+}
+
+/// Carries out the flush's next I/O ([`table_io`]). The flush's answer to it: `Some` once the commit is durable. A
+/// commit the manifest refuses for now (`Busy`: another commit is staged) is retried by the next call; one it cannot
+/// take (`Full`: not even a snapshot fits a half) is [`FlushFail::Full`].
+async fn flush_io(
+    cell: &LsmCell,
+    flush: &mut ::lsm::Flush,
+    batch: &mut Batch,
+    pages: &mut Pages,
+) -> Result<Option<::lsm::FlushDone>, FlushFail> {
+    table_io(cell, |l| req_of(flush.io(&l.engine)), |l, at, ps| copy_into(flush.io(&l.engine), at, ps), batch, pages)
+        .await?;
+    let (r, at) = cell.with(|l| (flush.io_done(&mut l.engine), l.changes)).unwrap_or((Err(FlushError::State), 0));
+    match r {
         Ok(done) => Ok(done),
         Err(FlushError::Commit(CommitError::Busy)) => {
-            // Nothing changed: the flush waits for the other commit, `io_done` retries.
-            yield_once().await;
+            // Nothing changed: the flush waits for the compaction's commit to end, `io_done` retries.
+            wait_change(cell, at).await;
             Ok(None)
         }
         Err(FlushError::Commit(CommitError::Full)) => Err(FlushFail::Full),
+        // A split flush's next part found no run (module docs, "Disk full").
+        Err(FlushError::NoSpace { needed, largest }) => Err(FlushFail::NoSpace { needed, largest }),
         Err(e) => Err(FlushFail::Broken(alloc::format!("a flush failed ({e:?})"))),
     }
 }
@@ -1273,22 +1644,43 @@ impl From<&str> for FlushFail {
     }
 }
 
-/// Marks the table area full (logged once): writes that need room are refused until a FLUSHALL frees it.
-fn full(cell: &LsmCell, what: core::fmt::Arguments<'_>) {
+/// A flush was refused for room (module docs, "Disk full"): the flusher waits for a change, and unless the core is
+/// full already a forced compaction makes room.
+fn refused(cell: &LsmCell, what: core::fmt::Arguments<'_>) {
     cell.with(|l| {
+        l.stats.flushes_refused += 1;
+        l.flush_blocked = Some(l.changes);
         if !l.disk_full {
-            warn!("kv: CPU {}: {what}: writes that need room are refused until space is freed", get_cpu_id());
+            info!("kv: CPU {}: {what}: compacting to make room", get_cpu_id());
+            l.compact_force = true;
+            l.flush_waits();
+            l.full_if_low();
         }
-        l.disk_full = true;
     });
+}
+
+/// No compaction can make room (module docs, "Disk full"): the core is full (logged once). The transition is a
+/// change: the flusher tries once more, now allowed into the headroom (`may_use_headroom`); refused again, it waits
+/// for the next change (`flush_blocked`), as the compactor does (`compact_stuck`).
+fn no_room(l: &mut LsmCore, why: core::fmt::Arguments<'_>) {
+    l.close_window();
+    if !l.disk_full {
+        warn!(
+            "kv: CPU {}: the table area is full ({why}): writes that add data are refused until space is freed",
+            get_cpu_id()
+        );
+        l.stats.disk_fulls += 1;
+        l.disk_full = true;
+        l.changed();
+    }
 }
 
 /// Ends a flush [`flush_io`] stopped.
 fn fail(cell: &LsmCell, why: FlushFail) {
     match why {
         FlushFail::Broken(why) => broke(cell, &why),
-        FlushFail::Full => full(cell, format_args!("the manifest has no room for a flush's commit")),
-        FlushFail::NoSpace { needed, largest } => full(
+        FlushFail::Full => refused(cell, format_args!("the manifest has no room for a flush's commit")),
+        FlushFail::NoSpace { needed, largest } => refused(
             cell,
             format_args!("the table area has no room for a flush ({needed} pages, {largest} free in one run)"),
         ),
@@ -1301,6 +1693,24 @@ fn fail(cell: &LsmCell, why: FlushFail) {
 /// Lets the rest of this pass run.
 async fn yield_once() {
     wal::yield_once().await;
+}
+
+/// Parks the flusher (whose waker slot it takes) until `changes` moves past `at`, the engine breaks or stops: a
+/// staged compaction commit (`CommitError::Busy`) ends with a change (installed: `compact_one`; abandoned: `broke`),
+/// so a removal or a flush commit waiting for it sleeps instead of spinning (ADR 0009).
+async fn wait_change(cell: &LsmCell, at: u64) {
+    poll_fn(|cx| {
+        let r = cell.with(|l| {
+            if l.changes != at || l.stop || l.broken {
+                true
+            } else {
+                l.flusher = Some(cx.waker().clone());
+                false
+            }
+        });
+        if r.unwrap_or(true) { Poll::Ready(()) } else { Poll::Pending }
+    })
+    .await;
 }
 
 /// What the flusher does next.
@@ -1356,9 +1766,20 @@ async fn flusher(cell: &'static LsmCell) {
                     Some(Work::Stop)
                 } else if l.drop_tables && !l.broken {
                     Some(Work::Drop)
-                } else if l.ncps > 0 && l.may_flush() {
+                } else if l.ncps > 0 && l.may_flush() && !l.flush_stalled() {
+                    l.stalled = false;
                     Some(Work::Flush)
                 } else {
+                    if l.ncps > 0 && l.flush_stalled() {
+                        // Stalled (`l0_stop`, or a level far past its target): a compaction commit (`changed`)
+                        // wakes it.
+                        if !l.stalled {
+                            l.stalled = true;
+                            l.stats.flush_stalls += 1;
+                        }
+                        l.compact_want = true;
+                        l.flush_waits();
+                    }
                     l.flusher = Some(cx.waker().clone());
                     None
                 }
@@ -1387,24 +1808,46 @@ fn broke(cell: &LsmCell, what: &str) {
         if !l.broken {
             l.broken = true;
             error!("kv: CPU {}: {what}; no more flushes on this core until a restart", get_cpu_id());
+            // Tasks waiting for a commit to end (`wait_change`) look again.
+            l.changed();
         }
     });
 }
 
-/// Removes every table (a FLUSHALL asked for it).
+/// Removes every table (a FLUSHALL asked for it). The ids and the removal are taken in one borrow, so a compaction
+/// that commits meanwhile cannot leave its outputs out; a compaction's commit in flight makes it wait (`Busy`), a
+/// running one goes stale.
 async fn drop_tables(cell: &LsmCell, pages: &mut Pages) {
-    let ids: Option<Vec<u64>> = cell.with(|l| l.engine.version().tables().iter().map(|t| t.id()).collect());
-    let ids = ids.unwrap_or_default();
-    if ids.is_empty() {
-        cell.with(|l| {
-            l.drop_tables = false;
-            l.disk_full = false;
+    let (mut commit, n) = loop {
+        let begun = cell.with(|l| {
+            let ids: Vec<u64> = l.engine.version().tables().iter().map(|t| t.id()).collect();
+            let r = if ids.is_empty() { Ok(None) } else { l.engine.begin_remove(&ids).map(|c| Some((c, ids.len()))) };
+            (r, l.changes)
         });
-        return;
-    }
-    let Some(Ok(mut commit)) = cell.with(|l| l.engine.begin_remove(&ids)) else {
-        broke(cell, "the manifest refused a table removal");
-        return;
+        let at = begun.as_ref().map_or(0, |(_, at)| *at);
+        match begun.map(|(r, _)| r) {
+            Some(Ok(Some(c))) => break c,
+            Some(Ok(None)) | None => {
+                cell.with(|l| {
+                    l.drop_tables = false;
+                    l.disk_full = false;
+                    l.flush_blocked = None;
+                    l.changed();
+                });
+                return;
+            }
+            // A compaction's commit is staged: the removal follows it (its end is a change).
+            Some(Err(CommitError::Busy)) => {
+                wait_change(cell, at).await;
+                if cell.with(|l| l.stop || l.broken).unwrap_or(true) {
+                    return;
+                }
+            }
+            Some(Err(e)) => {
+                broke(cell, &alloc::format!("the manifest refused a table removal ({e:?})"));
+                return;
+            }
+        }
     };
     loop {
         let r =
@@ -1422,10 +1865,29 @@ async fn drop_tables(cell: &LsmCell, pages: &mut Pages) {
     cell.with(|l| {
         l.drop_tables = false;
         l.disk_full = false;
+        l.flush_blocked = None;
         l.stats.removals += 1;
-        l.engine.reclaim();
+        l.reclaim();
+        l.changed();
     });
-    info!("kv: CPU {}: FLUSHALL removed {} tables", get_cpu_id(), ids.len());
+    info!("kv: CPU {}: FLUSHALL removed {n} tables", get_cpu_id());
+}
+
+/// Runs `f` on the engine with the compaction headroom off (a flush into the headroom while the core is full:
+/// module docs, "Disk full").
+fn without_headroom<R>(e: &mut Engine, f: impl FnOnce(&mut Engine) -> R) -> R {
+    let cfg = *e.level_config();
+    e.set_level_config(LevelConfig { headroom: false, ..cfg });
+    let r = f(e);
+    e.set_level_config(cfg);
+    r
+}
+
+/// Whether a flush of at least `min` pages may go into the headroom: the core is full and at least half of the
+/// headroom stays free after it (module docs, "Disk full").
+fn may_use_headroom(l: &LsmCore, min: u64) -> bool {
+    let reserve = l.engine.headroom(min);
+    l.disk_full && reserve > 0 && l.engine.extents().free_pages().saturating_sub(min) >= reserve / 2
 }
 
 /// Flushes the oldest frozen store (module docs).
@@ -1462,24 +1924,30 @@ async fn flush_one(cell: &LsmCell, pages: &mut Pages) {
     }
     let Some(plan) = order.plan(cp) else { return };
     let begun = cell.with(|l| {
+        let (min, _) = plan.page_bounds(l.engine.config().bits_per_key);
         #[cfg(test)]
         {
             let limit = TABLE_LIMIT[get_cpu_id()].load(Ordering::Relaxed);
-            let (min, _) = plan.page_bounds(l.engine.config().bits_per_key);
             if limit != 0 && plan.entries > 0 && l.engine.extents().used_pages() + min > limit {
                 return Err(FlushError::NoSpace { needed: min, largest: 0 });
             }
         }
-        l.engine.begin_flush(plan)
+        match l.engine.begin_flush(plan) {
+            // Full: into the headroom, if half of it stays free (module docs, "Disk full").
+            Err(FlushError::NoSpace { .. }) if may_use_headroom(l, min) => {
+                without_headroom(&mut l.engine, |e| e.begin_flush(plan)).map(|f| (f, true))
+            }
+            r => r.map(|f| (f, false)),
+        }
     });
-    let mut flush = match begun {
-        Some(Ok(f)) => {
+    let (mut flush, headroom) = match begun {
+        Some(Ok((f, headroom))) => {
             // Xtask's crash loop tells a kill inside a flush (its commit included) by this line and `flushed`.
             info!("kv: CPU {}: flush of table {} begins", get_cpu_id(), f.table_id());
-            f
+            (f, headroom)
         }
         Some(Err(FlushError::NoSpace { needed, largest })) => {
-            full(
+            refused(
                 cell,
                 format_args!("the table area has no room for a flush ({needed} pages, {largest} free in one run)"),
             );
@@ -1495,7 +1963,7 @@ async fn flush_one(cell: &LsmCell, pages: &mut Pages) {
         cell.with(|l| flush.abandon(&mut l.engine));
     };
     let mut batch = Batch { lba: 0, n: 0 };
-    let bytes = match build_table(cell, &order, &mut flush, &mut batch, pages, generation).await {
+    let bytes = match build_table(cell, &order, &mut flush, &mut batch, pages, generation, headroom).await {
         Ok(bytes) => bytes,
         Err(stop) => {
             abandon(cell, flush);
@@ -1508,7 +1976,7 @@ async fn flush_one(cell: &LsmCell, pages: &mut Pages) {
             return;
         }
     };
-    let table = flush.extent().pages;
+    let table = flush.pages();
     #[cfg(test)]
     while COMMIT_HOLD[get_cpu_id()].load(Ordering::Relaxed) {
         COMMIT_WAITING[get_cpu_id()].store(true, Ordering::Relaxed);
@@ -1553,7 +2021,16 @@ async fn flush_one(cell: &LsmCell, pages: &mut Pages) {
         s.table_pages += table;
         s.flush_ns += took;
         s.flush_max_ns = s.flush_max_ns.max(took);
-        l.disk_full = false;
+        if headroom {
+            // Full until the compaction it forces drops what its deletes shadow (or this left room already).
+            s.flushes_headroom += 1;
+            l.compact_force = true;
+        }
+        l.end_full_if_room();
+        l.full_if_low();
+        l.flush_blocked = None;
+        l.compact_want = true;
+        l.changed();
     });
     // Xtask's crash loop anchors kills on this line (after the commit).
     info!(
@@ -1563,10 +2040,15 @@ async fn flush_one(cell: &LsmCell, pages: &mut Pages) {
         done.table,
         took / 1000
     );
+    if done.tables > 1 {
+        info!("kv: CPU {}: the flush was split into {} tables (no free run held it whole)", get_cpu_id(), done.tables);
+        cell.with(|l| l.stats.flushes_split += 1);
+    }
 }
 
 /// Adds the sorted store's entries to `flush` and finishes it (its last pages staged or gathered into `batch`); a
-/// table that outgrows its extent (`FlushError::Outgrown`) starts over in a larger one. Returns the bytes of keys and
+/// table that outgrows its extent (`FlushError::Outgrown`) starts over in a larger one (in the headroom too if
+/// `headroom`: the flush began there). Returns the bytes of keys and
 /// values; `Err(None)` when a FLUSHALL or a restart dropped the store meanwhile. On an error the caller abandons the
 /// flush.
 async fn build_table(
@@ -1576,6 +2058,7 @@ async fn build_table(
     batch: &mut Batch,
     pages: &mut Pages,
     generation: u64,
+    headroom: bool,
 ) -> Result<u64, Option<FlushFail>> {
     let current = |cell: &LsmCell| cell.with(|l| l.generation == generation && !l.stop).unwrap_or(false);
     let no_space = |needed, largest| Some(FlushFail::NoSpace { needed, largest });
@@ -1619,6 +2102,9 @@ async fn build_table(
             }
             match cell.with(|l| flush.finish(&mut l.engine)) {
                 Some(Ok(())) => return Ok(bytes),
+                // An empty flush stages its commit here: a compaction's staged commit (`Busy`) or a full manifest
+                // leaves it waiting, and `flush_io` retries it (yields on `Busy`, forces a compaction on `Full`).
+                Some(Err(FlushError::Commit(CommitError::Busy | CommitError::Full))) => return Ok(bytes),
                 Some(Err(FlushError::Outgrown)) => {}
                 Some(Err(FlushError::NoSpace { needed, largest })) => return Err(no_space(needed, largest)),
                 _ => return Err(Some("a flush could not finish".into())),
@@ -1626,7 +2112,10 @@ async fn build_table(
         }
         // Pages gathered for the old extent are moot (nothing names it): the flush moves to a larger one.
         batch.n = 0;
-        match cell.with(|l| flush.restart(&mut l.engine)) {
+        let restarted = cell.with(|l| {
+            if headroom { without_headroom(&mut l.engine, |e| flush.restart(e)) } else { flush.restart(&mut l.engine) }
+        });
+        match restarted {
             Some(Ok(())) => {
                 cell.with(|l| l.stats.flush_restarts += 1);
                 info!(
@@ -1640,6 +2129,473 @@ async fn build_table(
             _ => return Err(Some("a flush could not move to a larger extent".into())),
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The compactor
+
+/// The compactor task of one core (module docs, "Compaction").
+async fn compactor(cell: &'static LsmCell) {
+    let mut buf = ReadBuf::keeping(COMPACT_READ_PAGES);
+    let mut pages = Pages::new(IO_PAGES);
+    loop {
+        let go = poll_fn(|cx| {
+            let r = cell.with(|l| {
+                if l.stop {
+                    return Some(false);
+                }
+                #[cfg(test)]
+                let held = COMPACT_HOLD[get_cpu_id()].load(Ordering::Relaxed);
+                #[cfg(not(test))]
+                let held = false;
+                // A pending removal goes first (a compaction begun now would be stale); a refused one waits for a
+                // change.
+                let may = !held
+                    && !l.broken
+                    && !l.drop_tables
+                    && !l.engine.is_poisoned()
+                    && l.compact_stuck.is_none_or(|(at, _)| at != l.changes);
+                if may && (l.compact_want || l.compact_force) {
+                    Some(true)
+                } else {
+                    l.compactor = Some(cx.waker().clone());
+                    None
+                }
+            });
+            match r {
+                None => Poll::Ready(false),
+                Some(Some(go)) => Poll::Ready(go),
+                Some(None) => Poll::Pending,
+            }
+        })
+        .await;
+        if !go {
+            break;
+        }
+        compact_one(cell, &mut buf, &mut pages).await;
+    }
+    cell.tasks.set(cell.tasks.get() - 1);
+}
+
+/// Begins the compaction the picker gives (forced if a flush was refused for room) and runs it to its end.
+async fn compact_one(cell: &LsmCell, buf: &mut ReadBuf, pages: &mut Pages) {
+    let active = super::with_store(|m| m.active().entries() as u64).unwrap_or(0);
+    let begun = cell.with(|l| {
+        let force = core::mem::take(&mut l.compact_force);
+        l.compact_want = false;
+        #[cfg(test)]
+        let hooked = COMPACT_NOSPACE[get_cpu_id()].load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let hooked = false;
+        // While full a cleanup goes first: picks rewrite tables without dropping what the deletes free in the bottom
+        // level, and in a nearly full area their outputs fragment (`lsm` compaction docs, "Cleanup").
+        let first = !hooked && (core::mem::take(&mut l.compact_cleanup) || l.disk_full);
+        let r = match first.then(|| begin_cleanup(l)) {
+            Some(Ok(Some(c))) => Ok(Some(c)),
+            _ if hooked => Err(CompactError::NoSpace { needed: 0, free: 0 }),
+            _ => l.engine.begin_compaction(force),
+        };
+        // No pick fits while one is needed: the fallback, a cleanup (unless it was just tried).
+        let r = match r {
+            Err(CompactError::NoSpace { .. }) if !hooked && !first && (force || flush_waits_now(l)) => {
+                match begin_cleanup(l) {
+                    Ok(Some(c)) => Ok(Some(c)),
+                    _ => r,
+                }
+            }
+            r => r,
+        };
+        // Full, no compaction running and no store waiting: the deletes in the active store must reach the tables
+        // for a cleanup to drop what they free, once they are worth one (it freezes under its freeze size; the flush
+        // may go into the headroom).
+        let freeze_deletes =
+            !matches!(r, Ok(Some(_))) && l.disk_full && l.ncps == 0 && !l.drop_tables && deletes_wait(l, active);
+        match &r {
+            Ok(None) if force && l.flush_blocked.is_some() => {
+                no_room(l, format_args!("a flush was refused and nothing can be compacted"));
+            }
+            Ok(None) | Ok(Some(_)) => {}
+            Err(CompactError::NoSpace { needed, free }) => {
+                l.stats.compactions_refused += 1;
+                stuck(l, format_args!("no compaction fits: {needed} pages wanted, {free} free"));
+            }
+            Err(_) => l.compact_stuck = Some((l.changes, false)),
+        }
+        (r, force, l.generation, freeze_deletes)
+    });
+    let Some((r, force, generation, freeze_deletes)) = begun else { return };
+    if freeze_deletes && freeze(cell) {
+        info!(
+            "kv: CPU {}: the table area is full: the active store froze so its deletes reach the tables",
+            get_cpu_id()
+        );
+    }
+    let mut c = match r {
+        Ok(Some(c)) => c,
+        Ok(None) | Err(CompactError::NoSpace { .. }) => return,
+        Err(CompactError::Commit(CommitError::Poisoned)) => {
+            broke(cell, "a compaction found the manifest poisoned");
+            return;
+        }
+        Err(e) => {
+            warn!("kv: CPU {}: a compaction could not start ({e:?})", get_cpu_id());
+            return;
+        }
+    };
+    let (level, out_level) = c.levels();
+    let cleanup = c.cleanup();
+    // The tombstones above the bottom level it runs against: a shadow-mode pass leaves them there.
+    let against = if cleanup.is_some() { cell.with(|l| l.engine.cleanup_counts().0).unwrap_or(0) } else { 0 };
+    let (inputs, in_pages) = cell
+        .with(|l| {
+            let v = l.engine.version();
+            let ids: Vec<u64> = c.inputs().collect();
+            let pages: u64 = v.tables().iter().filter(|t| ids.contains(&t.id())).map(|t| t.extent().pages).sum();
+            (ids.len(), pages)
+        })
+        .unwrap_or((0, 0));
+    // Xtask's crash loop tells a kill inside a compaction (its commit included) by this line and `compacted`.
+    match cleanup {
+        Some(p) => {
+            info!(
+                "kv: CPU {}: compaction of L{level} into L{out_level} begins (cleanup of {} bottom tables, {} to \
+                 rewrite first, {in_pages} pages{})",
+                get_cpu_id(),
+                p.ranges,
+                inputs,
+                if force { ", forced" } else { "" }
+            );
+        }
+        None => {
+            info!(
+                "kv: CPU {}: compaction of L{level} into L{out_level} begins ({inputs} tables, {in_pages} pages{})",
+                get_cpu_id(),
+                if force { ", forced" } else { "" }
+            );
+        }
+    }
+    let t0 = time::now();
+    #[cfg(test)]
+    while COMPACT_PAUSE[get_cpu_id()].load(Ordering::Relaxed) && !cell.with(|l| l.stop).unwrap_or(true) {
+        COMPACT_PAUSED[get_cpu_id()].store(true, Ordering::Relaxed);
+        yield_once().await;
+    }
+    #[cfg(test)]
+    COMPACT_PAUSED[get_cpu_id()].store(false, Ordering::Relaxed);
+    let r = run_compaction(cell, &mut c, buf, pages, generation).await;
+    buf.many.trim();
+    pages.trim();
+    let done = match r {
+        Ok(done) => done,
+        Err(stop) => {
+            cell.with(|l| {
+                // A cleanup abandoned partway resumes where it stopped if the tables above stay (`begin_cleanup`).
+                if cleanup.is_some() {
+                    l.cleanup_resume = c.cleanup_resume().and_then(|key| Some((upper_tables(l)?, key)));
+                }
+                c.abandon(&mut l.engine);
+            });
+            let why = match stop {
+                Stop::Stale => {
+                    cell.with(|l| l.stats.compactions_stale += 1);
+                    alloc::string::String::from("an input was removed")
+                }
+                Stop::Stopped => "the engine stopped".into(),
+                // Its outputs freed; the next attempt waits for a change (a flush, a removal, a reclaim), and with
+                // a flush waiting the core is full (module docs, "Disk full").
+                // A compaction of a pick that was needed (forced, or a flush waits) tries a cleanup next.
+                Stop::NoRoom(why) => {
+                    cell.with(|l| {
+                        l.stats.compactions_refused += 1;
+                        if cleanup.is_none() && (force || flush_waits_now(l)) {
+                            l.compact_cleanup = true;
+                            l.compact_want = true;
+                        } else {
+                            stuck(l, format_args!("{why}"));
+                        }
+                    });
+                    why
+                }
+                // The manifest had no room for the commit: the next compaction is forced (it removes tables); a
+                // forced one refused so is like no room at all.
+                Stop::Full => {
+                    cell.with(|l| {
+                        l.stats.compactions_refused += 1;
+                        if force {
+                            stuck(l, format_args!("the manifest has no room for a forced compaction's commit"));
+                        } else {
+                            l.compact_force = true;
+                            l.compact_want = true;
+                        }
+                    });
+                    "the manifest has no room for its commit".into()
+                }
+                Stop::Broken(why) => {
+                    broke(cell, &why);
+                    why
+                }
+            };
+            info!("kv: CPU {}: compaction of L{level} into L{out_level} abandoned ({why})", get_cpu_id());
+            return;
+        }
+    };
+    drop(c);
+    let took = time::now().saturating_duration_since(t0).as_nanos() as u64;
+    if let Some(p) = done.cleanup {
+        cell.with(|l| {
+            l.cleanup_resume = None;
+            l.cleaned = if p.dropped { 0 } else { against };
+        });
+    }
+    committed(cell, &done, took, false);
+}
+
+/// A compaction (or a cleanup's step) committed: counts it, lets refused flushes and compactions try again, and
+/// logs it.
+fn committed(cell: &LsmCell, done: &::lsm::CompactDone, took: u64, step: bool) {
+    let read = done.stats.bytes_read;
+    let written = done.stats.pages_written * PAGE as u64;
+    let report = cell.with(|l| {
+        let s = &mut l.stats;
+        match done.cleanup {
+            Some(_) if step => s.cleanup_steps += 1,
+            Some(_) => {
+                s.cleanups_done += 1;
+                s.compactions += 1;
+            }
+            None => s.compactions += 1,
+        }
+        s.compact_read_bytes += read;
+        s.compact_written_bytes += written;
+        s.compact_ns += took;
+        s.compact_max_ns = s.compact_max_ns.max(took);
+        // More may be due; a refused flush tries again (and forces the next one if still refused: forced
+        // compactions move data down a level each, so they end with nothing left to compact).
+        l.compact_want = true;
+        l.compact_stuck = None;
+        l.end_full_if_room();
+        l.full_if_low();
+        l.changed();
+        let sizes = l.engine.level_sizes();
+        (
+            l.engine.extents().used_pages(),
+            l.engine.extents().total(),
+            sizes.pages[1..].iter().sum::<u64>(),
+            sizes.tables[0],
+        )
+    });
+    let (used, total, levels, l0) = report.unwrap_or_default();
+    let what = match done.cleanup {
+        Some(p) if step => alloc::format!(" (cleanup step {}, range {} of {})", p.steps, p.range, p.ranges),
+        Some(p) => alloc::format!(
+            " (cleanup done, {} mode: {} steps, {} ranges skipped, {} resumed)",
+            if p.merge { "merge" } else { "shadow" },
+            p.steps,
+            p.skipped,
+            p.resumed
+        ),
+        None => alloc::string::String::new(),
+    };
+    let (level, out_level) = (done.level, done.out_level);
+    // Xtask's e2e checks the space bound on this line and the crash loop anchors on it.
+    if done.cleanup.is_some_and(|p| !step && !p.dropped) {
+        // A shadow-mode cleanup's end commits nothing (its steps did).
+        info!(
+            "kv: CPU {}: compacted L{level} into L{out_level}: nothing more, in {} us; table area {used}/{total} \
+             pages, levels {levels} pages, L0 {l0} tables{what}",
+            get_cpu_id(),
+            took / 1000
+        );
+        return;
+    }
+    info!(
+        "kv: CPU {}: compacted L{level} into L{out_level}: {} tables ({} KiB) into {} tables ({} KiB), {} older copies \
+         and {} tombstones dropped, in {} us; table area {used}/{total} pages, levels {levels} pages, L0 {l0} \
+         tables{what}",
+        get_cpu_id(),
+        done.inputs,
+        read >> 10,
+        done.outputs.len(),
+        written >> 10,
+        done.stats.shadowed,
+        done.stats.tombstones_dropped,
+        took / 1000
+    );
+}
+
+/// The tables above the deepest level holding tables (what a cleanup merges or drops against): largest id, count,
+/// sum of ids (ids are never reused, so equal values mean the same tables).
+type Upper = (u64, usize, u64);
+
+/// The [`Upper`] of the current version (`None`: no level below L0 holds tables).
+fn upper_tables(l: &LsmCore) -> Option<Upper> {
+    let v = l.engine.version();
+    let bottom = (1..::lsm::LEVELS).rev().find(|&level| !v.level(level).is_empty())?;
+    let above = v.tables().iter().filter(|t| usize::from(t.meta().level) < bottom);
+    let max = above.clone().map(|t| t.id()).max().unwrap_or(0);
+    Some((max, above.clone().count(), above.map(|t| t.id()).fold(0u64, u64::wrapping_add)))
+}
+
+/// Whether the tombstones above the bottom level, with `more` deletes yet to reach the tables, are worth a cleanup
+/// (`Engine::cleanup_worth`, less those the last shadow-mode cleanup ran against). Lowers that baseline when
+/// compactions moved tombstones down meanwhile.
+fn deletes_worth(l: &mut LsmCore, more: u64) -> bool {
+    let (tombstones, entries) = l.engine.cleanup_counts();
+    l.cleaned = l.cleaned.min(tombstones);
+    let new = (tombstones + more).saturating_sub(l.cleaned);
+    new > 0 && new.saturating_mul(::lsm::CLEANUP_DELETES) >= entries
+}
+
+/// Whether the active store's `entries` (deletes, while full) should freeze now to reach the tables: with them a
+/// cleanup is worth it and without them not yet (else one runs or is due already, and freezing would only add small
+/// tables).
+fn deletes_wait(l: &mut LsmCore, entries: u64) -> bool {
+    entries > 0 && deletes_worth(l, entries) && !deletes_worth(l, 0)
+}
+
+/// Whether a store waits for a flush that cannot happen now: refused for room, or stalled.
+fn flush_waits_now(l: &LsmCore) -> bool {
+    l.flush_blocked.is_some() || (l.ncps > 0 && l.flush_stalled())
+}
+
+/// Begins a cleanup that leaves a flush's room free, if one is worth it (`Ok(None)`: it does not apply).
+fn begin_cleanup(l: &mut LsmCore) -> Result<Option<Compaction>, CompactError> {
+    // What a cleanup frees comes from deletes: without enough new ones (beyond those the last shadow-mode pass ran
+    // against, which stay above) it would only rewrite.
+    if !deletes_worth(l, 0) {
+        return Ok(None);
+    }
+    // One abandoned over the same tables above resumes where it stopped (the ranges done are not rewritten).
+    let upper = upper_tables(l);
+    let after = l.cleanup_resume.take().filter(|(u, _)| Some(*u) == upper).map(|(_, key)| key);
+    let r = l.engine.begin_cleanup(l.flush_pages(), after.as_deref());
+    if matches!(r, Ok(Some(_))) {
+        l.stats.cleanups += 1;
+    }
+    r
+}
+
+/// No compaction can go on now (none fits, or one ran out of room or memory mid-way): the compactor waits for a
+/// change; if a flush waits for it, the core is full (module docs, "Disk full").
+fn stuck(l: &mut LsmCore, why: core::fmt::Arguments<'_>) {
+    // Full only if a store waits for a flush that cannot happen: refused for room, or stalled.
+    let waits = flush_waits_now(l);
+    if waits {
+        no_room(l, why);
+    }
+    l.compact_stuck = Some((l.changes, waits));
+}
+
+/// Why [`run_compaction`] stopped a compaction (the caller abandons it).
+enum Stop {
+    /// A FLUSHALL removed an input (`CompactError::Stale`, or seen at a yield).
+    Stale,
+    /// The engine is stopping (tests: a restart).
+    Stopped,
+    /// An output found no room (pages a flush took meanwhile) or memory ran out: the compactor waits for a change.
+    NoRoom(alloc::string::String),
+    /// The manifest has no room for the commit (`CommitError::Full`).
+    Full,
+    /// A read or write failed or a block did not decode: no more flushes or compactions until a restart.
+    Broken(alloc::string::String),
+}
+
+impl Stop {
+    /// How a compaction error ends the compaction: only damage and failed I/O break the engine.
+    fn of(e: CompactError) -> Stop {
+        match e {
+            CompactError::Stale => Stop::Stale,
+            CompactError::NoSpace { needed, free } => {
+                Stop::NoRoom(alloc::format!("an output found no room: {needed} pages wanted, {free} free"))
+            }
+            CompactError::OutOfMemory | CompactError::Commit(CommitError::OutOfMemory) => {
+                Stop::NoRoom("out of memory".into())
+            }
+            CompactError::Commit(CommitError::Full) => Stop::Full,
+            e => Stop::Broken(alloc::format!("a compaction failed ({e:?})")),
+        }
+    }
+}
+
+/// Steps compaction `c` to its end (module docs, "Compaction"): reads into `buf`, writes gathered from `pages`.
+async fn run_compaction(
+    cell: &LsmCell,
+    c: &mut Compaction,
+    buf: &mut ReadBuf,
+    pages: &mut Pages,
+    generation: u64,
+) -> Result<::lsm::CompactDone, Stop> {
+    let mut batch = Batch { lba: 0, n: 0 };
+    let mut committing = false;
+    let mut t0 = time::now();
+    let r = loop {
+        let step = cell.with(|l| c.step(&mut l.engine, COMPACT_STEP)).ok_or(Stop::Stopped)?;
+        match step {
+            Ok(CompactStep::Read { lba, blocks }) => {
+                #[cfg(test)]
+                match COMPACT_FAULT[get_cpu_id()].swap(FAULT_NONE, Ordering::Relaxed) {
+                    FAULT_READ => break Err(Stop::Broken("a compaction's table read failed (test hook)".into())),
+                    FAULT_NOSPACE => break Err(Stop::of(CompactError::NoSpace { needed: 1, free: 0 })),
+                    FAULT_OOM => break Err(Stop::of(CompactError::OutOfMemory)),
+                    _ => {}
+                }
+                let bytes = buf
+                    .read(lba, blocks)
+                    .await
+                    .map_err(|e| Stop::Broken(alloc::format!("a compaction's table read failed ({e:?})")))?;
+                c.feed(bytes).map_err(Stop::of)?;
+            }
+            Ok(CompactStep::Io) => {
+                let req = cell.with(|l| req_of(c.io(&l.engine))).flatten();
+                let layout = cell.with(|l| l.engine.config().layout).ok_or(Stop::Stopped)?;
+                let in_tables =
+                    |lba: u64| lba >= layout.tables.start && lba < layout.tables.start + layout.tables.blocks;
+                let table_write = matches!(req, Some(IoReq::Write { lba, .. }) if in_tables(lba));
+                if !committing && req.is_some() && !table_write {
+                    // Merged: the last pages, the device flush and the manifest commit follow.
+                    committing = true;
+                    let (level, out_level) = c.levels();
+                    info!("kv: CPU {}: compaction of L{level} into L{out_level} commits", get_cpu_id());
+                }
+                #[cfg(test)]
+                if table_write && COMPACT_FAIL[get_cpu_id()].swap(false, Ordering::Relaxed) {
+                    break Err(Stop::Broken("a compaction's table write failed (test hook)".into()));
+                }
+                table_io(
+                    cell,
+                    |l| req_of(c.io(&l.engine)),
+                    |l, at, ps| copy_into(c.io(&l.engine), at, ps),
+                    &mut batch,
+                    pages,
+                )
+                .await
+                .map_err(Stop::Broken)?;
+                cell.with(|l| c.io_done(&mut l.engine)).ok_or(Stop::Stopped)?.map_err(Stop::of)?;
+            }
+            Ok(CompactStep::Yield) => {
+                yield_once().await;
+                let (stop, stale) = cell.with(|l| (l.stop, l.generation != generation)).unwrap_or((true, false));
+                if stop {
+                    break Err(Stop::Stopped);
+                }
+                // Before the commit is staged: a FLUSHALL meanwhile makes it moot.
+                if stale && !committing {
+                    break Err(Stop::Stale);
+                }
+            }
+            // A cleanup's step committed: its pages count now (a refused flush may fit), then the next step.
+            Ok(CompactStep::Committed(done)) => {
+                committing = false;
+                let now = time::now();
+                committed(cell, &done, now.saturating_duration_since(t0).as_nanos() as u64, true);
+                t0 = now;
+            }
+            Ok(CompactStep::Done(done)) => break Ok(done),
+            Err(e) => break Err(Stop::of(e)),
+        }
+    };
+    // On an error the pages gathered in `batch` are moot: the outputs are never named.
+    r
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1679,14 +2635,28 @@ async fn reader(cell: &'static LsmCell, slot: usize) {
             _ => {}
         }
         // The job's `Version` (a `Get`'s or a scan's) is gone: tables removed meanwhile that only it held give their
-        // pages back now.
-        cell.with(|l| l.engine.reclaim());
+        // pages back now (a change a refused flush or compaction waits for).
+        cell.with(LsmCore::reclaim);
+        buf.trim();
         drain_ready();
     }
     cell.tasks.set(cell.tasks.get() - 1);
 }
 
-/// The state of `key` in the tables, through `buf`; `f` gets it (with the bytes of a value) synchronously.
+/// What a look into the block cache found (module docs, "Block cache").
+enum Cached {
+    Read {
+        lba: u64,
+        blocks: u64,
+    },
+    Absent,
+    Deleted,
+    /// The value, copied into the reader's `hit` buffer.
+    Value,
+}
+
+/// The state of `key` in the tables, through the block cache and `buf`; `f` gets it (with the bytes of a value)
+/// synchronously, outside the engine's borrow.
 async fn table_state<R>(
     cell: &LsmCell,
     key: &[u8],
@@ -1695,22 +2665,59 @@ async fn table_state<R>(
 ) -> Result<R, ()> {
     let Some(mut get) = cell.with(|l| l.engine.get(key)) else { return Err(()) };
     loop {
-        let (lba, blocks) = match get.step() {
-            GetStep::Absent => return Ok(f(TableState::Absent)),
-            GetStep::Read { lba, blocks } => (lba, blocks),
+        // Cached blocks first, inside the borrow (no allocation; a value found is copied out, since `f` may borrow
+        // this core's state again).
+        let hit = &mut buf.hit;
+        let step = cell
+            .with(|l| match get.step_cached(l.engine.cache()) {
+                Ok(CachedStep::Read { lba, blocks }) => Ok(Cached::Read { lba, blocks }),
+                Ok(CachedStep::Absent) => Ok(Cached::Absent),
+                Ok(CachedStep::Found(Found::Deleted)) => Ok(Cached::Deleted),
+                Ok(CachedStep::Found(Found::Value(v))) => {
+                    hit.clear();
+                    hit.try_reserve(v.len()).map_err(|_| "no memory for a cached value")?;
+                    hit.extend_from_slice(v);
+                    Ok(Cached::Value)
+                }
+                Err(_) => Err("a cached block does not decode"),
+            })
+            .ok_or(())?
+            .map_err(|why| {
+                error!("kv: CPU {}: {why}", get_cpu_id());
+            })?;
+        let (lba, blocks) = match step {
+            Cached::Absent => return Ok(f(TableState::Absent)),
+            Cached::Deleted => return Ok(f(TableState::Deleted)),
+            Cached::Value => return Ok(f(TableState::Value(&buf.hit))),
+            Cached::Read { lba, blocks } => (lba, blocks),
         };
+        #[cfg(test)]
+        {
+            while READ_PAUSE[get_cpu_id()].load(Ordering::Relaxed) {
+                READ_PAUSED[get_cpu_id()].store(true, Ordering::Relaxed);
+                yield_once().await;
+            }
+            READ_PAUSED[get_cpu_id()].store(false, Ordering::Relaxed);
+        }
         let t0 = time::now();
         let bytes = buf.read(lba, blocks).await.map_err(|e| {
             error!("kv: CPU {}: a table read failed ({e:?})", get_cpu_id());
         })?;
         let took = time::now().saturating_duration_since(t0).as_nanos() as u64;
-        // Only reads that succeeded are counted (and timed).
-        cell.with(|l| {
-            l.stats.blocks_read += 1;
-            l.stats.read_ns += took;
-            l.stats.read_max_ns = l.stats.read_max_ns.max(took);
-        });
-        match get.feed(bytes) {
+        // Only reads that succeeded are counted (and timed); the block goes into the cache (CRC checked).
+        let fed = cell
+            .with(|l| {
+                l.stats.blocks_read += 1;
+                l.stats.read_ns += took;
+                l.stats.read_max_ns = l.stats.read_max_ns.max(took);
+                // A compaction or a removal installed while the block was read: a table no longer in the engine's
+                // version must not come back into the cache (its blocks were dropped at the install).
+                let live =
+                    get.pending_table().is_some_and(|id| l.engine.version().tables().iter().any(|t| t.id() == id));
+                if live { get.feed_cached(l.engine.cache_mut(), bytes) } else { get.feed(bytes) }
+            })
+            .ok_or(())?;
+        match fed {
             Ok(None) => {}
             Ok(Some(Found::Deleted)) => return Ok(f(TableState::Deleted)),
             Ok(Some(Found::Value(v))) => return Ok(f(TableState::Value(v))),
@@ -1923,8 +2930,17 @@ pub(crate) fn remove_tables_now(engine: &mut Engine, d: Disk) -> Result<usize, &
 
 /// Installs this core's engine after its log started (`wal::start_core`) and starts its flusher and readers; freezes
 /// an active store that recovery left over its freeze size (`set_replay_stores`). `Err`: could not spawn.
-pub(crate) fn install(engine: Engine, sb: Superblock) -> Result<(), &'static str> {
+pub(crate) fn install(mut engine: Engine, sb: Superblock) -> Result<(), &'static str> {
     let cell = cell_here().ok_or("kv: no LSM cell")?;
+    // Compactions run here: flushes keep their headroom free (module docs, "Compaction").
+    engine.set_level_config(LevelConfig { headroom: true, ..*engine.level_config() });
+    match BlockCache::new(cache_budget(), Some(block_footprint)) {
+        Ok(cache) => engine.set_cache(cache),
+        Err(_) => {
+            let budget = cache_budget();
+            warn!("kv: CPU {}: no memory for a block cache of {budget} bytes: reads go to the disk", get_cpu_id());
+        }
+    }
     let log_bytes = sb.wal_sectors() * u64::from(wal::SECTOR_BYTES);
     let mut free = Vec::new();
     free.try_reserve_exact(MAX_JOBS).map_err(|_| "kv: no memory for jobs")?;
@@ -1944,6 +2960,16 @@ pub(crate) fn install(engine: Engine, sb: Superblock) -> Result<(), &'static str
         generation: 0,
         drop_tables: false,
         disk_full: false,
+        changes: 0,
+        flush_blocked: None,
+        compact_stuck: None,
+        stalled: false,
+        compact_want: true,
+        compact_force: false,
+        compact_cleanup: false,
+        cleaned: 0,
+        cleanup_resume: None,
+        compactor: None,
         broken: false,
         seq,
         jobs: (0..MAX_JOBS).map(|_| Job::new()).collect(),
@@ -1979,6 +3005,11 @@ pub(crate) fn install(engine: Engine, sb: Superblock) -> Result<(), &'static str
         cell.tasks.set(cell.tasks.get() - 1);
         return Err("kv: could not spawn the retrier");
     }
+    cell.tasks.set(cell.tasks.get() + 1);
+    if reactor::spawn(Box::pin(compactor(cell))).is_err() {
+        cell.tasks.set(cell.tasks.get() - 1);
+        return Err("kv: could not spawn the compactor");
+    }
     // After an over-cap replay: frozen now, flushed by the flusher.
     let (used, has) = super::with_store(|m| (m.active().used(), m.active().entries() > 0)).unwrap_or((0, false));
     let (freeze_at, third) = cell.with(|l| (l.freeze_at, l.log_third)).unwrap_or((usize::MAX, u64::MAX));
@@ -1990,8 +3021,8 @@ pub(crate) fn install(engine: Engine, sb: Superblock) -> Result<(), &'static str
 }
 
 #[cfg(test)]
-/// Stops this core's flusher and readers (when idle), drops the engine and empties the store (tests: a restart; a
-/// flush in progress is abandoned at its next step, as a crash would leave it).
+/// Stops this core's flusher, compactor and readers (when idle), drops the engine and empties the store (tests: a
+/// restart; a flush or compaction in progress is abandoned at its next step, as a crash would leave it).
 pub(crate) fn stop_here() {
     let Some(cell) = here() else { return };
     cell.with(|l| {
@@ -2003,6 +3034,7 @@ pub(crate) fn stop_here() {
         if let Some(w) = l.retrier.take() {
             w.wake();
         }
+        l.wake_compactor();
     });
     if cell.tasks.get() > 0 {
         let deadline = time::now() + time::Duration::from_secs(10);
@@ -2052,7 +3084,29 @@ pub(crate) fn set_freeze_at(bytes: usize) {
 pub(crate) fn kick_flusher_here() {
     with_core(|l| {
         l.disk_full = false;
-        l.wake_flusher();
+        l.flush_blocked = None;
+        l.changed();
+    });
+}
+
+/// Test hook: wakes this core's compactor (after `COMPACT_HOLD` or `COMPACT_PAUSE` changed), forcing a compaction
+/// if `force`.
+#[cfg(test)]
+pub(crate) fn kick_compactor_here(force: bool) {
+    with_core(|l| {
+        l.compact_want = true;
+        l.compact_force |= force;
+        l.compact_stuck = None;
+        l.wake_compactor();
+    });
+}
+
+/// Test hook: replaces this core's block cache with one of `bytes` (0: none).
+#[cfg(test)]
+pub(crate) fn set_cache_here(bytes: usize) {
+    with_core(|l| match BlockCache::new(bytes, Some(block_footprint)) {
+        Ok(c) => l.engine.set_cache(c),
+        Err(_) => panic!("kv: no memory for a block cache of {bytes} bytes"),
     });
 }
 
@@ -2072,6 +3126,18 @@ pub(crate) struct LsmInfo {
     pub generation: u64,
     /// A flush or a manifest commit is running (between `begin_flush` and its commit or abandon).
     pub flushing: bool,
+    /// A compaction is running; L0's tables; pages of the levels below L0; used and total pages of the table area;
+    /// the target table size; the pages the headroom keeps free now; blocks in the cache.
+    pub compacting: bool,
+    pub l0: usize,
+    pub levels_pages: u64,
+    pub used_pages: u64,
+    pub area_pages: u64,
+    pub target_pages: u64,
+    pub headroom: u64,
+    pub cached_blocks: usize,
+    /// Pages of removed tables reads still hold.
+    pub reclaiming: u64,
 }
 
 #[cfg(test)]
@@ -2085,9 +3151,18 @@ pub(crate) fn inspect() -> Option<LsmInfo> {
         disk_full: l.disk_full,
         drop_tables: l.drop_tables,
         broken: l.broken,
-        stats: l.stats,
+        stats: l.stats(),
         checkpoint: l.engine.checkpoint(),
         generation: l.engine.manifest().commits().0,
         flushing: l.engine.is_busy(),
+        compacting: l.engine.is_compacting(),
+        l0: l.engine.version().level(0).len(),
+        levels_pages: l.engine.level_sizes().pages[1..].iter().sum(),
+        used_pages: l.engine.extents().used_pages(),
+        area_pages: l.engine.extents().total(),
+        target_pages: l.engine.level_config().target_table_pages,
+        headroom: l.engine.headroom(0),
+        cached_blocks: l.engine.cache().len(),
+        reclaiming: l.engine.reclaiming().map(|e| e.pages).sum(),
     })
 }
