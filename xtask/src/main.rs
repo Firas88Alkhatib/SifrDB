@@ -44,8 +44,9 @@ commands:
               that change queue
   bench       build the release image, boot it with the Redis server forwarded to a free host port, fill the keys and
               run redis-benchmark over a fixed matrix (PING_MBULK, SET, GET; 1, 8, 12 clients; pipeline 1 and 16);
-              writes target/bench/latest.json, prints a table, compares with bench/baseline.json (throughput -10%,
-              p99 +20% flagged); about a minute on KVM; not part of ci
+              then two GET cases over a larger key space (the tables with --wal on); writes target/bench/latest.json,
+              prints a table, compares with bench/baseline.json (throughput -10%, p99 +20% flagged); with --wal on
+              target/bench/latest-wal.json and bench/baseline-wal.json; about 1.5 min on KVM; not part of ci
   fuzz        build the cargo-fuzz targets of fuzz/ (release, debug assertions, ASan) and run each for --time seconds,
               several at once (`fuzz [target...]`, default all); new inputs go to target/fuzz-corpus/<target>/ (the
               seeds in fuzz/corpus/ are only read), crashes to fuzz/artifacts/<target>/; exit 1 on a crash, naming the
@@ -86,9 +87,10 @@ options:
                       `cargo xtask run --hostfwd 5555`, then `nc 127.0.0.1 5555` and type a line
   --redis <port>      run: forward 127.0.0.1:<port> on the host to the guest's Redis server (10.0.2.15:6379), e.g.
                       `cargo xtask run --redis 6380`, then `redis-cli -p 6380`
-  --wal on|off        run, qemu-test: the key-value service's durability (default on): `on` acknowledges a write only
-                      once its write-ahead log record is on the NVMe disk; `off` keeps no log (bench always boots with
-                      it off, like its Redis baseline without persistence)
+  --wal on|off        run, qemu-test, bench: the key-value service's durability (default on; bench: off): `on`
+                      acknowledges a write only once its write-ahead log record is on the NVMe disk; `off` keeps no
+                      log. bench --wal on boots on a fresh persistent image whose flushes reach the host, and its
+                      Redis baseline runs AOF with appendfsync always on a data disk of the same kind
   --memtable <MiB>    run, qemu-test, e2e: the memtable size at which a core freezes its store and flushes it to an
                       SSTable (1-1024; default 16, at most a third of a core's log); e2e's restart check and crash
                       loop default to 1 so that every run flushes
@@ -383,8 +385,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command> {
                 save_baseline,
                 redis_baseline,
                 net: qemu_opts.net,
+                // Off unless asked for: the bench's default compares with Redis without persistence.
+                wal: if given.iter().any(|g| g == "--wal") { qemu_opts.wal } else { Wal::Off },
             }),
-            &["--timeout", "--repeat", "--strict", "--save-baseline", "--redis-baseline", "--net"],
+            &["--timeout", "--repeat", "--strict", "--save-baseline", "--redis-baseline", "--net", "--wal"],
         ),
         "help" | "-h" | "--help" => (Command::Help, &[]),
         other => return Err(format!("unknown command `{other}`\n\n{USAGE}").into()),
@@ -443,6 +447,7 @@ mod tests {
             save_baseline: false,
             redis_baseline: false,
             net: Net::User,
+            wal: Wal::Off,
         };
         assert_eq!(parse("bench").unwrap(), Command::Bench(bench));
         assert_eq!(parse("bench --net tap").unwrap(), Command::Bench(bench::BenchOptions { net: Net::Tap, ..bench }));
@@ -456,6 +461,7 @@ mod tests {
                 save_baseline: true,
                 redis_baseline: false,
                 net: Net::User,
+                wal: Wal::Off,
             })
         );
         assert_eq!(
@@ -512,7 +518,15 @@ mod tests {
         assert_eq!(parse("qemu-test --wal off").unwrap(), Command::QemuTest(DEBUG, off, None, DEFAULT_TEST_TIMEOUT));
         assert!(parse("run --wal").unwrap_err().contains("`--wal` needs `on` or `off`"));
         assert!(parse("run --wal maybe").unwrap_err().contains("got `maybe`"));
-        assert!(parse("bench --wal on").unwrap_err().contains("`--wal` does not apply to `bench`"));
+        // bench: off unless `--wal` is given (unlike run and qemu-test).
+        let Command::Bench(bench) = parse("bench").unwrap() else { panic!("not bench") };
+        assert_eq!(bench.wal, Wal::Off);
+        assert_eq!(parse("bench --wal on").unwrap(), Command::Bench(bench::BenchOptions { wal: Wal::On, ..bench }));
+        assert_eq!(parse("bench --wal off").unwrap(), Command::Bench(bench));
+        assert_eq!(
+            parse("bench --wal on --redis-baseline --save-baseline").unwrap(),
+            Command::Bench(bench::BenchOptions { wal: Wal::On, redis_baseline: true, save_baseline: true, ..bench })
+        );
         assert!(parse("e2e --wal off").unwrap_err().contains("`--wal` does not apply to `e2e`"));
     }
 

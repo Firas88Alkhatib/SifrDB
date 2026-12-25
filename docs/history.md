@@ -1856,3 +1856,31 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
   - Follow-ups: the restart check and crash loop could use `cache=unsafe` too; the debug lib binary's time (split
     the LSM tests into their own binary or raise the per-run timeout before it grows again); 7.4b-ii:
     `bench --wal on` and cache speed-ups (prefetch while probing, restart offset in the entry).
+
+### 7.4b-ii Durable path benchmark
+
+- [ ] **7.4b-ii Durable path benchmark** (draft by the implementer; KVM under WSL2, slirp). No new crate.
+  - Design (`xtask/src/bench.rs` module docs "Durability", "Table reads"; `redis_guest.rs` module docs). `bench
+    --wal on`: SifrDB on a fresh `PersistentImage` in QEMU's default cache mode (guest flushes reach the host as
+    fdatasync), `latest-wal.json` against `bench/baseline-wal.json`; `compare` refuses a baseline of the other WAL
+    mode. With `--redis-baseline` a boot-time unit in the guest (`sifrdb-redis-data.service`, in the cloud-init
+    user-data, so the guest was prepared once more) formats a blank NVMe data disk (the Debian cloud kernel has the
+    driver), mounts it on `/var/lib/redis` and turns on `appendonly yes`, `appendfsync always` through an included
+    file; without the disk nothing changes. The bench checks `INFO persistence` and `CONFIG GET appendfsync`, records
+    `redis.persistence` (`aof-always`/`none`), and ratios, kept sections and baseline sources need the matching
+    durability. Two GET cases over 500k keys run last (wal on: in the tables after the fill's flushes and its
+    `DBSIZE` freeze; wal off: in memory, as `MEMORY_CAP` allows no more). Fills use 12 connections and fill only the
+    keys not there yet. Durable SETs get 1000-48000 requests, wal-on GETs half.
+  - Numbers (wal on, saved as the baseline; SifrDB/Redis rps, p99 ms): SET c1 P1 266/250 (6.7/6.2), SET c12 P1
+    684/1305 (28/10), SET c1 P16 1997/4356, SET c12 P16 4671/17410 (53/11): 0.27-1.07x. GET c1 P1 3631/3628, GET
+    c12 P1 17982/18931, GET c1 P16 39936/54427, GET c12 P16 129590/228267 (0.57x). Table reads: GET c12 P16 500k
+    keys 149831 (wal off, in memory: 184459), GET c1 P1 500k keys 3992, p99 0.48 ms (wal off 4437, 0.46 ms). 8
+    flushes, 0 compactions. Run time: SifrDB 206 s (fills 78 s), Redis 111 s; wal off 153 s.
+  - Follow-ups: durable writes are fsync-bound per core: a round of 16 SETs spread over 4 cores waits for 4 host
+    fdatasyncs (Redis: one per event-loop pass), and a pipelined connection fills at ~2.3k SETs/s, 12 at ~6-7k (Redis
+    ~200k): fewer flushes per round (one log flush shared by the cores, or a longer commit window) is the lever. GETs
+    with the WAL on ran at 0.5-0.75x their wal-off rate in 3 of 4 runs (roadmap 7.5). No guest report
+    of block cache hits and misses (an INFO section in M8 would give them). 7.4b-iii (prefetch while probing, skip
+    `Block::parse` on a hit) dropped by the author: table reads ran at 0.81x in-memory GETs, the network dominates;
+    revisit in M9. The wal-off `bench/baseline.json` is from
+    `--net tap` and lacks the two table cases.

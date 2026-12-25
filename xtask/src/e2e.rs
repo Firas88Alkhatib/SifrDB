@@ -407,16 +407,17 @@ pub fn boot_timed(
 /// `TAP_BOOT_ATTEMPTS` times, each logged.
 ///
 /// `lease`: the tap lease the caller already holds (claimed here if `None`); the retries keep it, so no other run can
-/// take the tap between them. `wal`: the durability switch.
+/// take the tap between them. `base`: the rest of the VM's options (durability switch, NVMe disk); its network is
+/// replaced by the tap.
 pub fn boot_tap(
     image: &Path,
-    wal: qemu::Wal,
+    base: QemuOptions,
     boot_timeout: Duration,
     lifetime: Duration,
     log: &Tagged,
     mut lease: Option<qemu::TapLease>,
 ) -> Result<Service> {
-    let opts = QemuOptions { net: qemu::Net::Tap, wal, ..QemuOptions::default() };
+    let opts = QemuOptions { net: qemu::Net::Tap, ..base };
     let marker = marker(opts.net.guest_ip());
     for attempt in 1..=TAP_BOOT_ATTEMPTS {
         let mut service = qemu::spawn_service_leased(image, opts, lifetime, lease.take())?;

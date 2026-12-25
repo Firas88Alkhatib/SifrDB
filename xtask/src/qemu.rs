@@ -773,6 +773,11 @@ impl PersistentImage {
         NvmeDisk::Persistent(self.0)
     }
 
+    /// The image file (for a disk of another VM, e.g. `bench`'s Redis guest's data disk).
+    pub fn path(&self) -> PathBuf {
+        persistent_nvme_image(self.0)
+    }
+
     /// The disk option that boots on this image without passing the guest's flushes on to the host
     /// (`NvmeDisk::PersistentNoHostFlush`).
     pub fn disk_without_host_flushes(&self) -> NvmeDisk {

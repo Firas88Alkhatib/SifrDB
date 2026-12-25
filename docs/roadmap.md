@@ -66,9 +66,12 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 - [x] **7.3b-ii LSM in the kernel**: [notes](history.md#73b-ii-lsm-in-the-kernel)
 - [x] **7.4a Compaction and block cache logic**: [notes](history.md#74a-compaction-and-block-cache-logic) (host, `crates/lsm`)
 - [x] **7.4b-i Compaction and block cache in the kernel**: [notes](history.md#74b-i-compaction-and-block-cache-in-the-kernel)
-- [ ] **7.4b-ii Durable path benchmark**: `bench --wal on` with its own baseline, against Redis with AOF
-  `appendfsync always` in the same VM shape; cache speed-ups guided by the numbers (prefetch while probing, skip
-  `Block::parse` on a hit). Ends M7 (`ci --full`).
+- [x] **7.4b-ii Durable path benchmark**: [notes](history.md#74b-ii-durable-path-benchmark) (7.4b-iii, block cache
+  speed-ups, dropped: the table path was not the bottleneck; a follow-up in the notes)
+- [ ] **7.5 Durable write throughput**: one device flush shared by the cores' logs instead of one per core per batch
+  (design check first; a new ADR if it bends ADR 0005), and why GETs run slower with the WAL on. Tests: QEMU tests of
+  the shared flush (no reply before its record is durable), the crash loop, `bench --wal on` against its baseline.
+  Ends M7 (`ci --full`).
 
 ## M8 Completing the string commands
 

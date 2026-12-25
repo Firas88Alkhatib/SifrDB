@@ -10,14 +10,23 @@
 //!    image's SHA-512 (a missing or bad image is downloaded again);
 //! 2. boots a qcow2 overlay of it once with cloud-init's NoCloud data source served over HTTP by a thread here
 //!    (`SeedServer`; QEMU's slirp reaches the host's 127.0.0.1 as 10.0.2.2): the user-data (`user_data`) installs
-//!    `redis-server` (default single-threaded configuration, reachable from the forward, persistence off as in SifrDB
-//!    today), disables timers that would perturb measurements and cloud-init itself, prints `PREPARED_MARKER` on the
+//!    `redis-server` (default single-threaded configuration, reachable from the forward, persistence off), installs
+//!    the data-disk unit (`DATA_UNIT`, below), disables timers that would perturb measurements and cloud-init itself, prints `PREPARED_MARKER` on the
 //!    serial console and powers off. The overlay becomes `target/bench/redis-guest.qcow2`, with a stamp
 //!    (`redis-guest.stamp`: the base image's SHA-512 and the user-data) that later runs must match exactly to reuse
 //!    it.
 //!
 //! Every bench boots the prepared overlay with `snapshot=on` (its writes are thrown away) and waits until Redis
 //! answers PING through the forward. Serial output goes to a per-run log under `target/xtask-logs/`.
+//!
+//! Durable runs (`bench --wal on`, roadmap 7.4b-ii) attach a second disk: a blank raw image (`qemu::PersistentImage`,
+//! fresh per run) on an NVMe controller behind a PCIe root port, as SifrDB's, in QEMU's default cache mode (writeback:
+//! a guest flush reaches the host as fdatasync; never `snapshot=on` or `cache=unsafe`, which drop flushes). At every
+//! boot, before redis-server, `DATA_UNIT` looks for an NVMe PCI function (class 0x010802); if there is one it formats
+//! the disk (ext4), mounts it on `/var/lib/redis` (Redis's `dir`; Redis 7 refuses `CONFIG SET dir`) and writes
+//! `appendonly yes` and `appendfsync always` into `DURABLE_CONF`, which `redis.conf` includes last; it prints
+//! `DATA_MARKER` (or `DATA_FAILED_MARKER`) on the serial console, which `boot` checks. Without the disk it changes
+//! nothing. `persistence` then reads what Redis really runs (`INFO persistence`, `CONFIG GET appendfsync`).
 
 use std::{
     fs,
@@ -50,6 +59,19 @@ const PREPARED_NAME: &str = "redis-guest.qcow2";
 const STAMP_NAME: &str = "redis-guest.stamp";
 /// What the preparation prints on the serial console when every step succeeded, followed by `redis-server --version`.
 pub const PREPARED_MARKER: &str = "sifrdb-bench: redis guest prepared:";
+/// The script and systemd unit (installed by the preparation, run at every boot before redis-server) that put Redis's
+/// data directory on a blank NVMe disk and turn AOF with `appendfsync always` on, when an NVMe device is attached
+/// (`bench --wal on`); without one they leave the prepared config (persistence off).
+const DATA_SCRIPT: &str = "/usr/local/sbin/sifrdb-redis-data";
+const DATA_UNIT: &str = "sifrdb-redis-data.service";
+/// The Redis config file the unit fills (`appendonly yes`, `appendfsync always`); empty in the prepared image, included
+/// at the end of `redis.conf`, so it overrides the persistence-off lines before it.
+const DURABLE_CONF: &str = "/etc/redis/sifrdb-durable.conf";
+/// The unit's serial lines: the data disk is mounted and AOF configured (followed by the device), no NVMe device was
+/// attached, or a step failed (followed by why).
+pub const DATA_MARKER: &str = "sifrdb-bench: redis data on";
+pub const DATA_NONE_MARKER: &str = "sifrdb-bench: redis data: no disk, persistence off";
+pub const DATA_FAILED_MARKER: &str = "sifrdb-bench: redis data: FAILED:";
 /// The preparation (boot, `apt-get update`, installing redis-server, power off) takes ~1-2 min on KVM.
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// Host ports tried for the forward (QEMU fails if one is taken between `free_port` and its bind).
@@ -85,19 +107,72 @@ package_upgrade: false
 packages:
   - redis-server
 write_files:
+  - path: {DATA_SCRIPT}
+    permissions: '0755'
+    content: |
+      #!/bin/sh
+      # bench --wal on: Redis's data on the blank NVMe disk xtask attaches, with AOF and fsync always. Without an NVMe
+      # device (bench --wal off) Redis keeps the prepared config: persistence off.
+      set -eu
+      nvme=""
+      for d in /sys/bus/pci/devices/*; do
+        if [ "$(cat "$d/class")" = 0x010802 ]; then nvme=yes; fi
+      done
+      if [ -z "$nvme" ]; then
+        echo "{DATA_NONE_MARKER}" > /dev/ttyS0
+        exit 0
+      fi
+      modprobe nvme 2>/dev/null || true
+      dev=/dev/nvme0n1
+      i=0
+      while [ ! -b "$dev" ]; do
+        i=$((i + 1))
+        if [ "$i" -gt 300 ]; then
+          echo "{DATA_FAILED_MARKER} no $dev after 30 s" > /dev/ttyS0
+          exit 1
+        fi
+        sleep 0.1
+      done
+      if ! mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0 "$dev" > /dev/ttyS0 2>&1 \
+          || ! mount -o noatime "$dev" /var/lib/redis > /dev/ttyS0 2>&1; then
+        echo "{DATA_FAILED_MARKER} mkfs or mount of $dev failed" > /dev/ttyS0
+        exit 1
+      fi
+      chown redis:redis /var/lib/redis
+      chmod 750 /var/lib/redis
+      printf 'appendonly yes\nappendfsync always\n' > {DURABLE_CONF}
+      echo "{DATA_MARKER} $dev (ext4), appendonly yes, appendfsync always" > /dev/ttyS0
+  - path: /etc/systemd/system/{DATA_UNIT}
+    content: |
+      [Unit]
+      Description=SifrDB bench: Redis data on the NVMe disk with AOF fsync always, if the disk is there
+      Before=redis-server.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart={DATA_SCRIPT}
+
+      [Install]
+      WantedBy=multi-user.target
   - path: /root/sifrdb-prepare.sh
     permissions: '0755'
     content: |
       set -eu
       cat >> /etc/redis/redis.conf <<'EOF'
 
-      # cargo xtask bench: reachable through QEMU's port forward; persistence off, as in SifrDB today.
+      # cargo xtask bench: reachable through QEMU's port forward; persistence off unless {DATA_UNIT} turns AOF on in
+      # the included file (bench --wal on, a data disk attached).
       bind 0.0.0.0
       protected-mode no
       save ""
       appendonly no
+      include {DURABLE_CONF}
       EOF
+      : > {DURABLE_CONF}
+      chmod 644 {DURABLE_CONF}
       systemctl enable redis-server
+      systemctl enable {DATA_UNIT}
       # The network of later boots (netplan, rendered by systemd-networkd): DHCP for QEMU's user network, and the
       # static tap address for `bench --net tap` (no DHCP server there; redis-server does not wait for DHCP). Each
       # address is unused on the other network.
@@ -362,7 +437,7 @@ fn prepare(dir: &Path, sha: &str) -> Result<()> {
     let seed = SeedServer::start()?;
     let log = serial_log("redis-guest-prepare")?;
     let smbios = format!("type=1,serial=ds=nocloud-net;s=http://{HOST_FROM_GUEST}:{}/", seed.port);
-    let cmd = guest_command(&part, false, (&qemu::netdev(None, None), USER_DEVICE), Some(&smbios), &log)?;
+    let cmd = guest_command(&part, false, None, (&qemu::netdev(None, None), USER_DEVICE), Some(&smbios), &log)?;
     println!(
         "bench: preparing the Redis guest (boot, apt-get install redis-server, power off; ~2 min on KVM, at most {} \
          min); serial log: {}",
@@ -423,11 +498,26 @@ fn serial_log(name: &str) -> Result<PathBuf> {
 /// The NIC on the user network (as SifrDB's, `qemu::qemu_args`).
 const USER_DEVICE: &str = "virtio-net-pci,netdev=n0,disable-legacy=on";
 
+/// The QEMU arguments of the data disk at `image` (module docs): raw, QEMU's default cache mode, on an NVMe controller
+/// behind a PCIe root port, as SifrDB's disk (`qemu::qemu_args`).
+pub fn data_disk_args(image: &Path) -> Vec<String> {
+    vec![
+        "-drive".to_owned(),
+        format!("if=none,id=data0,format=raw,file={}", image.display()),
+        "-device".to_owned(),
+        "pcie-root-port,id=rp1,bus=pcie.0,chassis=2,slot=2".to_owned(),
+        "-device".to_owned(),
+        "nvme,serial=redisdata,drive=data0,bus=rp1".to_owned(),
+    ]
+}
+
 /// The guest's QEMU command: SifrDB's VM shape (CPUs, memory, machine, accelerator and `-cpu`, NIC model), with the
-/// disk on virtio-blk (`snapshot`: writes discarded) and the serial console in `log`.
+/// disk on virtio-blk (`snapshot`: writes discarded), the data disk at `data` if any (`data_disk_args`), and the serial
+/// console in `log`.
 fn guest_command(
     disk: &Path,
     snapshot: bool,
+    data: Option<&Path>,
     (netdev, device): (&str, &str),
     smbios: Option<&str>,
     log: &Path,
@@ -442,6 +532,9 @@ fn guest_command(
         .arg("-drive")
         .arg(format!("if=virtio,format=qcow2,snapshot={},file={}", if snapshot { "on" } else { "off" }, disk.display()))
         .args(["-netdev", netdev, "-device", device]);
+    if let Some(image) = data {
+        cmd.args(data_disk_args(image));
+    }
     if let Some(smbios) = smbios {
         cmd.args(["-smbios", smbios]);
     }
@@ -470,8 +563,9 @@ pub struct Guest {
 
 /// Boots the prepared guest (`ensure_prepared` first) on `net` (`Net::User`: with a free host port forwarded to its
 /// Redis server; `Net::Tap`: on the host tap device, at `qemu::TAP_GUEST_IP`, which the prepared netplan gives it)
-/// until it answers PING (at most `boot_timeout`); QEMU ends after `lifetime` at the latest.
-pub fn boot(net: Net, boot_timeout: Duration, lifetime: Duration) -> Result<Guest> {
+/// until it answers PING (at most `boot_timeout`); QEMU ends after `lifetime` at the latest. `data`: the data disk's
+/// image (module docs), whose mount the serial log must then confirm (`data_disk_state`).
+pub fn boot(net: Net, boot_timeout: Duration, lifetime: Duration, data: Option<&Path>) -> Result<Guest> {
     let disk = bench_dir().join(PREPARED_NAME);
     let log = serial_log("redis-guest")?;
     for attempt in 1..=PORT_ATTEMPTS {
@@ -492,12 +586,26 @@ pub fn boot(net: Net, boot_timeout: Duration, lifetime: Duration) -> Result<Gues
                 (qemu::tap_netdev(qemu::vhost_usable()), qemu::tap_device(), crate::bench::tap_redis_addr(), Some(tap))
             }
         };
-        let cmd = guest_command(&disk, true, (&netdev, &device), None, &log)?;
+        let cmd = guest_command(&disk, true, data, (&netdev, &device), None, &log)?;
         let mut service = qemu::spawn_command(&cmd, lifetime)?;
         let deadline = Instant::now() + boot_timeout;
         loop {
             if pings(addr) {
-                return Ok(Guest { service, addr, log, _tap: tap });
+                let guest = Guest { service, addr, log, _tap: tap };
+                if data.is_some() {
+                    // The unit runs before redis-server, so its line is in the log once Redis answers.
+                    let serial = String::from_utf8_lossy(&fs::read(&guest.log).unwrap_or_default()).into_owned();
+                    if let Err(e) = data_disk_state(&serial) {
+                        let _ = guest.service.stop();
+                        let (tail, _) = crate::output::tail(&serial, 30);
+                        return Err(format!(
+                            "the Redis guest's data disk: {e}; last serial lines (all in {}):\n{tail}",
+                            guest.log.display()
+                        )
+                        .into());
+                    }
+                }
+                return Ok(guest);
             }
             if let Some(code) = service.exited() {
                 let output = service.stop();
@@ -531,27 +639,106 @@ pub fn boot(net: Net, boot_timeout: Duration, lifetime: Duration) -> Result<Gues
     Err("no host port could be forwarded to the Redis guest".into())
 }
 
+/// What the data-disk unit's serial lines say (module docs): `Ok` with its line (device, AOF settings) once the disk is
+/// mounted and AOF configured; an error if it failed, saw no NVMe device, or printed nothing.
+pub fn data_disk_state(serial: &str) -> std::result::Result<String, String> {
+    for line in serial.lines() {
+        if let Some(why) = line.split_once(DATA_FAILED_MARKER).map(|(_, why)| why) {
+            return Err(format!("the unit failed:{why}"));
+        }
+        if line.contains(DATA_NONE_MARKER) {
+            return Err("the guest saw no NVMe device".to_owned());
+        }
+        if let Some(i) = line.find(DATA_MARKER) {
+            return Ok(line[i..].trim().to_owned());
+        }
+    }
+    Err(format!("no `{DATA_MARKER}` line on the serial console"))
+}
+
+/// The `persistence` the bench records for Redis, from `INFO persistence`'s `aof_enabled` and `CONFIG GET
+/// appendfsync`: `aof-always`, `aof-everysec`, ... with AOF on, `none` with it off (the config's `save ""` turns RDB
+/// snapshots off in both).
+pub fn persistence_of(aof_enabled: &str, appendfsync: &str) -> String {
+    if aof_enabled.trim() == "1" { format!("aof-{}", appendfsync.trim()) } else { "none".to_owned() }
+}
+
+/// The persistence Redis at `addr` really runs (`persistence_of`).
+pub fn persistence(addr: SocketAddr) -> Result<String> {
+    let info = info(addr, "persistence")?;
+    let aof = info_field(&info, "aof_enabled").ok_or("INFO persistence has no `aof_enabled`")?;
+    let fsync = config_get(addr, "appendfsync")?;
+    Ok(persistence_of(aof, &fsync))
+}
+
 /// The value of `field` in an `INFO` reply's text (`field:value` lines).
 pub fn info_field<'a>(info: &'a str, field: &str) -> Option<&'a str> {
     info.lines().find_map(|l| l.trim_end_matches('\r').strip_prefix(field)?.strip_prefix(':'))
 }
 
-/// `INFO server` from the server at `addr`: its text.
-pub fn info_server(addr: SocketAddr) -> Result<String> {
+/// `INFO <section>` from the server at `addr`: its text.
+pub fn info(addr: SocketAddr, section: &str) -> Result<String> {
+    request(addr, &[b"INFO", section.as_bytes()], bulk_reply)
+}
+
+/// `CONFIG GET <name>` from the server at `addr`: the value.
+pub fn config_get(addr: SocketAddr, name: &str) -> Result<String> {
+    let pair = request(addr, &[b"CONFIG", b"GET", name.as_bytes()], bulk_array_reply)?;
+    match pair.as_slice() {
+        [n, v] if n == name => Ok(v.clone()),
+        _ => Err(format!("CONFIG GET {name}: unexpected reply {pair:?}").into()),
+    }
+}
+
+/// Sends one command to `addr` and reads until `parse` has its whole reply.
+fn request<T>(
+    addr: SocketAddr,
+    args: &[&[u8]],
+    parse: fn(&[u8]) -> std::result::Result<Option<T>, String>,
+) -> Result<T> {
+    let what = String::from_utf8_lossy(args[0]).into_owned();
     let mut s = redis::connect(addr)?;
-    s.write_all(&redis::resp(&[b"INFO", b"server"])).map_err(|e| format!("INFO: {e}"))?;
+    s.write_all(&redis::resp(args)).map_err(|e| format!("{what}: {e}"))?;
     let mut reply = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
-        if let Some(text) = bulk_reply(&reply)? {
-            return Ok(text);
+        if let Some(v) = parse(&reply).map_err(|e| format!("{what}: {e}"))? {
+            return Ok(v);
         }
         match s.read(&mut buf) {
-            Ok(0) => return Err("INFO: connection closed".into()),
+            Ok(0) => return Err(format!("{what}: connection closed").into()),
             Ok(n) => reply.extend_from_slice(&buf[..n]),
-            Err(e) => return Err(format!("INFO: {e}").into()),
+            Err(e) => return Err(format!("{what}: {e}").into()),
         }
     }
+}
+
+/// A complete RESP array of bulk strings (`CONFIG GET`'s reply): its texts, `None` if more bytes are needed; an error
+/// for another reply.
+pub fn bulk_array_reply(reply: &[u8]) -> std::result::Result<Option<Vec<String>>, String> {
+    let Some(end) = reply.windows(2).position(|w| w == b"\r\n") else { return Ok(None) };
+    let header = String::from_utf8_lossy(&reply[..end]);
+    let n: usize = header
+        .strip_prefix('*')
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("not an array reply: {header:?}"))?;
+    let mut rest = &reply[end + 2..];
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let Some(end) = rest.windows(2).position(|w| w == b"\r\n") else { return Ok(None) };
+        let header = String::from_utf8_lossy(&rest[..end]);
+        let len: usize = header
+            .strip_prefix('$')
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| format!("not a bulk string in an array: {header:?}"))?;
+        let body = &rest[end + 2..];
+        if body.len() < len + 2 {
+            return Ok(None);
+        }
+        out.push(String::from_utf8_lossy(&body[..len]).into_owned());
+        rest = &body[len + 2..];
+    }
+    Ok(Some(out))
 }
 
 /// A complete RESP bulk string reply's text, `None` if more bytes are needed; an error for another reply.
@@ -617,7 +804,7 @@ mod tests {
             assert!(u.contains(want), "user-data lacks {want:?}:\n{u}");
         }
         // The marker is printed last, after `set -eu`, so it only appears if every step succeeded.
-        let script = u.split("content: |\n").nth(1).unwrap();
+        let script = u.split("path: /root/sifrdb-prepare.sh\n").nth(1).unwrap().split("content: |\n").nth(1).unwrap();
         assert!(script.starts_with("      set -eu\n"));
         let marker = script.find(PREPARED_MARKER).unwrap();
         assert!(
@@ -628,6 +815,99 @@ mod tests {
         // The stamp changes with the user-data and the base image.
         assert_ne!(stamp("a"), stamp("b"));
         assert!(stamp("a").starts_with("a\n#cloud-config"));
+    }
+
+    /// The data-disk unit (`bench --wal on`): installed and enabled, ordered before redis-server, and its script
+    /// formats and mounts the NVMe disk on Redis's dir before turning AOF with fsync always on, only with an NVMe
+    /// device present.
+    #[test]
+    fn user_data_installs_the_data_disk_unit() {
+        let u = user_data();
+        for want in [
+            "  - path: /usr/local/sbin/sifrdb-redis-data\n    permissions: '0755'\n    content: |\n      #!/bin/sh\n",
+            "  - path: /etc/systemd/system/sifrdb-redis-data.service\n",
+            "      Before=redis-server.service\n",
+            "      Type=oneshot\n",
+            "      ExecStart=/usr/local/sbin/sifrdb-redis-data\n",
+            "      WantedBy=multi-user.target\n",
+            "      include /etc/redis/sifrdb-durable.conf\n      EOF\n",
+            "      : > /etc/redis/sifrdb-durable.conf\n",
+            "systemctl enable sifrdb-redis-data.service\n",
+            "= 0x010802 ]",
+            "mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0 \"$dev\"",
+            "mount -o noatime \"$dev\" /var/lib/redis",
+            "chown redis:redis /var/lib/redis\n",
+            "printf 'appendonly yes\\nappendfsync always\\n' > /etc/redis/sifrdb-durable.conf\n",
+        ] {
+            assert!(u.contains(want), "user-data lacks {want:?}:\n{u}");
+        }
+        // The include comes after the persistence-off lines, so the durable file overrides them.
+        assert!(u.find("      appendonly no\n").unwrap() < u.find("      include /etc/redis/").unwrap());
+        let script = u.split("#!/bin/sh\n").nth(1).unwrap().split("  - path:").next().unwrap();
+        assert!(script.contains("      set -eu\n"));
+        // Without an NVMe device: nothing changes. With one: mount first, then AOF, then the success line.
+        let (none, mount, aof, done) = (
+            script.find(DATA_NONE_MARKER).unwrap(),
+            script.find("mount -o").unwrap(),
+            script.find("appendfsync always").unwrap(),
+            script.find(DATA_MARKER).unwrap(),
+        );
+        assert!(none < mount && mount < aof && aof < done, "{script}");
+        assert!(script[..none].contains("if [ -z \"$nvme\" ]"), "{script}");
+        assert!(script.matches(DATA_FAILED_MARKER).count() >= 2, "{script}");
+        // The data-disk unit is part of the stamp, so changing it prepares the guest again.
+        assert!(stamp("a").contains("sifrdb-redis-data"));
+    }
+
+    #[test]
+    fn the_data_disk_is_nvme_behind_a_root_port_with_host_flushes() {
+        let args = data_disk_args(Path::new("/t/r.img")).join(" ");
+        assert_eq!(
+            args,
+            "-drive if=none,id=data0,format=raw,file=/t/r.img \
+             -device pcie-root-port,id=rp1,bus=pcie.0,chassis=2,slot=2 \
+             -device nvme,serial=redisdata,drive=data0,bus=rp1"
+        );
+        // A flush must reach the host: no snapshot, no cache mode that drops flushes.
+        assert!(!args.contains("snapshot") && !args.contains("cache="));
+        let log = Path::new("/t/s.log");
+        let cmd =
+            guest_command(Path::new("/t/g.qcow2"), true, Some(Path::new("/t/r.img")), ("user,id=n0", "nic"), None, log)
+                .unwrap();
+        let line: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let line = line.join(" ");
+        assert!(line.contains("if=virtio,format=qcow2,snapshot=on,file=/t/g.qcow2"), "{line}");
+        assert!(line.ends_with(&args), "{line}");
+        let without = guest_command(Path::new("/t/g.qcow2"), true, None, ("user,id=n0", "nic"), None, log).unwrap();
+        assert!(!without.get_args().any(|a| a.to_string_lossy().contains("data0")));
+    }
+
+    #[test]
+    fn the_data_disk_state_comes_from_the_serial_log() {
+        let ok = format!("boot\n[  3.1] x\n{DATA_MARKER} /dev/nvme0n1 (ext4), appendonly yes, appendfsync always\r\n");
+        assert_eq!(
+            data_disk_state(&ok).unwrap(),
+            format!("{DATA_MARKER} /dev/nvme0n1 (ext4), appendonly yes, appendfsync always")
+        );
+        let failed = format!("x\n{DATA_FAILED_MARKER} no /dev/nvme0n1 after 30 s\n");
+        assert!(data_disk_state(&failed).unwrap_err().contains("no /dev/nvme0n1 after 30 s"));
+        assert!(data_disk_state(&format!("{DATA_NONE_MARKER}\n")).unwrap_err().contains("no NVMe device"));
+        assert!(data_disk_state("").unwrap_err().contains("no `"));
+    }
+
+    #[test]
+    fn persistence_is_read_from_info_and_config() {
+        assert_eq!(persistence_of("1", "always"), "aof-always");
+        assert_eq!(persistence_of("1\r", "everysec"), "aof-everysec");
+        assert_eq!(persistence_of("0", "always"), "none");
+        let reply = b"*2\r\n$11\r\nappendfsync\r\n$6\r\nalways\r\n";
+        assert_eq!(bulk_array_reply(reply).unwrap(), Some(vec!["appendfsync".to_owned(), "always".to_owned()]));
+        for cut in 0..reply.len() {
+            assert_eq!(bulk_array_reply(&reply[..cut]).unwrap(), None, "{cut}");
+        }
+        assert_eq!(bulk_array_reply(b"*0\r\n").unwrap(), Some(vec![]));
+        assert!(bulk_array_reply(b"-ERR unknown\r\n").unwrap_err().contains("not an array"));
+        assert!(bulk_array_reply(b"*1\r\n:1\r\n").unwrap_err().contains("not a bulk string"));
     }
 
     fn body(response: &[u8]) -> (String, String) {
