@@ -170,6 +170,11 @@ pub fn summary(c: &CoreCounters) -> Value {
         "remote_wait_ms_mean": per(get(w, "remote_wait_ns"), remote) / NS_PER_MS,
         "stalled": get(w, "stalled"),
         "local_busy": get(w, "local_busy"),
+        // The shared device flush (roadmap 7.5b): flushes joined (batches, table and manifest writes), device flushes
+        // led; over the total, joins per device flush is how many writers one host flush carried.
+        "flush_joins": get(w, "flush_joins"),
+        "flush_led": get(w, "flush_led"),
+        "joins_per_flush": per(get(w, "flush_joins"), get(w, "flush_led")),
         "table_reads": get(l, "reads"),
         "blocks_read": get(l, "blocks_read"),
         "table_read_ms_mean": per(get(l, "read_ns"), get(l, "reads")) / NS_PER_MS,
@@ -192,12 +197,14 @@ pub fn guest_json(cores: &Report) -> Value {
 /// The `guest` objects as a table, one row per case (`rows`: the case's key and its object, if any), from the totals.
 pub fn table(rows: &[(String, Option<&Value>)]) -> String {
     let mut s = format!(
-        "{:<22} {:>7} {:>6} {:>13} {:>13} {:>7} {:>7} {:>8} {:>7} {:>7} {:>7} {:>7}\n",
+        "{:<22} {:>7} {:>6} {:>13} {:>13} {:>7} {:>5} {:>7} {:>7} {:>8} {:>7} {:>7} {:>7} {:>7}\n",
         "case",
         "batches",
         "rec/b",
         "write ms m/x",
         "flush ms m/x",
+        "flushes",
+        "j/fl",
         "waits L",
         "waits R",
         "wait ms",
@@ -220,14 +227,16 @@ pub fn table(rows: &[(String, Option<&Value>)]) -> String {
             0.0
         };
         s.push_str(&format!(
-            "{key:<22} {:>7.0} {:>6.1} {:>6.2}/{:<6.2} {:>6.2}/{:<6.2} {:>7.0} {:>7.0} {:>8.2} {:>7.0} {:>7.0} {:>7.0} \
-             {:>7.0}\n",
+            "{key:<22} {:>7.0} {:>6.1} {:>6.2}/{:<6.2} {:>6.2}/{:<6.2} {:>7.0} {:>5.2} {:>7.0} {:>7.0} {:>8.2} {:>7.0} \
+             {:>7.0} {:>7.0} {:>7.0}\n",
             f("batches"),
             f("records_per_batch"),
             f("write_ms_mean"),
             f("write_ms_max"),
             f("flush_ms_mean"),
             f("flush_ms_max"),
+            f("flush_led"),
+            f("joins_per_flush"),
             local,
             remote,
             wait_ms,
@@ -337,11 +346,15 @@ mod tests {
 
     #[test]
     fn the_table_has_a_row_per_case_and_says_when_a_report_is_missing() {
-        let g = guest_json(&vec![core(&[("batches", 2), ("records", 30), ("local_waits", 1)], &[("reads", 7)])]);
+        let g = guest_json(&vec![core(
+            &[("batches", 2), ("records", 30), ("local_waits", 1), ("flush_joins", 9), ("flush_led", 4)],
+            &[("reads", 7)],
+        )]);
+        assert_eq!(g["total"]["joins_per_flush"], 2.25);
         let t = table(&[("SET c1 P1".to_owned(), Some(&g)), ("GET c1 P1".to_owned(), None)]);
         let lines: Vec<&str> = t.lines().collect();
         assert_eq!(lines.len(), 3, "{t}");
-        assert!(lines[1].starts_with("SET c1 P1") && lines[1].contains("15.0"), "{t}");
+        assert!(lines[1].starts_with("SET c1 P1") && lines[1].contains("15.0") && lines[1].contains(" 2.25 "), "{t}");
         assert!(lines[2].contains("no guest report"), "{t}");
     }
 
@@ -368,6 +381,8 @@ mod tests {
             "remote_wait_ns",
             "stalled",
             "local_busy",
+            "flush_joins",
+            "flush_led",
         ] {
             assert!(wal.contains(&format!(" {name}={{}}")) || wal.contains(&format!("{{}}: {name}={{}}")), "{name}");
         }

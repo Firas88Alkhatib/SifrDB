@@ -25,6 +25,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use nvme_core::io::{LbaRange, max_blocks};
 use spin::Mutex;
 
+pub use super::group::flush_shared;
 use super::{
     Controller, NvmeError, ShutdownReport,
     io::{self, IO_ENTRIES, IoQueue, QueueCell, QueueSpec},
@@ -335,5 +336,27 @@ pub fn installed() -> Option<u64> {
     match &*STORAGE.lock() {
         State::Running(s) => Some(s.installed),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use core::sync::atomic::Ordering;
+
+    use super::{VOLATILE_CACHE, flush_shared};
+    use crate::{drivers::nvme::group, reactor::block_on};
+
+    /// Without a volatile write cache a completed write is durable: `flush_shared` returns `Ok` at once, joins nothing
+    /// and submits no device flush (with one it would join, and without a running queue fail with `NoQueue`).
+    #[test_case]
+    fn group_without_a_volatile_cache_flush_shared_is_a_no_op() {
+        let was = VOLATILE_CACHE.swap(false, Ordering::Relaxed);
+        let (sub, stats) = (group::submitted(), group::stats());
+        let r = block_on(flush_shared());
+        let (sub_after, stats_after) = (group::submitted(), group::stats());
+        VOLATILE_CACHE.store(was, Ordering::Relaxed);
+        assert_eq!(r, Ok(()));
+        assert_eq!(sub_after, sub, "a device flush was submitted without a volatile cache");
+        assert_eq!(stats_after, stats, "the group was joined without a volatile cache");
     }
 }

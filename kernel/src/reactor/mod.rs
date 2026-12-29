@@ -184,6 +184,8 @@ pub(crate) struct Reactor {
     /// Inside a device's `poll` or the sleep hooks: installing or removing one is refused
     /// (`DevicePollError::InPoll`).
     polling_device: Cell<bool>,
+    /// Live [`LoopHold`]s: tasks of this core that other cores wait on; `block_on` does not return while any is live.
+    holds: Cell<u32>,
 }
 
 /// What `arm_timer` last armed.
@@ -443,6 +445,7 @@ impl Reactor {
             ptr::addr_of_mut!((*p).has_device).write(Cell::new(0));
             ptr::addr_of_mut!((*p).device_woke).write(Cell::new(false));
             ptr::addr_of_mut!((*p).polling_device).write(Cell::new(false));
+            ptr::addr_of_mut!((*p).holds).write(Cell::new(0));
         }
     }
 
@@ -998,6 +1001,7 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     let mut idle = Idle::new();
     let output = loop {
         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            finish_holds(reactor, serve_calls);
             break output;
         }
         loop {
@@ -1017,6 +1021,77 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     };
     reactor.blocking.set(false);
     output
+}
+
+/// Most time the BSP's `block_on` keeps running its loop after its future completed, for [`LoopHold`]s: well below
+/// `CALL_TIMEOUT` (a joined flush completes within two device flushes, milliseconds).
+const HOLD_LIMIT: Duration = Duration::from_secs(2);
+
+const _: () = assert!(
+    HOLD_LIMIT.as_nanos() * 2 <= call::CALL_TIMEOUT.as_nanos(),
+    "reactor: HOLD_LIMIT must stay well below CALL_TIMEOUT"
+);
+
+/// Keeps a core's `block_on` from returning while a task of this core holds something other cores wait on (in the
+/// kernel: a shared flush it joined, `nvme::group`; the flush completes only when this core polls its queue). On an AP
+/// the run loop polls tasks all the time; on the BSP, whose tasks run only inside `block_on`, a `block_on` that
+/// returned with such a task still pending would stall the other cores until the BSP's next `block_on` (or for good,
+/// if the BSP then waits for one of them in a `run_on`). Counted on every core, honoured only by the BSP's `block_on`
+/// (`finish_holds`). Not `Send`: dropped on the core that took it.
+pub struct LoopHold {
+    reactor: Option<&'static Reactor>,
+    _core: core::marker::PhantomData<*const ()>,
+}
+
+impl LoopHold {
+    /// Takes a hold on this core's loop (nothing before `reactor::init`).
+    pub fn new() -> LoopHold {
+        let reactor = local();
+        if let Some(r) = reactor {
+            r.holds.set(r.holds.get() + 1);
+        }
+        LoopHold { reactor, _core: core::marker::PhantomData }
+    }
+}
+
+impl Default for LoopHold {
+    fn default() -> LoopHold {
+        LoopHold::new()
+    }
+}
+
+impl Drop for LoopHold {
+    fn drop(&mut self) {
+        if let Some(r) = self.reactor {
+            r.holds.set(r.holds.get() - 1);
+        }
+    }
+}
+
+/// `block_on`'s future completed: on the BSP, runs the loop on while a [`LoopHold`] is live (at most [`HOLD_LIMIT`]).
+/// Only the BSP: an AP's run loop polls its tasks anyway once the `run_on` handler that called `block_on` returns, and
+/// holding there could make the handler outlast its caller's `CALL_TIMEOUT`, or wait in a cycle (AP X in a `run_on` to
+/// Y, not polling, while Y's handler waits on a flush X leads). CPU index 0 is the BSP.
+fn finish_holds(reactor: &'static Reactor, serve_calls: bool) {
+    if reactor.me != 0 || reactor.holds.get() == 0 {
+        return;
+    }
+    let deadline = time::now() + HOLD_LIMIT;
+    while reactor.holds.get() > 0 {
+        if time::now() >= deadline {
+            error!(
+                "reactor: CPU {}: block_on returns with {} loop holds live: other cores wait on this core's flush",
+                reactor.me,
+                reactor.holds.get()
+            );
+            #[cfg(any(test, debug_assertions))]
+            panic!("reactor: block_on outlasted HOLD_LIMIT with a loop hold live");
+            #[cfg(not(any(test, debug_assertions)))]
+            return;
+        }
+        reactor.turn(serve_calls);
+        core::hint::spin_loop();
+    }
 }
 
 /// A device a core polls on every pass of its reactor loop (ADR 0003: NICs and disks are polled, not interrupt

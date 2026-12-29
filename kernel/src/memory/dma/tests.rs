@@ -511,18 +511,35 @@ fn oom_probe(class_index: usize) -> u64 {
     if start.chunks == start.max_chunks {
         return PROBE_AT_CAP;
     }
-    let mut held: Vec<DmaBuf> = Vec::with_capacity(start.free_local + 1);
-    for _ in 0..start.free_local {
+    // Every buffer the pool's chunks hold comes out: the free ones, and the rest of a chunk not carved to its end (a
+    // test that runs early finds one), so the next `alloc` must grow.
+    let per_chunk = Size2MiB::SIZE as usize / class.size();
+    let mut held: Vec<DmaBuf> = Vec::with_capacity(start.free_local + per_chunk + 1);
+    loop {
+        let s = stats(class).expect("pools up");
+        if s.free_local == 0 && s.carved == s.chunks * per_chunk {
+            break;
+        }
+        assert!(held.len() < held.capacity(), "CPU {me}: more {class:?} buffers than its chunks hold");
         held.push(alloc(class).expect("a carved buffer"));
     }
     let empty = stats(class).expect("pools up");
-    assert_eq!((empty.free_local, empty.chunks), (0, start.chunks), "CPU {me}: taking carved buffers grew the pool");
+    assert_eq!(empty.chunks, start.chunks, "CPU {me}: taking carved buffers grew the pool");
     // 4 GiB of guest memory is at most 2048 huge frames.
     let frames = get_frame_allocator();
     let mut huge: Vec<x86_64::structures::paging::PhysFrame<Size2MiB>> = Vec::with_capacity(4096);
-    while let Some(frame) = frames.allocate::<Size2MiB>() {
-        assert!(huge.len() < huge.capacity(), "CPU {me}: more 2 MiB frames than the guest has");
-        huge.push(frame);
+    // LLFree may refuse once while it still has frames (another tree or this core's reservation is tried on the next
+    // call; a test that runs early sees it): empty means several refusals in a row.
+    let mut refusals = 0;
+    while refusals < 8 {
+        match frames.allocate::<Size2MiB>() {
+            Some(frame) => {
+                assert!(huge.len() < huge.capacity(), "CPU {me}: more 2 MiB frames than the guest has");
+                huge.push(frame);
+                refusals = 0;
+            }
+            None => refusals += 1,
+        }
     }
     let refused = alloc(class).err();
     let region = DmaRegion::new(Size2MiB::SIZE as usize, RegionAlign::Huge).err();

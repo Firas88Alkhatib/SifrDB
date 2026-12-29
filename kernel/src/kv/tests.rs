@@ -16,6 +16,7 @@ use core::{
 
 use smoltcp::storage::RingBuffer;
 
+mod group;
 mod hardening;
 mod lsm;
 mod wal;

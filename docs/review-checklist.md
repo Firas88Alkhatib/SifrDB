@@ -157,3 +157,7 @@ these issues are fixed before review instead of after it. Add an item when a rev
   the input that can end it (a DEL while full, a new waiter, a freed extent) wakes that task by name, and the flag is
   cleared by every event that changes the verdict, not only by the one that set it (else a lost wakeup leaves the
   core refused for good).
+- A wait added to `block_on` or to a `run_on` handler applies only where it is needed (the BSP) and is bounded well
+  below `CALL_TIMEOUT`, else a cross-core call times out or two cores wait on each other.
+- A shared protocol that names a peer to act (a leader handoff) makes that peer's polling a liveness dependency of
+  every core: list what can stop it from polling (a long handler, a stopped core, a capped wait) and test each.

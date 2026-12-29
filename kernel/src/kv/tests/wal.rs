@@ -16,7 +16,7 @@ use crate::{
     dma::{self, DmaBuf, SizeClass},
     drivers::{
         block::BlockDevice,
-        nvme::{self, io::disk, storage},
+        nvme::{self, group, io::disk, storage},
     },
     kv::{
         lsm, seed,
@@ -74,6 +74,10 @@ impl Drop for Session {
             lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
             wal::FREE_LIMIT[c].store(0, Ordering::SeqCst);
         }
+        group::HOLD_UNTIL.store(0, Ordering::SeqCst);
+        group::PERMITS.store(0, Ordering::SeqCst);
+        group::FAIL_NEXT.store(false, Ordering::SeqCst);
+        group::SCAN_ONCE.store(0, Ordering::SeqCst);
         wal::set_on(false);
         for c in 0..cpu_count() {
             run_on(c, stop_here, 0).expect("run_on");
@@ -106,7 +110,7 @@ fn recover_here(_: usize) -> u64 {
     }
 }
 
-fn stop_here(_: usize) -> u64 {
+pub(super) fn stop_here(_: usize) -> u64 {
     wal::stop_here();
     0
 }
@@ -448,7 +452,7 @@ fn write_super_page(c: usize, bytes: &[u8]) {
         page.as_bytes_mut()[..bytes.len()].copy_from_slice(bytes);
         let mut p = [Some(page)];
         block_on(d.write(0, (superblock::SUPER_BYTES / d.block_size() as usize) as u64, &mut p)).expect("write");
-        block_on(d.flush()).expect("flush");
+        block_on(storage::flush_shared()).expect("flush");
         1
     }
     run_on(c, on, &bytes as *const &[u8] as usize).expect("run_on");
@@ -555,16 +559,16 @@ fn wal_off_tags_nothing() {
 // the disk, replay over the memory cap.
 
 /// One client connection of a multi-connection test: its pipe, the input still to feed and the reply bytes so far.
-struct Client {
+pub(super) struct Client {
     conn: Conn,
     pipe: MemPipe,
     input: Vec<u8>,
     fed: usize,
-    out: Vec<u8>,
+    pub(super) out: Vec<u8>,
 }
 
 impl Client {
-    fn new(input: Vec<u8>) -> Client {
+    pub(super) fn new(input: Vec<u8>) -> Client {
         // 64 KiB: `MemPipe` leaks its ring, and the heap is shared by every test.
         Client { conn: Conn::new(cpu_count()), pipe: MemPipe::new(1 << 16, usize::MAX), input, fed: 0, out: Vec::new() }
     }
@@ -575,7 +579,7 @@ impl Client {
 }
 
 /// `passes` reactor passes over every client (one `Shared`, as one core's server).
-fn drive(clients: &mut [Client], sh: &mut Shared, passes: usize) {
+pub(super) fn drive(clients: &mut [Client], sh: &mut Shared, passes: usize) {
     block_on(async {
         for _ in 0..passes {
             for c in clients.iter_mut() {
@@ -595,7 +599,12 @@ fn drive(clients: &mut [Client], sh: &mut Shared, passes: usize) {
 }
 
 /// Drives the clients until `done` holds (checked between rounds of passes, outside `block_on`); panics after 30 s.
-fn drive_until(clients: &mut [Client], sh: &mut Shared, what: &str, mut done: impl FnMut(&[Client]) -> bool) {
+pub(super) fn drive_until(
+    clients: &mut [Client],
+    sh: &mut Shared,
+    what: &str,
+    mut done: impl FnMut(&[Client]) -> bool,
+) {
     let deadline = crate::time::now() + crate::time::Duration::from_secs(30);
     loop {
         drive(clients, sh, 20);
@@ -943,7 +952,7 @@ fn log_sector(c: usize, seq: u64, page: &mut Vec<u8>, write: bool) {
         if a.write {
             p[0].as_mut().expect("page").as_bytes_mut().copy_from_slice(a.page);
             block_on(d.write(lba, per, &mut p)).expect("write");
-            block_on(d.flush()).expect("flush");
+            block_on(storage::flush_shared()).expect("flush");
         } else {
             block_on(d.read(lba, per, &mut p)).expect("read");
             a.page.clear();
@@ -967,7 +976,7 @@ fn blank_manifest(c: usize) {
             p[0].as_mut().expect("page").as_bytes_mut().fill(0);
             block_on(d.write(lba, per, &mut p)).expect("write");
         }
-        block_on(d.flush()).expect("flush");
+        block_on(storage::flush_shared()).expect("flush");
         1
     }
     run_on(c, on, 0).expect("run_on");

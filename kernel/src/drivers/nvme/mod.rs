@@ -40,6 +40,7 @@
 //! queue: its rings, the data pages of commands still in flight and their PRP lists are freed only after the
 //! confirmed reset and leaked otherwise (`io` module docs).
 
+pub mod group;
 pub mod io;
 pub mod storage;
 

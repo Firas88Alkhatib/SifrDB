@@ -1422,9 +1422,10 @@ async fn write_bytes(d: &Disk, lba: u64, bytes: &[u8], pages: &mut Pages) -> Res
     Ok(())
 }
 
-/// Makes the writes so far durable (no-op without a volatile write cache).
-async fn flush_disk(d: &Disk) -> Result<(), IoError> {
-    if storage::volatile_cache() { d.flush().await } else { Ok(()) }
+/// Makes the writes so far durable: the device flush shared by every core (`nvme::group`; a no-op without a volatile
+/// write cache).
+async fn flush_disk() -> Result<(), IoError> {
+    storage::flush_shared().await
 }
 
 /// A table read's buffer: one page kept for one-page blocks, a contiguous copy for larger ones; and the copy of a
@@ -1523,7 +1524,7 @@ async fn do_io(
     let d = disk().ok_or(IoError::NoQueue)?;
     let Some(req) = cell.with(|l| get(l)).flatten() else { return Ok(()) };
     match req {
-        IoReq::Flush => flush_disk(&d).await,
+        IoReq::Flush => flush_disk().await,
         IoReq::Write { lba, len } => {
             let bs = d.block_size() as usize;
             let mut at = 0;
@@ -2946,7 +2947,7 @@ pub(crate) fn remove_tables_now(engine: &mut Engine, d: Disk) -> Result<usize, &
         let req = req_of(commit.io(engine));
         let r = match req {
             None => Ok(()),
-            Some(IoReq::Flush) => block_on(flush_disk(&d)),
+            Some(IoReq::Flush) => block_on(flush_disk()),
             Some(IoReq::Write { lba, .. }) => {
                 let Some(::lsm::Io::Write { bytes, .. }) = commit.io(engine) else { return Err("no write") };
                 let bytes: Vec<u8> = bytes.to_vec();

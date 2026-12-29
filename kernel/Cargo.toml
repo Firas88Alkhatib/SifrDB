@@ -55,6 +55,11 @@ harness = false
 name = "block_on_task"
 harness = false
 
+# Expected-panic test: dropping a shared device flush while it waits (roadmap 7.5b, `nvme::group`).
+[[test]]
+name = "group_drop_waiter"
+harness = false
+
 [[test]]
 name = "block_on_in_poll"
 harness = false
@@ -158,6 +163,8 @@ wal = { path = "../crates/wal" }
 # The LSM engine's logic (roadmap 7.3a): manifest, extents, flush, point reads, recovery; the kernel does its I/O
 # (roadmap 7.3b-ii, `kv::lsm`).
 lsm = { path = "../crates/lsm" }
+# The shared device flush (roadmap 7.5b, ADR 0011): cores whose writes completed join one flush (`nvme::group`).
+flushgroup = { path = "../crates/flushgroup" }
 # The TCP/IP stack (roadmap 4.2, ADR 0004): one interface and socket set per core over a virtio-net queue pair. No
 # `std`/`alloc`/`log` (sockets and buffers live in memory the kernel owns); Ethernet, IPv4 and TCP only. Its const
 # configuration is set with its cargo features (never `[env]`, which would leak into host crates).

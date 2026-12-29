@@ -42,8 +42,13 @@
 //! # Group commit
 //!
 //! A task per core, the committer: whenever records are pending and no batch is in flight, it seals the active batch,
-//! writes it (one command per run, split at MDTS by the queue), flushes it if the controller has a volatile write
-//! cache (Identify VWC; QEMU's has one), and completes it: the durable LSN moves, held replies go out. Records
+//! writes it (one command per run, split at MDTS by the queue), makes it durable if the controller has a volatile
+//! write cache (Identify VWC; QEMU's has one), and completes it: the durable LSN moves, held replies go out. The flush
+//! is shared by every core (`nvme::group::flush_shared`, ADR 0011): once its batch's writes completed, the committer
+//! joins the next device flush any core submits (or submits it, when none is in flight); one flush makes every joined
+//! core's batch durable, so the cores' flushes no longer queue up on the host one per batch. A flush that was already
+//! in flight when the batch's writes completed does not count. A failed group flush fails the log of every core that
+//! waited for it, as described next. Records
 //! appended meanwhile go to the other buffer: the next batch. Batch buffers are lists of 4 KiB DMA pages (one per log
 //! sector) taken from the core's pool as appends need them, so a batch holds any record a request can carry (up to
 //! [`BATCH_SECTORS`] sectors, 8 MiB) while small batches use one page; after a batch completes its buffer keeps
@@ -472,7 +477,8 @@ pub(crate) fn count_local_waits(n: u64, ns: u64) {
 }
 
 /// Prints this core's WAL counters as one `key=value` line after [`WAL_REPORT`] (the quiet-period report,
-/// `kv::report_storage`), then resets the largest write and flush times. Nothing without a log.
+/// `kv::report_storage`), with the shared flush's (`nvme::group::GroupStats`: every flush of the core, tables and
+/// manifest included), then resets the largest write and flush times. Nothing without a log.
 #[cold]
 pub fn print_report() {
     let Some(s) = here().and_then(|c| {
@@ -485,10 +491,11 @@ pub fn print_report() {
     }) else {
         return;
     };
+    let g = crate::drivers::nvme::group::stats();
     s_println!(
         "{WAL_REPORT}{}: batches={} records={} sectors={} commit_ns={} write_ns={} write_max_ns={} flush_ns={} \
          flush_max_ns={} local_waits={} local_wait_ns={} remote_waits={} remote_wait_ns={} held={} stalled={} \
-         local_busy={}",
+         local_busy={} flush_joins={} flush_led={} flush_carried={} flush_errors={}",
         get_cpu_id(),
         s.batches,
         s.records,
@@ -504,7 +511,11 @@ pub fn print_report() {
         s.remote_wait_ns,
         s.held,
         s.stalled,
-        s.local_busy
+        s.local_busy,
+        g.joins,
+        g.led,
+        g.carried,
+        g.errors
     );
 }
 
@@ -990,7 +1001,9 @@ async fn write_batch(
     let written = time::now().as_nanos();
     let mut times = BatchTimes { write: written.saturating_sub(begin), flush: 0 };
     if storage::volatile_cache() {
-        disk.flush().await?;
+        // Shared with the other cores' flushes (`nvme::group`, ADR 0011): one device flush carries every core whose
+        // batch was written before it was submitted.
+        storage::flush_shared().await?;
         times.flush = time::now().as_nanos().saturating_sub(written);
     }
     Ok(times)
@@ -1195,7 +1208,7 @@ fn write_super(d: &Disk, sb: &Superblock) -> Result<(), IoError> {
     sb.encode(crc(), p.as_bytes_mut());
     let mut pages = [Some(p)];
     block_on(d.write(0, blocks, &mut pages))?;
-    block_on(d.flush())
+    block_on(storage::flush_shared())
 }
 
 /// On each core (`run_on`): its geometry and superblock into its `CoreBoot` (`arg`).

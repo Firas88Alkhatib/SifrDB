@@ -1921,3 +1921,38 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     `e2e_crash::...a_reply_read_after_the_crash_flag...` (2 of 80 under 16 parallel copies): the fake server closed
     both directions with commands unread, so the reset could discard its `+OK`; it now closes only its side and
     reads until the writer closes (0 of 160).
+
+### 7.5b Shared log flush
+
+- [ ] **7.5b Shared log flush** (draft by the implementer; KVM under WSL2, slirp). New crate `crates/flushgroup`
+  ([ADR 0011](decisions/0011-shared-log-flush.md)).
+  - Design. Every device flush of the kernel goes through `nvme::group::flush_shared` (log batches, table and manifest
+    commits, superblocks; `storage::flush_shared`). A client (4 per core: committer, flusher, compactor, a boot step)
+    joins with a CAS on one state word (`seq | pending | in flight`): idle, it leads (submits on its own queue); else it
+    waits for the next flush, the one in flight not counting. On completion the leader publishes the result to the
+    waiters of its sequence (`fetch_max` on each client's result word, then an `AtomicWaker`-style slot) and, when
+    clients joined meanwhile, submits the next flush in the same CAS and names one of them its leader (a claim bit set
+    by CAS on its target, which also covers a joiner still in its CAS loop). Deviation from the ADR: the completing
+    leader hands the next flush to a waiter instead of leading it itself, so a busy leader's own committer is never held
+    by the others' flushes (the alternative, a lead task per core, stalls the BSP, whose tasks run only in `block_on`).
+    `reactor::LoopHold`: the BSP's `block_on` does not return while the BSP has a joined flush (at most 2 s). A
+    dropped leader abandons (its waiters join again); a dropped waiter panics (kernel futures are never dropped
+    mid-flush; `kernel/tests/group_drop_waiter.rs`).
+  - Tests: unit tests, a proptest model (released only by a flush submitted after the join, no lost wake or leader),
+    loom (2-3 clients: early release, handoff incl. a tentative join named leader, overlapping completions, a reused
+    slot, an error reaching each waiter, abandon; ~1 min), miri; QEMU `group_*` (shared flushes, held flush with
+    permits, a failed flush, stops while leading or waiting, a dropped leader, `Next::Me`, the BSP's hold). Loom
+    found a late stale result overwriting a newer one (hence `fetch_max`; 4 models fail with a plain store); the
+    claim CAS for a tentative joiner came from review of the design.
+  - Numbers (`bench --wal on`, one run, against `bench/baseline-wal.json`; Redis `appendfsync always`): SET c1 P1 266
+    → 250 rps (Redis 250), c12 P1 684 → 1026 (1305), c1 P16 1997 → 1997 (4356), c12 P16 4671 → 11265 (17410), c8 P16
+    3545 → 9822 (14191); p99 at c12 P16 53 → 23 ms (Redis 11). A host flush now carries 1.7-1.96 joins (c12 P16: 2554
+    batches in 1303 device flushes); a core's flush wait is 5.3-5.7 ms (about one flush in flight plus its own).
+  - Follow-ups (M9): joins per flush stay near 2, not 4: a core released by a flush seals and writes its next batch
+    (0.5-0.9 ms) before it can join, so it often misses the flush handed on at once. Candidates: the new leader waits
+    briefly (bounded by about a write time) while other cores have batches in flight, or the committer writes its next
+    batch while the flush runs. SET c1 P16 is unchanged (one core: nothing to share).
+  - Gate: `memory::dma::...pools_report_out_of_memory...` failed when it ran early (alone, or in shard 0 since the
+    split): its pool still had a partly carved chunk, and LLFree refused a huge frame once while it still had some. The
+    probe now carves the pool's chunks to the end first and takes frames until 8 refusals in a row. `ci --full` (end of
+    M7): 15 of 15, loom and miri over every crate; debug lib shards 38/57 s.

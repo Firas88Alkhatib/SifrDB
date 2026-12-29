@@ -19,7 +19,8 @@ heap (`crates/heap`, 7.1b), the SSTable format (`crates/sstable`, 7.2), fuzzing 
 freeze, sequencer, merge scan; 7.3b-i) and the LSM in the kernel (flush task per core, WAL reuse, asynchronous table
 reads, recovery from manifest + WAL; 7.3b-ii) and the compaction and block cache logic (`crates/lsm`, host only;
 7.4a) and the compaction task per core and the block cache in the kernel (7.4b-i) and the durable path benchmark
-(`bench --wal on`, 7.4b-ii) are done; next: roadmap 7.5 (durable write throughput).
+(`bench --wal on`, 7.4b-ii), the durable path diagnosis (7.5a) and the shared log flush (`crates/flushgroup`, ADR 0011;
+7.5b) are done: M7 is complete; next: roadmap M8 (completing the string commands).
 Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work
@@ -94,7 +95,8 @@ the brief); briefs to agents point to files instead of pasting them.
   4 KiB-page data blocks with prefix-compressed keys, a block index, a cache-line-blocked bloom filter, a footer; a
   streaming builder and I/O-free decoders) and `lsm` (the LSM engine's logic without I/O: the manifest in two halves,
   the extent allocator of the table area, flush, point reads and recovery as step machines, a bounded-step sort; the
-  range layout itself is `wal::superblock::layout`);
+  range layout itself is `wal::superblock::layout`) and `flushgroup` (the device flush shared by every core: join,
+  lead or wait, handoff of the next flush to a waiter, lock-free waker slots; ADR 0011);
   loom models under `--cfg loom`). The kernel is a library
   (`kernel/src/lib.rs`, crate `sifrdb_kernel`: all modules, `BOOTLOADER_CONFIG`, `init`, `testing`) plus a thin bin
   (`kernel/src/main.rs`). Kernel tests: `#[test_case]` unit tests inside the module they test (run by the lib's test
@@ -180,7 +182,7 @@ exits 0. While iterating use `cargo xtask check` (seconds).
 0001 Redis KV first, SQL later · 0002 per-core WAL + LSM · 0003 NVMe + virtio-net, polled · 0004 smoltcp per core ·
 0005 Seastar-style shared-nothing · 0006 host + QEMU + E2E + fuzz tests · 0007 beat Redis on the same VM shape ·
 0008 cargo xtask, local only · 0009 device interrupts only while a core is idle · 0010 LSM data model (memory holds
-only recent writes) and the layout of a core's range.
+only recent writes) and the layout of a core's range · 0011 one device flush shared by the cores' logs.
 
 ## Still open
 
