@@ -44,10 +44,13 @@
 //!
 //! # Commands over several cores
 //!
-//! A multi-key EXISTS, DBSIZE and KEYS send their parts to every core at once (`Fan`). A multi-key DEL and FLUSHALL
-//! *walk* their cores instead (ADR 0012): one part at a time, in ascending core order (this core's in its place),
-//! each part holding its keys on its owner (`super::jobs`) until every part is applied and durable, then a one-way
-//! release to each owner. Single-key commands thus see such a write whole or not at all; a multi-key read may
+//! A multi-key EXISTS, MGET, DBSIZE and KEYS send their parts to every core at once (`Fan`). MGET's reply is written
+//! from the parts once all are in: for each key of the request the next value of its owner's part, large values
+//! straight from the owner's memory; the parts go back when it is written (or the connection died). An MGET whose
+//! keys one core owns is one plain request with one part, so the connection keeps parsing behind it. A multi-key DEL
+//! and FLUSHALL *walk* their cores instead (ADR 0012): one part at a time, in ascending core order (this core's in its
+//! place), each part holding its keys on its owner (`super::jobs`) until every part is applied and durable, then a
+//! one-way release to each owner. Single-key commands thus see such a write whole or not at all; a multi-key read may
 //! straddle it, and a crash may keep the parts of any subset of its cores. MSET walks the same way. MSETNX walks
 //! twice: a check that holds the keys if none exists (the first core where one does ends it: `:0`, nothing written),
 //! then the writes under those holds. A multi-key write whose keys one core owns needs none of this: it runs there
@@ -93,7 +96,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 
-use kvstore::Fifo;
+use kvstore::{Fifo, gather::Item};
 
 use resp::{Arg, EncodeError, Encoder, Limits, Parsed, Proto, ProtoError};
 use shard::{Cmd, ErrText, KeyHasher, Route, command};
@@ -371,8 +374,8 @@ impl Shared {
     /// A reply's loan is done with: released here if this core made it, else queued for its owner.
     fn release(&mut self, core: usize, raw: usize) {
         if core == self.me {
-            // SAFETY: a loan made on this core by `execute` (local path), given back once, after its bytes were
-            // written out.
+            // SAFETY: a release word made on this core by `execute` or a job of it (local path): one value's loan or an
+            // MGET's whole part. Given back once, after the last read of what it covers (all written out, or dropped).
             unsafe { release_local(raw) };
         } else {
             self.releases.push((core, raw));
@@ -463,6 +466,22 @@ enum Reply {
     Bulk { ptr: *const u8, len: usize, loan: Option<(usize, usize)> },
     /// KEYS's array of `count` keys: the parts the connection's fan-out collected (`Fan::keys`), streamed in order.
     Keys { count: u64 },
+    /// MGET's array whose `n` keys one core owns: its part (`Outcome::Many`). Its whole position is here (`item`: 0 the
+    /// array's header, then the items; `Slot::sent` the offset in it), since several may be queued, before a fan-out
+    /// too.
+    Many { ptr: *const Item, n: usize, raw: usize, core: usize, item: usize },
+    /// MGET's array over several cores: the values of the `n` keys at `keys` (the request's list, in the slot's home),
+    /// each the next item of its owner's part (`Fan::keys`); its position is in `Fan` (`item`, `LentPart::next`).
+    Gather { keys: *const KeyRef, n: usize },
+}
+
+/// What `Slot::write` queued of a reply.
+enum Wrote {
+    All,
+    /// Not all (`moved`: some of it now).
+    Part {
+        moved: bool,
+    },
 }
 
 /// The owned memory a request's lent arguments live in until its slot retires (module docs).
@@ -576,7 +595,7 @@ impl Slot {
         self.put(|e| e.integer(v));
     }
 
-    fn outcome(&mut self, o: Outcome) {
+    fn outcome(&mut self, o: Outcome, sh: &mut Shared) {
         match o {
             Outcome::Ok => self.simple(b"OK"),
             Outcome::Nil => self.put(|e| e.null()),
@@ -587,8 +606,19 @@ impl Slot {
                 self.reply = Reply::Bulk { ptr, len, loan: Some((core, raw)) };
                 self.state = SlotState::Ready;
             }
-            // Only a fan-out collects KEYS's parts and a walk the holds (`Fan::take`).
-            Outcome::Keys { .. } | Outcome::Held { .. } => self.error(b"ERR internal error"),
+            Outcome::Many { ptr, n, raw, core } => {
+                self.reply = Reply::Many { ptr, n, raw, core, item: 0 };
+                self.state = SlotState::Ready;
+            }
+            // Only a fan-out collects KEYS's parts and a walk the holds (`Fan::take`): a bug, yet no loan is lost.
+            Outcome::Keys { raw, core, .. } => {
+                debug_assert!(false, "kv: a KEYS part outside a fan-out");
+                if raw != 0 {
+                    sh.release(core, raw);
+                }
+                self.error(b"ERR internal error");
+            }
+            Outcome::Held { .. } => self.error(b"ERR internal error"),
         }
     }
 
@@ -605,16 +635,50 @@ impl Slot {
 
     /// The reply's data never became durable (the WAL failed): `-ERR WAL I/O error` instead, its loan given back.
     fn fail_wal(&mut self, sh: &mut Shared) {
-        if let Reply::Bulk { loan: Some((core, raw)), .. } = self.reply {
+        match self.reply {
             // Made on this core (only local replies carry a tag): released at once.
-            sh.release(core, raw);
+            Reply::Bulk { loan: Some((core, raw)), .. } | Reply::Many { raw, core, .. } => sh.release(core, raw),
+            // A fan-out's parts: `retire` gave them back before (they need room in the release queue).
+            Reply::Keys { .. } | Reply::Gather { .. } => {}
+            Reply::Bulk { loan: None, .. } | Reply::Buf => {}
         }
         self.error(super::Fail::WalIo.text());
         self.lsn = 0;
     }
 
-    /// Queues as much of the reply as fits; whether all of it is queued.
-    fn write(&mut self, pipe: &mut impl Pipe) -> bool {
+    /// Queues as much of the reply as fits (`fan`: the connection's fan-out, for the replies made of its parts);
+    /// whether all of it is queued.
+    #[inline]
+    fn write(&mut self, pipe: &mut impl Pipe, fan: &mut Fan) -> Wrote {
+        let (before, mut items) = (self.sent, 0);
+        let all = match self.reply {
+            Reply::Many { ptr, n, ref mut item, .. } => {
+                // SAFETY: the part's `n` items: its owner changes and frees nothing it lent until the loan goes back,
+                // after the reply is written.
+                let mut values = unsafe { slice::from_raw_parts(ptr, n) };
+                let from = *item;
+                let all = write_values(item, &mut self.sent, n, &mut values, pipe);
+                items = *item - from;
+                all
+            }
+            Reply::Gather { keys, n } => {
+                // SAFETY: the request's key list, in the slot's home until it retires; nothing writes it.
+                let keys = unsafe { slice::from_raw_parts(keys, n) };
+                let mut values = Gathered { keys, cores: fan.parts.len(), parts: &mut fan.keys };
+                let from = fan.item;
+                let all = write_values(&mut fan.item, &mut self.sent, n, &mut values, pipe);
+                items = fan.item - from;
+                all
+            }
+            Reply::Keys { count } => write_keys(&mut self.sent, count, &fan.keys, pipe),
+            Reply::Buf | Reply::Bulk { .. } => self.write_bulk(pipe),
+        };
+        if all { Wrote::All } else { Wrote::Part { moved: items != 0 || self.sent != before } }
+    }
+
+    /// [`write`](Self::write) of a reply in the slot's buffer or of one lent string.
+    #[inline]
+    fn write_bulk(&mut self, pipe: &mut impl Pipe) -> bool {
         match self.reply {
             Reply::Buf => {
                 if pipe.tx_room() < self.buf_len {
@@ -624,8 +688,8 @@ impl Slot {
                 debug_assert_eq!(n, self.buf_len);
                 true
             }
-            // Written by `Conn::retire` with its fan-out's parts.
-            Reply::Keys { .. } => false,
+            // `write` streams the arrays itself.
+            Reply::Keys { .. } | Reply::Many { .. } | Reply::Gather { .. } => false,
             Reply::Bulk { ptr, len, .. } => {
                 let mut hdr = [0u8; 24];
                 let mut e = Encoder::new(&mut hdr, Proto::Resp2);
@@ -809,17 +873,31 @@ enum LocalPart {
     Job(jobs::Pending),
 }
 
-/// A KEYS part: a lent value (`ptr`, `len`) of `core`, its loan `raw`.
+/// A part lent by `core` until `raw` goes back: KEYS's encoded keys (`len` bytes at `ptr`), or MGET's values (`len`
+/// [`Item`]s at `ptr`, the ones before `next` written).
 #[derive(Clone, Copy)]
-struct KeysPart {
+struct LentPart {
     ptr: *const u8,
     len: usize,
     raw: usize,
     core: usize,
+    next: usize,
 }
 
-/// A command run on several cores (multi-key EXISTS, DBSIZE and KEYS at once; multi-key DEL, MSET, MSETNX and FLUSHALL
-/// as a *walk*), at most one per connection.
+impl LentPart {
+    /// MGET: the next item to write (nil past the end: owner and requester disagree on whose a key is, a bug).
+    fn item(&self) -> Item {
+        debug_assert!(self.next < self.len, "kv: an MGET part has fewer values than keys");
+        if self.next >= self.len {
+            return Item::NIL;
+        }
+        // SAFETY: one of the part's `len` items: its owner changes and frees nothing it lent until the loan goes back.
+        unsafe { *self.ptr.cast::<Item>().add(self.next) }
+    }
+}
+
+/// A command run on several cores (multi-key EXISTS, MGET, DBSIZE and KEYS at once; multi-key DEL, MSET, MSETNX and
+/// FLUSHALL as a *walk*), at most one per connection.
 ///
 /// A walk (ADR 0012) visits its owner cores one after another in ascending core order, this core in its place: each
 /// part (a request with `jobs::HOLD_FLAG`) is admitted on its owner after the earlier commands on its keys, applied
@@ -849,16 +927,18 @@ struct Fan {
     fail: Option<Fail>,
     /// The log tag of a deferred local part (the reply waits for it).
     lsn: u64,
-    /// KEYS: keys counted, and each core's part (kept until the reply is written).
+    /// KEYS: keys counted. KEYS and MGET: each core's part (kept until the reply is written). MGET: how far the reply
+    /// is written (`Reply::Many`'s `item`).
     count: u64,
-    keys: Box<[Option<KeysPart>]>,
+    keys: Box<[Option<LentPart>]>,
+    item: usize,
     /// A walk (above), and each core's hold not released yet.
     walk: bool,
     holds: Box<[Option<Hold>]>,
     /// A walk's remote parts' log tags on their owners (0: none to wait for).
     lsns: Box<[u64]>,
     phase: Phase,
-    /// The walk's parts' request (MSETNX: its check, which its writes' are made from).
+    /// The parts' request (MSETNX: its check, which its writes' are made from).
     msg: Message,
     /// MSETNX: a check found a key.
     found: bool,
@@ -892,11 +972,10 @@ impl Fan {
             Outcome::Err(f) => self.fail = Some(f),
             Outcome::Keys { ptr, len, raw, core: owner, count } => {
                 self.count += count;
-                if raw != 0
-                    && let Some(k) = self.keys.get_mut(core)
-                {
-                    *k = Some(KeysPart { ptr, len, raw, core: owner });
-                }
+                self.keep(core, LentPart { ptr, len, raw, core: owner, next: 0 });
+            }
+            Outcome::Many { ptr, n, raw, core: owner } => {
+                self.keep(core, LentPart { ptr: ptr.cast(), len: n, raw, core: owner, next: 0 });
             }
             Outcome::Held { n, hold, lsn } => {
                 self.sum += n;
@@ -908,7 +987,20 @@ impl Fan {
                     _ => self.fail = Some(Fail::Internal),
                 }
             }
-            _ => self.fail = Some(Fail::Internal),
+            // No command run as a fan-out answers these (a bug); a loan goes back with the parts.
+            Outcome::Loan { ptr, len, raw, core: owner } => {
+                self.keep(core, LentPart { ptr, len, raw, core: owner, next: 0 });
+                self.fail = Some(Fail::Internal);
+            }
+            Outcome::Nil | Outcome::Small { .. } => self.fail = Some(Fail::Internal),
+        }
+    }
+
+    /// Keeps core `core`'s part until the reply is written (or failed): [`release_keys`](Self::release_keys).
+    fn keep(&mut self, core: usize, part: LentPart) {
+        if part.raw != 0 {
+            debug_assert!(self.keys[core].is_none(), "kv: core {core} answered twice");
+            self.keys[core] = Some(part);
         }
     }
 
@@ -933,8 +1025,8 @@ impl Fan {
         self.lsn = self.lsn.max(if let Outcome::Held { lsn, .. } = *o { lsn } else { lsn });
     }
 
-    /// Gives KEYS's loans back (queued for their owners); `false` if the release queue had no room for all (the rest
-    /// stays, retry later).
+    /// Gives the loans of KEYS's or MGET's parts back (queued for their owners); `false` if the release queue had no
+    /// room for all (the rest stays, retry later).
     fn release_keys(&mut self, sh: &mut Shared) -> bool {
         for k in self.keys.iter_mut() {
             if let Some(part) = *k {
@@ -950,7 +1042,7 @@ impl Fan {
 }
 
 /// Writes as much of KEYS's reply (`*count`, then each part's bulk strings) as fits; whether all of it is queued.
-fn write_keys(sent: &mut usize, count: u64, parts: &[Option<KeysPart>], pipe: &mut impl Pipe) -> bool {
+fn write_keys(sent: &mut usize, count: u64, parts: &[Option<LentPart>], pipe: &mut impl Pipe) -> bool {
     let mut hdr = [0u8; 24];
     let mut e = Encoder::new(&mut hdr, Proto::Resp2);
     // 24 bytes hold `*` + 20 digits + CRLF.
@@ -984,6 +1076,142 @@ fn write_keys(sent: &mut usize, count: u64, parts: &[Option<KeysPart>], pipe: &m
         }
         *sent += n;
     }
+    true
+}
+
+/// Bytes of small pieces gathered before they go to the socket.
+const OUT: usize = 1024;
+
+/// Writes pieces to a pipe, small ones gathered (one `tx_write` for many values of a few bytes).
+struct Out<'a, P: Pipe> {
+    pipe: &'a mut P,
+    /// Room left in the pipe, the bytes gathered counted: what `put` accepted always fits.
+    room: usize,
+    len: usize,
+    buf: [u8; OUT],
+}
+
+impl<P: Pipe> Out<'_, P> {
+    /// Takes as much of `data` as the pipe has room for; how much.
+    fn put(&mut self, data: &[u8]) -> usize {
+        let n = data.len().min(self.room);
+        if n > OUT - self.len {
+            self.flush();
+        }
+        if n > OUT / 2 {
+            self.flush();
+            let n = self.pipe.tx_write(&data[..n]);
+            self.room -= n;
+            return n;
+        }
+        self.buf[self.len..self.len + n].copy_from_slice(&data[..n]);
+        self.len += n;
+        self.room -= n;
+        n
+    }
+
+    fn flush(&mut self) {
+        if self.len > 0 {
+            let n = self.pipe.tx_write(&self.buf[..self.len]);
+            debug_assert_eq!(n, self.len, "kv: the pipe took less than its room");
+            self.len = 0;
+        }
+    }
+}
+
+/// The values of MGET's array, taken in order.
+trait Values {
+    /// Value `k`, the first one not [`done`](Self::done).
+    fn value(&self, k: usize) -> Item;
+    /// Value `k` is written.
+    fn done(&mut self, k: usize);
+}
+
+/// One part with every value.
+impl Values for &[Item] {
+    fn value(&self, k: usize) -> Item {
+        self[k]
+    }
+
+    fn done(&mut self, _: usize) {}
+}
+
+/// A fan-out's parts: the value of key `k` is the next item of its owner's part.
+struct Gathered<'a> {
+    keys: &'a [KeyRef],
+    cores: usize,
+    parts: &'a mut [Option<LentPart>],
+}
+
+impl Values for Gathered<'_> {
+    fn value(&self, k: usize) -> Item {
+        self.parts[shard::owner(self.keys[k].hash, self.cores)].as_ref().map_or(Item::NIL, LentPart::item)
+    }
+
+    fn done(&mut self, k: usize) {
+        if let Some(p) = &mut self.parts[shard::owner(self.keys[k].hash, self.cores)] {
+            p.next += 1;
+        }
+    }
+}
+
+/// Writes as much of MGET's array of `n` values as fits; whether all of it is queued. The position is `item` (0: the
+/// array's header, then value `item - 1`) and `sent`, the offset in it.
+///
+/// Never inlined: `retire`, which every reply goes through, would carry `Out`'s buffer in its frame.
+#[inline(never)]
+fn write_values(item: &mut usize, sent: &mut usize, n: usize, values: &mut impl Values, pipe: &mut impl Pipe) -> bool {
+    if *item > n {
+        return true;
+    }
+    let room = pipe.tx_room();
+    if room == 0 {
+        return false;
+    }
+    let mut out = Out { pipe, room, len: 0, buf: [0; OUT] };
+    while *item <= n {
+        // 24 bytes hold `*` or `$` + 20 digits + CRLF.
+        let mut hdr = [0u8; 24];
+        let mut e = Encoder::new(&mut hdr, Proto::Resp2);
+        let mut data: &[u8] = &[];
+        let mut end: &[u8] = &[];
+        if *item == 0 {
+            let _ = e.array(n);
+        } else {
+            let v = values.value(*item - 1);
+            if v.is_nil() {
+                let _ = e.null();
+            } else {
+                let _ = e.bulk_header(v.len);
+                // SAFETY: a value of a part whose loan is not given back yet: its owner changes and frees nothing it
+                // lent.
+                data = unsafe { slice::from_raw_parts(v.ptr, v.len) };
+                end = b"\r\n";
+            }
+        }
+        let h = e.len();
+        let mut from = *sent;
+        for piece in [&hdr[..h], data, end] {
+            if from >= piece.len() {
+                from -= piece.len();
+                continue;
+            }
+            let rest = &piece[from..];
+            let k = out.put(rest);
+            *sent += k;
+            if k < rest.len() {
+                out.flush();
+                return false;
+            }
+            from = 0;
+        }
+        if *item > 0 {
+            values.done(*item - 1);
+        }
+        *item += 1;
+        *sent = 0;
+    }
+    out.flush();
     true
 }
 
@@ -1070,6 +1298,7 @@ impl Conn {
                 lsn: 0,
                 count: 0,
                 keys: (0..cores).map(|_| None).collect(),
+                item: 0,
                 walk: false,
                 holds: (0..cores).map(|_| None).collect(),
                 lsns: (0..cores).map(|_| 0).collect(),
@@ -1103,6 +1332,12 @@ impl Conn {
     #[cfg(test)]
     pub(crate) fn wants_close(&self) -> bool {
         self.close
+    }
+
+    /// Parts of its fan-out (KEYS, MGET) that arrived and hold a loan.
+    #[cfg(test)]
+    pub(crate) fn parts_held(&self) -> usize {
+        self.fan.keys.iter().flatten().count()
     }
 
     /// Back to a fresh connection (the socket listens again). Only when nothing is queued.
@@ -1183,9 +1418,8 @@ impl Conn {
                         *part = Part::Idle;
                         fan.open -= 1;
                     }
-                    if fan.open == 0 {
-                        slot.nothing();
-                    }
+                    // Still a fan-out, with nothing open too: `progress` ends it, and `retire` gives the loans of the
+                    // parts that arrived back.
                 }
                 _ => {}
             }
@@ -1205,7 +1439,7 @@ impl Conn {
                 };
                 if done {
                     if self.fan.fail.is_some() && !self.fan.release_keys(sh) {
-                        // KEYS's other parts go back first (next pass if the release queue is full).
+                        // The other parts (KEYS, MGET) go back first (next pass if the release queue is full).
                         continue;
                     }
                     let fan = &self.fan;
@@ -1214,14 +1448,20 @@ impl Conn {
                     match (fan.fail, fan.op) {
                         // A core refused its part (e.g. its disk is full): the client gets that error, though the
                         // cores the walk visited before applied theirs (`Fan`: isolated, not crash-atomic).
-                        (Some(f), _) => slot.outcome(Outcome::Err(f)),
-                        (None, Op::FlushAll | Op::MSet) => slot.outcome(Outcome::Ok),
-                        (None, Op::MSetNx) => slot.outcome(Outcome::Int(i64::from(!fan.found))),
+                        (Some(f), _) => slot.error(f.text()),
+                        (None, Op::FlushAll | Op::MSet) => slot.simple(b"OK"),
+                        (None, Op::MSetNx) => slot.integer(i64::from(!fan.found)),
                         (None, Op::Keys) => {
                             slot.reply = Reply::Keys { count: fan.count };
                             slot.state = SlotState::Ready;
                         }
-                        (None, _) => slot.outcome(Outcome::Int(fan.sum)),
+                        (None, Op::GetMany) => {
+                            // Its key list, as its message names it (`keys_message`).
+                            let [keys, n, ..] = fan.msg.payload;
+                            slot.reply = Reply::Gather { keys: keys as *const KeyRef, n: n as usize };
+                            slot.state = SlotState::Ready;
+                        }
+                        (None, _) => slot.integer(fan.sum),
                     }
                 }
                 continue;
@@ -1229,7 +1469,7 @@ impl Conn {
             let slot = &mut self.slots[idx];
             if let SlotState::Job(p) = slot.state {
                 if let Some((o, lsn)) = jobs::take(p) {
-                    slot.outcome(o);
+                    slot.outcome(o, sh);
                     slot.tag(lsn);
                 }
                 continue;
@@ -1255,7 +1495,7 @@ impl Conn {
             match polled {
                 Poll::Ready(Ok(reply)) => {
                     sh.return_credit(&mut self.inflight, dst);
-                    slot.outcome(Outcome::from_reply(dst, &reply));
+                    slot.outcome(Outcome::from_reply(dst, &reply), sh);
                 }
                 Poll::Ready(Err(RequestError::Busy)) => {
                     // The reactor's table is full (other users): try again later, in order.
@@ -1265,7 +1505,7 @@ impl Conn {
                 }
                 Poll::Ready(Err(_)) => {
                     sh.return_credit(&mut self.inflight, dst);
-                    slot.outcome(Outcome::Err(Fail::Internal));
+                    slot.error(Fail::Internal.text());
                 }
                 Poll::Pending if !sent => blocked.set(dst),
                 Poll::Pending => {}
@@ -1547,35 +1787,39 @@ impl Conn {
                 if !super::wal::failed() {
                     break;
                 }
-                if matches!(slot.reply, Reply::Keys { .. }) && !self.fan.release_keys(sh) {
-                    break;
+                match slot.reply {
+                    Reply::Keys { .. } | Reply::Gather { .. } => {
+                        if !self.fan.release_keys(sh) {
+                            break;
+                        }
+                    }
+                    // `fail_wal` gives their loans back.
+                    Reply::Buf | Reply::Bulk { .. } | Reply::Many { .. } => {}
                 }
                 slot.fail_wal(sh);
             }
-            let before = slot.sent;
             if let Some(p) = pipe.as_deref_mut()
                 && !self.dead
+                && let Wrote::Part { moved } = slot.write(p, &mut self.fan)
             {
-                let all = match slot.reply {
-                    Reply::Keys { count } => write_keys(&mut slot.sent, count, &self.fan.keys, p),
-                    _ => slot.write(p),
-                };
-                if !all {
-                    worked |= slot.sent != before;
-                    break;
-                }
-            }
-            if matches!(slot.reply, Reply::Keys { .. }) && !self.fan.release_keys(sh) {
-                // Retire later (`sent` stays: nothing is written twice).
+                worked |= moved;
                 break;
             }
-            if let Reply::Bulk { loan: Some((core, raw)), .. } = slot.reply {
-                if !sh.release_room(core) {
-                    // The release queue is full and its owners' rings too: retire later (a streamed reply is not
-                    // written twice: `sent` stays).
-                    break;
+            // The loans go back. No room in the release queue (its owners' rings are full too): retire later; the reply
+            // is not written twice (its position stays at its end).
+            match slot.reply {
+                Reply::Keys { .. } | Reply::Gather { .. } => {
+                    if !self.fan.release_keys(sh) {
+                        break;
+                    }
                 }
-                sh.release(core, raw);
+                Reply::Bulk { loan: Some((core, raw)), .. } | Reply::Many { raw, core, .. } => {
+                    if !sh.release_room(core) {
+                        break;
+                    }
+                    sh.release(core, raw);
+                }
+                Reply::Bulk { loan: None, .. } | Reply::Buf => {}
             }
             let home = slot.home;
             if slot.lends {
@@ -1978,11 +2222,12 @@ impl Conn {
             Cmd::GetSet => Some((Op::GetSet, a(2), 0)),
             Cmd::Del if argc == 2 => Some((Op::Del, NONE, 0)),
             Cmd::Exists if argc == 2 => Some((Op::Exists, NONE, 0)),
-            Cmd::Del | Cmd::Exists | Cmd::MSet | Cmd::MSetNx => {
+            Cmd::Del | Cmd::Exists | Cmd::MSet | Cmd::MSetNx | Cmd::MGet => {
                 let op = match spec.cmd {
                     Cmd::Del => Op::DelMany,
                     Cmd::MSet => Op::MSet,
                     Cmd::MSetNx => Op::MSetNx,
+                    Cmd::MGet => Op::GetMany,
                     _ => Op::ExistsMany,
                 };
                 return self.fan_keys(sh, idx, op, argc, input, scratch, lin, scratch_used);
@@ -2030,7 +2275,7 @@ impl Conn {
             // Runs now, on the request's bytes where they are.
             match execute(op, Args::Key { hash, key, value, n }) {
                 Ran::Done(outcome) => {
-                    self.slots[idx].outcome(outcome);
+                    self.slots[idx].outcome(outcome, sh);
                     self.slots[idx].tag(super::wal::tag());
                     return Dispatch::Done;
                 }
@@ -2144,9 +2389,10 @@ impl Conn {
         }
     }
 
-    /// A multi-key command (DEL, EXISTS, MSET, MSETNX). Keys of this core only: run here and now. A write whose keys
-    /// one other core owns: one plain request (its owner runs it in one step: no hold). Else EXISTS runs the local keys
-    /// at once and sends the others in one request per owner core, and a write walks its owners (`Fan`).
+    /// A multi-key command (DEL, EXISTS, MSET, MSETNX, MGET). Keys of this core only: run here and now. A write or an
+    /// MGET whose keys one other core owns: one plain request (a write's owner runs it in one step: no hold). Else
+    /// EXISTS and MGET run the local keys at once and send the others in one request per owner core, and a write walks
+    /// its owners (`Fan`).
     #[allow(clippy::too_many_arguments)]
     fn fan_keys(
         &mut self,
@@ -2195,7 +2441,7 @@ impl Conn {
                 if pairs { Args::Pairs { keys, values: &sh.values[..n], cores } } else { Args::Keys { keys, cores } };
             match execute(op, args) {
                 Ran::Done(local) => {
-                    self.slots[idx].outcome(local);
+                    self.slots[idx].outcome(local, sh);
                     self.slots[idx].tag(super::wal::tag());
                     return Dispatch::Done;
                 }
@@ -2205,10 +2451,10 @@ impl Conn {
                 Ran::Defer(p) => deferred = Some(p),
             }
         }
-        // EXISTS's local part runs below, after its home is taken: a job for it first (log on or off) should it be
+        // A read's local part runs below, after its home is taken: a job for it first (log on or off) should it be
         // deferred or find no room, so nothing placed has to be taken back. (A walk's local part runs in its turn,
         // `walk_progress`.)
-        if !op.writes() && deferred.is_none() && !jobs::job_free() {
+        if any_local && !op.writes() && deferred.is_none() && !jobs::job_free() {
             return self.wal_busy(sh);
         }
         let records = n * (size_of::<KeyRef>() + if pairs { size_of::<Lent>() } else { 0 }) + 8;
@@ -2242,7 +2488,7 @@ impl Conn {
         }
         // From here the lists are only read (here and by the owners) until the slot retires.
         self.set_home(idx, home);
-        let single = remotes == 1 && !any_local && op.writes();
+        let single = remotes == 1 && !any_local && (op.writes() || op == Op::GetMany);
         // MSETNX's walk starts with its check.
         let walk = op.writes() && !single && deferred.is_none();
         let sent = if walk && op == Op::MSetNx { Op::NoneExist } else { op };
@@ -2260,6 +2506,8 @@ impl Conn {
             msg.flags |= HOLD_FLAG;
             let me = sh.me;
             self.start_walk(idx, op, |c| remote.has(c) || (c == me && any_local), msg);
+        } else if !any_local {
+            self.start_fan(idx, op, LocalPart::Done(Outcome::Ok), |c| remote.has(c), msg);
         } else {
             // SAFETY: the `n` entries were just written, and nothing writes them until the slot retires.
             let keys = unsafe { slice::from_raw_parts(list.cast_const(), n) };
@@ -2367,7 +2615,6 @@ impl Conn {
         self.start_fan(idx, op, LocalPart::Done(Outcome::Ok), |c| c != me && to(c), msg);
         let fan = &mut self.fan;
         fan.walk = true;
-        fan.msg = msg;
         if to(me)
             && let Some(part) = fan.parts.get_mut(me)
         {
@@ -2380,6 +2627,7 @@ impl Conn {
         let me = get_cpu_id();
         let fan = &mut self.fan;
         fan.op = op;
+        fan.msg = msg;
         fan.walk = false;
         fan.phase = Phase::Parts;
         fan.found = false;
@@ -2392,6 +2640,7 @@ impl Conn {
         fan.open = 0;
         fan.lsn = 0;
         fan.count = 0;
+        fan.item = 0;
         fan.keys.iter_mut().for_each(|k| *k = None);
         match local {
             LocalPart::Done(o) => fan.take(me, o),

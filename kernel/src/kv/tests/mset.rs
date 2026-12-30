@@ -913,13 +913,13 @@ enum Gone {
 }
 
 /// On this core: holds the key `arg` points to (`&[u8]`); the hold, packed.
-fn hold_here(arg: usize) -> u64 {
+pub(super) fn hold_here(arg: usize) -> u64 {
     // SAFETY: `arg` is the caller's `&[u8]`, alive until `run_on` returned.
     let key = unsafe { *(arg as *const &[u8]) };
     take_hold(&SeqKeys::One(hasher().hash(key))).pack()
 }
 
-fn unhold_here(hold: usize) -> u64 {
+pub(super) fn unhold_here(hold: usize) -> u64 {
     jobs::unhold(Hold::unpack(hold as u64));
     0
 }
@@ -1433,7 +1433,7 @@ fn mset_large_values_read_back_from_tables() {
     }
 }
 
-fn set_no_cache_here(_: usize) -> u64 {
+pub(super) fn set_no_cache_here(_: usize) -> u64 {
     lsm::set_cache_here(0);
     0
 }

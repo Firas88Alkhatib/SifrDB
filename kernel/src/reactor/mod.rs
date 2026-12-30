@@ -5,8 +5,8 @@
 //!
 //! Each pass ([`Reactor::turn`]): serve `run_on` control calls (APs), poll the ring mesh (one batch of at most
 //! [`POLL_BATCH`] messages, dispatched to the request/reply logic in `request`), expire due timers (waking their
-//! tasks), then poll at most [`TASK_BUDGET`] ready tasks, so a busy task set can't starve I/O polling; then ring the
-//! doorbells the pass owes (below). A core that owns devices (a NIC queue pair, an NVMe queue pair; ADR 0003) also
+//! tasks; before the mesh, the tasks that paused in [`next_turn`]), then poll at most [`TASK_BUDGET`] ready tasks, so a
+//! busy task set can't starve I/O polling; then ring the doorbells the pass owes (below). A core that owns devices (a NIC queue pair, an NVMe queue pair; ADR 0003) also
 //! polls each once per pass, last, in [`DeviceSlot`] order ([`set_device_poll`]; a fixed set of slots, no allocation
 //! on the hot path). When passes have found nothing for [`IDLE_POLL`] ([`IDLE_SPIN`] on a core with a network device), the
 //! core sleeps ([`Reactor::sleep`]): with interrupts off it first asks each of its devices, in reverse slot order, to
@@ -56,6 +56,7 @@
 //! ≈ 140 KiB), the timer heap, the pending-request table and the deferred-reply queue, ≈ 171 KiB in all (logged by
 //! `init`). Per core in statics: its sleep flag and its counters, each on its own 128-byte block.
 
+mod next_turn;
 mod request;
 mod timer;
 
@@ -78,6 +79,7 @@ use spin::Once;
 use x86_64::instructions::interrupts;
 
 pub use exec::TaskId;
+pub use next_turn::{NextTurn, next_turn};
 pub use request::{
     FLAG_NO_HANDLER, FLAG_NO_REPLY, FLAG_REPLY, FLAG_REQUEST, Handler, Reply, Request, RequestError, answer, kinds,
     notify, request,
@@ -165,6 +167,8 @@ pub(crate) struct Reactor {
     timers: OwnerCell<TimerHeap<Waker, TIMERS>>,
     requests: request::Pending,
     deferred: OwnerCell<Deferred>,
+    /// Tasks that wait for the next pass ([`next_turn`]).
+    paused: next_turn::Paused,
     /// The LAPIC one-shot this core armed last. Re-armed unless the deadline is the same, the timer has not fired
     /// since, and nothing else programmed the timer since (`LapicState::timer_epoch` unchanged).
     armed: Cell<Option<Armed>>,
@@ -437,6 +441,7 @@ impl Reactor {
                 items.add(i).write((0, mesh::Message::default()));
             }
             ptr::addr_of_mut!((*deferred).len).write(0);
+            next_turn::Paused::init_in_place(ptr::addr_of_mut!((*p).paused));
             ptr::addr_of_mut!((*p).armed).write(Cell::new(None));
             ptr::addr_of_mut!((*p).batching).write(Cell::new(false));
             ptr::addr_of_mut!((*p).doorbells).write([const { Cell::new(0) }; DOORBELL_WORDS]);
@@ -464,6 +469,9 @@ impl Reactor {
         // Calls first, unbatched: a call body may wait for another core it sent to.
         let mut worked = serve_calls && call::serve_pending_here();
         self.batching.set(true);
+        // Before the mesh and the tasks: what paused in an earlier pass runs in this one, what pauses in this one waits
+        // for the next.
+        self.paused.wake_all();
         worked |= self.poll_mesh() != 0;
         worked |= self.expire_timers() != 0;
         worked |= self.exec().run_ready(TASK_BUDGET) != 0;
@@ -627,6 +635,7 @@ impl Reactor {
     /// The sleep re-check: whether any input has work (after `SleepFlag::announce`).
     fn has_work(&self, serve_calls: bool) -> bool {
         self.exec.has_work()
+            || self.paused.any()
             || (serve_calls && call::pending_here())
             || (!detached() && mesh::has_pending(|src, waiting| self.read_limit(src, waiting)))
             || self.timers.with(|t| t.next_deadline()).is_some_and(|deadline| deadline <= now_ns())

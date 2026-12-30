@@ -76,7 +76,7 @@ fn wait_for(c: usize, what: &str, ok: impl Fn(&LsmInfo) -> bool) -> LsmInfo {
 }
 
 /// No compaction begins on any core until the session ends (tests of tables as flushes leave them).
-fn hold_compactions() {
+pub(super) fn hold_compactions() {
     for hold in &COMPACT_HOLD[..cpu_count()] {
         hold.store(true, Ordering::SeqCst);
     }
@@ -165,7 +165,7 @@ fn complete_array(o: &[u8]) -> bool {
 }
 
 /// The bulk strings of a complete RESP array, `None` while incomplete.
-fn parse_array(o: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub(super) fn parse_array(o: &[u8]) -> Option<Vec<Vec<u8>>> {
     fn line(o: &[u8], at: usize) -> Option<(usize, usize)> {
         let eol = o[at..].windows(2).position(|w| w == b"\r\n")? + at;
         let n = core::str::from_utf8(&o[at + 1..eol]).ok()?.parse().ok()?;
@@ -1273,7 +1273,7 @@ fn kick_compactor_on(force: usize) -> u64 {
 }
 
 /// Wakes core `c`'s compactor, forcing a compaction if `force`.
-fn kick_compactor(c: usize, force: bool) {
+pub(super) fn kick_compactor(c: usize, force: bool) {
     run_on(c, kick_compactor_on, usize::from(force)).expect("run_on");
 }
 
@@ -1301,7 +1301,7 @@ fn set_pairs(pairs: &[(Vec<u8>, Vec<u8>)]) {
 }
 
 /// Waits until core `c` has committed more than `n` compactions and none runs (and no store waits for its flush).
-fn wait_compactions(c: usize, n: u64) -> LsmInfo {
+pub(super) fn wait_compactions(c: usize, n: u64) -> LsmInfo {
     wait_for(c, "compactions", |i| i.stats.compactions > n && !i.compacting && i.frozen == 0)
 }
 

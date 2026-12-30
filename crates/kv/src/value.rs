@@ -53,7 +53,7 @@ impl Value {
     }
 
     /// An empty value with room for `cap` bytes.
-    fn with_capacity(cap: usize) -> Result<Value, AllocError> {
+    pub(crate) fn with_capacity(cap: usize) -> Result<Value, AllocError> {
         let layout = layout(cap)?;
         // SAFETY: `layout` has a nonzero size (the header).
         let p = unsafe { alloc(layout) }.cast::<Header>();
@@ -72,9 +72,21 @@ impl Value {
 
     /// Start of the bytes, mutable. Only for a unique value (`refs == 1`) or a fresh one.
     #[inline]
-    fn data_mut(&mut self) -> *mut u8 {
+    pub(crate) fn data_mut(&mut self) -> *mut u8 {
         // SAFETY: the bytes follow the header in the same allocation.
         unsafe { self.ptr.as_ptr().cast::<u8>().add(HEADER) }
+    }
+
+    /// Sets the length after writing the bytes through [`data_mut`](Self::data_mut).
+    ///
+    /// # Safety
+    ///
+    /// The value is unique, `len` is at most its capacity, and its first `len` bytes are initialized (as `u8`s, or as
+    /// `repr(C)` records the caller alone reads back).
+    pub(crate) unsafe fn set_len(&mut self, len: usize) {
+        debug_assert!(len <= self.capacity());
+        // SAFETY: from the caller; owner-core only.
+        unsafe { (*self.ptr.as_ptr()).len = len };
     }
 
     #[inline]
@@ -316,6 +328,12 @@ impl Loan {
     pub unsafe fn from_raw(raw: usize) -> Loan {
         // SAFETY: from the caller: a live header pointer, never null.
         Loan { ptr: unsafe { NonNull::new_unchecked(raw as *mut Header) }, _owner: PhantomData }
+    }
+
+    /// The loan's reference as a value's (the reverse of [`Value::into_loan`]).
+    #[inline]
+    pub(crate) fn into_value(self) -> Value {
+        Value { ptr: self.ptr, _owner: PhantomData }
     }
 
     /// Gives the reference back; the bytes are freed if nothing else holds them. A `Loan` exists only on its owner

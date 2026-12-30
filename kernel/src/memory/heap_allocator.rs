@@ -110,7 +110,12 @@ unsafe impl GlobalAlloc for KernelAllocator {
         }
         let core = current_cpu_index();
         #[cfg(test)]
-        count_allocation(core);
+        {
+            count_allocation(core);
+            if live::size_refused(core, layout.size()) {
+                return null_mut();
+            }
+        }
         // SAFETY: module docs (the impl's comment).
         track(unsafe { HEAP.alloc(core, layout) }, layout.size(), 0, core)
     }
@@ -252,7 +257,7 @@ pub fn allocations(cpu: usize) -> u64 {
 /// time the production path.
 #[cfg(test)]
 pub mod live {
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     use crate::cpu::{current_cpu_index, smp::call::MAX_CPUS};
 
@@ -349,6 +354,30 @@ pub mod live {
     /// serves runs of 64 KiB to 1 MiB (trim `cpu` first if that matters).
     pub fn set_refused(cpu: usize, on: bool) {
         REFUSE[cpu].store(on, Ordering::Release);
+    }
+
+    /// Per core: the size (`Layout::size`) whose `alloc`s fail (0: none), and how many failed.
+    static REFUSE_SIZE: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+    static SIZES_REFUSED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+    /// Test hook: every `alloc` of exactly `size` bytes on core `cpu` fails until this is called with 0, so a test can
+    /// fail one chosen allocation of a path. `size` must be one that only fallible allocations ask for.
+    pub fn refuse_size(cpu: usize, size: usize) {
+        REFUSE_SIZE[cpu].store(size, Ordering::SeqCst);
+    }
+
+    /// How many allocations [`refuse_size`] failed on core `cpu` so far.
+    pub fn sizes_refused(cpu: usize) -> u64 {
+        SIZES_REFUSED[cpu].load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    pub(super) fn size_refused(core: usize, size: usize) -> bool {
+        let no = REFUSE_SIZE.get(core).is_some_and(|r| r.load(Ordering::Relaxed) == size && size != 0);
+        if no {
+            SIZES_REFUSED[core].fetch_add(1, Ordering::Relaxed);
+        }
+        no
     }
 
     pub struct RefuseGuard(usize);

@@ -7,7 +7,8 @@
 //! memtable, while older data may exist in the tables, cannot answer: [`execute`] returns [`Exec::Read`] with the index
 //! of the key, and nothing changed (not in the stores, not in the log). The caller reads the tables (`lsm::Get`) and
 //! runs it again with the result ([`Known`]); a multi-key command may ask for several keys, one at a time, before it
-//! applies anything (atomic per core). Plain SET and MSET are blind writes and never ask. DBSIZE with older data needs
+//! applies anything (atomic per core). MGET's part carries values, not one outcome: [`Exec::Gather`] sends the caller
+//! to [`gather`](crate::gather). Plain SET and MSET are blind writes and never ask. DBSIZE with older data needs
 //! a merge scan ([`Exec::Scan`], [`scan`](crate::scan)).
 //!
 //! **The hit path.** A key found in the active store, or any key while nothing lies below, is answered at once with
@@ -50,6 +51,9 @@ pub enum Op {
     /// MSETNX's check over several cores: whether none of a key list's keys that this core owns exists (1 or 0). A
     /// read; the pairs are then set by `MSet`.
     NoneExist,
+    /// MGET of the keys in a key list that this core owns: always [`Exec::Gather`], answered by
+    /// [`gather`](crate::gather::gather).
+    GetMany,
 }
 
 impl Op {
@@ -78,6 +82,7 @@ impl Op {
             16 => Op::MSet,
             17 => Op::MSetNx,
             18 => Op::NoneExist,
+            19 => Op::GetMany,
             _ => return None,
         })
     }
@@ -89,7 +94,10 @@ impl Op {
 
     /// Whether the command may write.
     pub fn writes(self) -> bool {
-        !matches!(self, Op::Get | Op::Exists | Op::Strlen | Op::ExistsMany | Op::DbSize | Op::Keys | Op::NoneExist)
+        !matches!(
+            self,
+            Op::Get | Op::Exists | Op::Strlen | Op::ExistsMany | Op::DbSize | Op::Keys | Op::NoneExist | Op::GetMany
+        )
     }
 }
 
@@ -222,6 +230,8 @@ pub enum Exec<'s, E> {
     Read(usize),
     /// DBSIZE with older data, or KEYS: a scan answers it ([`scan`](crate::scan)); nothing changed.
     Scan,
+    /// MGET: [`gather`](crate::gather::gather) answers it (its many values fit no [`Outcome`]); nothing changed.
+    Gather,
 }
 
 impl<'s, E> Exec<'s, E> {
@@ -285,6 +295,7 @@ pub fn execute<'s, L: Log>(
             None => Exec::Scan,
         },
         (Op::Keys, _) => Exec::Scan,
+        (Op::GetMany, Args::Keys(_)) => Exec::Gather,
         (Op::FlushAll, _) => {
             // Logged first, then applied: `flush_all` cannot fail, so a logged FLUSHALL is never left unapplied.
             // Its LSN goes to the emptied active store (the next flush's range covers it).
@@ -409,7 +420,8 @@ fn one<'s, L: Log>(
         | Op::Keys
         | Op::MSet
         | Op::MSetNx
-        | Op::NoneExist => Exec::Done(Outcome::Err(Error::Kv(KvError::Oom))),
+        | Op::NoneExist
+        | Op::GetMany => Exec::Done(Outcome::Err(Error::Kv(KvError::Oom))),
     }
 }
 

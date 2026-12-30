@@ -1164,7 +1164,7 @@ fn wal_an_interrupted_format_is_finished() {
 }
 
 /// A message kind without a handler: one-way messages of it are only counted by the receiver.
-const NO_HANDLER: u32 = 15;
+pub(super) const NO_HANDLER: u32 = 15;
 
 /// From core `c`: fills its ring to the boot CPU with one-way messages until it is full; how many went.
 pub(super) fn fill_ring_to_bsp(c: usize) -> u64 {

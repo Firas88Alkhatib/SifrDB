@@ -9,16 +9,16 @@ use alloc::{rc::Rc, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
     future::{Future, pending, poll_fn},
-    pin::Pin,
+    pin::{Pin, pin},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 
 use super::{
     DevicePoll, DevicePollError, DeviceSleep, DeviceSlot, Elapsed, IDLE_SPIN, RequestError, SpawnError, SpawnOnError,
-    TASK_SLOT, TASKS, block_on, device_polls, device_wakes, halts, is_sleeping, kinds, live_tasks, polls_device,
-    request, requests_in_flight, requests_served, set_device_poll, sleep, sleep_calloffs, sleep_until, spawn, spawn_on,
-    spurious_wakes, stale_replies, take_device_poll, timeout, timers_armed,
+    TASK_SLOT, TASKS, block_on, device_polls, device_wakes, halts, is_sleeping, kinds, live_tasks, next_turn,
+    polls_device, request, requests_in_flight, requests_served, set_device_poll, sleep, sleep_calloffs, sleep_until,
+    spawn, spawn_on, spurious_wakes, stale_replies, take_device_poll, timeout, timers_armed,
 };
 use crate::{
     cpu::{
@@ -987,6 +987,68 @@ fn a_task_that_always_wakes_itself_starves_neither_timers_nor_the_mesh() {
     assert!(spun > 10, "the spinner did not run alongside ({spun} polls)");
     assert!(slept < Duration::from_millis(100), "a self-waking task delayed a 2 ms sleep to {slept:?}");
     check_echo(&reply.expect("request failed"), 9, 10, 1);
+}
+
+/// On this core: `arg` tasks at once pause 50 times each in `next_turn`, more of them than the queue has room for when
+/// `arg` is large; the passes (device polls) from the first pause to the last end.
+fn pauses_here(arg: usize) -> u64 {
+    let left = Countdown::new(arg);
+    let start = device_polls(get_cpu_id());
+    for _ in 0..arg {
+        let left = left.clone();
+        let paused = async move {
+            for _ in 0..50 {
+                let before = device_polls(get_cpu_id());
+                next_turn().await;
+                assert!(device_polls(get_cpu_id()) > before, "a pause ended in the pass it began in");
+            }
+            left.done();
+        };
+        assert!(spawn(paused).is_ok());
+    }
+    block_on(left.wait());
+    device_polls(get_cpu_id()) - start
+}
+
+/// A pause ends in a later pass, with the devices polled in between, also when more tasks pause than the queue holds;
+/// all of them go on together, so the passes are about as many as one task's pauses.
+#[test_case]
+fn a_pause_until_the_next_turn_crosses_a_pass() {
+    cores();
+    assert_eq!(run_on(1, install_idle_device, 0), Ok(0), "install refused");
+    for tasks in [1, 16, 17, 60] {
+        let passes = run_on(1, pauses_here, tasks).expect("run_on");
+        assert!((50..=60).contains(&passes), "{tasks} tasks pausing 50 times took {passes} passes");
+    }
+    assert_eq!(run_on(1, remove_device, 0), Ok(0), "remove refused");
+    // `block_on`'s own future too, though it is polled between the passes.
+    let halted = halts(0);
+    block_on(async {
+        for _ in 0..1000 {
+            next_turn().await;
+        }
+    });
+    assert_eq!(halts(0), halted, "the core slept with a pause queued");
+}
+
+/// A pause whose task is woken by something else meanwhile goes on waiting for the next pass, and a pause given up
+/// leaves nothing that harms the ones after it.
+#[test_case]
+fn a_pause_ends_only_with_the_next_turn() {
+    cores();
+    block_on(async {
+        let mut early = pin!(next_turn());
+        poll_fn(|cx| {
+            for _ in 0..40 {
+                assert!(early.as_mut().poll(cx).is_pending(), "it ended without a pass");
+            }
+            let _ = pin!(next_turn()).poll(cx);
+            Poll::Ready(())
+        })
+        .await;
+        early.await;
+        next_turn().await;
+    });
 }
 
 // Requests ------------------------------------------------------------------------------------------------------------

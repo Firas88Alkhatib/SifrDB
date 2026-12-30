@@ -25,6 +25,7 @@ extern crate alloc;
 
 pub mod exec;
 pub mod fifo;
+pub mod gather;
 pub mod glob;
 pub mod logged;
 pub mod mem;

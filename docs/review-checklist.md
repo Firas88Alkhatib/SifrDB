@@ -174,3 +174,8 @@ these issues are fixed before review instead of after it. Add an item when a rev
   queue, and the first check a retried job meets reports the failure instead of "busy").
 - Work run between building an I/O and submitting it never takes resources the submit needs (DMA pages, PRP lists), and
   a multi-page reservation that fails gives back what it took.
+- A new `Outcome` or `Reply` variant that carries a loan is handled at every release site (a failed log's
+  `without_loan` and `fail_wal`, a fan-out's `take`, an abandoned or dead connection, `retire`, the owner's release
+  handler), and those matches are exhaustive: no catch-all arm that would drop the loan.
+- A yield meant to let the network or the mesh run crosses a reactor turn (`reactor::next_turn`): a self-waking one is
+  polled again in the same turn. Its test counts mesh or device polls, not other tasks' turns.

@@ -124,6 +124,11 @@ pipelining. A core that owns a device installs it as its `DevicePoll` (`set_devi
 polls it once per pass, after the tasks and inside the batched part, and that core busy-polls instead of sleeping
 (ADR 0003); cores without a device are unchanged (one `Cell` load per pass).
 
+A command over keys of several cores runs as one part per owner core. Reads (EXISTS, MGET) send every part at once: each
+is atomic on its core, the whole may straddle a multi-key write. Writes (DEL, MSET, MSETNX, FLUSHALL) visit the cores in
+ascending order and hold their keys until every part is durable
+([ADR 0012](decisions/0012-multi-key-writes-isolated-per-key.md)).
+
 ### Drivers
 PCIe through ECAM (ACPI MCFG). Built today (roadmap 3.1, logic in `crates/pci`, kernel side in `kernel/src/pci/`):
 the BSP maps each MCFG region's window uncached (MCFG's base is bus 0's address, also for regions starting at a

@@ -33,13 +33,14 @@
 //!
 //! # Commands over several cores
 //!
-//! A command over keys of several cores runs as one part per owner. A multi-key read (EXISTS) sends its parts at
-//! once and may straddle a concurrent write. A multi-key write (multi-key DEL, MSET, MSETNX, FLUSHALL) is isolated
-//! against single-key commands (ADR 0012): its parts go one core at a time in ascending order, each admitted through
-//! its owner's sequencer and keeping its keys held ([`jobs`], with the log on or off) until the requester releases
-//! them, once every part is applied and durable. MSETNX visits its cores twice: a check that takes the holds and
-//! changes nothing, then the writes under those same holds. Not atomic across a crash: each core's log keeps its own
-//! part, whole or not at all. A write whose keys one core owns is that core's one step: no hold.
+//! A command over keys of several cores runs as one part per owner. A multi-key read (EXISTS, MGET) sends its parts at
+//! once and may straddle a concurrent write. MGET's part is one block with every value of that core, small ones
+//! copied and large ones lent, given back by one release ([`gather`]). A multi-key write (multi-key DEL, MSET, MSETNX,
+//! FLUSHALL) is isolated against single-key commands (ADR 0012): its parts go one core at a time in ascending order,
+//! each admitted through its owner's sequencer and keeping its keys held ([`jobs`], with the log on or off) until the
+//! requester releases them, once every part is applied and durable. MSETNX visits its cores twice: a check that takes
+//! the holds and changes nothing, then the writes under those same holds. Not atomic across a crash: each core's log
+//! keeps its own part, whole or not at all. A write whose keys one core owns is that core's one step: no hold.
 //!
 //! # Memory
 //!
@@ -55,6 +56,7 @@
 //! docs). `init` recovers the logs into the stores before anything is served; the key hash's seed then comes from the
 //! disk.
 
+pub mod gather;
 pub mod jobs;
 pub mod lsm;
 pub mod server;
@@ -75,6 +77,7 @@ use alloc::vec::Vec;
 use kvstore::{
     KvError, Loan, Memtables,
     exec::{self, Known, NoTables},
+    gather::Item,
     logged::NoLog,
 };
 use shard::KeyHasher;
@@ -289,6 +292,8 @@ pub(crate) enum Fail {
     /// A multi-key write's part found no hold free (`jobs`): nothing changed, the walk sends it again. Never a
     /// client's reply.
     Busy,
+    /// An MGET's values read from the tables would pass the owner's budget for them ([`gather`]).
+    GatherOom,
 }
 
 impl Fail {
@@ -302,6 +307,7 @@ impl Fail {
             7 => Fail::DiskFull,
             8 => Fail::TableIo,
             9 => Fail::Busy,
+            10 => Fail::GatherOom,
             _ => Fail::Internal,
         }
     }
@@ -317,6 +323,7 @@ impl Fail {
             Fail::WalIo => shard::command::ERR_WAL_IO,
             Fail::DiskFull => shard::command::ERR_DISK_FULL,
             Fail::TableIo => shard::command::ERR_TABLE_IO,
+            Fail::GatherOom => shard::command::ERR_GATHER_OOM,
         }
     }
 }
@@ -368,7 +375,17 @@ pub(crate) enum Outcome {
         hold: jobs::Hold,
         lsn: u64,
     },
+    /// MGET's part of one core: `n` items (one per key it owns, in request order) in a block it lends, with every
+    /// value they point to; `raw` gives all of it back ([`gather`]).
+    Many {
+        ptr: *const Item,
+        n: usize,
+        raw: usize,
+        core: usize,
+    },
 }
+
+const _: () = assert!(size_of::<Outcome>() == 48, "a reply is copied often: its message's payload, no more");
 
 const R_OK: u64 = 0;
 const R_NIL: u64 = 1;
@@ -378,6 +395,7 @@ const R_SMALL: u64 = 4;
 const R_LOAN: u64 = 5;
 const R_KEYS: u64 = 6;
 const R_HELD: u64 = 7;
+const R_MANY: u64 = 8;
 
 impl Outcome {
     /// A value's reply: copied if small, else lent.
@@ -441,6 +459,12 @@ impl Outcome {
                 p[2] = hold.pack();
                 p[3] = lsn;
             }
+            Outcome::Many { ptr, n, raw, core: _ } => {
+                p[0] = R_MANY;
+                p[1] = ptr as u64;
+                p[2] = n as u64;
+                p[3] = raw as u64;
+            }
         }
         p
     }
@@ -465,6 +489,7 @@ impl Outcome {
                 Outcome::Keys { ptr: p[1] as *const u8, len: p[2] as usize, raw: p[3] as usize, core: src, count: p[4] }
             }
             R_HELD => Outcome::Held { n: p[1] as i64, hold: jobs::Hold::unpack(p[2]), lsn: p[3] },
+            R_MANY => Outcome::Many { ptr: p[1] as *const Item, n: p[2] as usize, raw: p[3] as usize, core: src },
             _ => Outcome::Err(Fail::Internal),
         }
     }
@@ -570,6 +595,11 @@ pub(crate) fn run_job(id: u16, known: &dyn Known) -> JobRun {
     let Some(m) = jobs::job_msg(id) else { return JobRun::Done };
     let step =
         with_request(&m, |op, args| run(op, args, known, false)).unwrap_or(Step::Done(Outcome::Err(Fail::Internal)));
+    finish_job(id, step)
+}
+
+/// What becomes of job `id` after a run did `step`.
+fn finish_job(id: u16, step: Step) -> JobRun {
     match step {
         Step::Done(o) => {
             jobs::complete(id, o);
@@ -616,6 +646,7 @@ fn run(op: Op, args: Args<'_>, known: &dyn Known, fresh: bool) -> Step {
         return match r {
             Some(Classified::Done(o)) => Step::Done(o),
             Some(Classified::Scan) if op == Op::Keys => Step::Done(list_keys(pattern_of(&args))),
+            Some(Classified::Gather) => gather::first_run(&args),
             _ => Step::Done(Outcome::Err(Fail::Internal)),
         };
     }
@@ -659,6 +690,8 @@ fn run(op: Op, args: Args<'_>, known: &dyn Known, fresh: bool) -> Step {
         }
         Some(Classified::Busy) => Step::Busy,
         Some(Classified::Read) => Step::Read,
+        // Whatever `known` says: the values an MGET's job reads stay with its reader (`gather::read`).
+        Some(Classified::Gather) => gather::first_run(&args),
         Some(Classified::Scan) => {
             let older = with_store(|m| m.has_older()).unwrap_or(false);
             if op == Op::Keys && !older {
@@ -848,6 +881,8 @@ enum Classified {
     Busy,
     Read,
     Scan,
+    /// MGET: [`gather`] answers it.
+    Gather,
 }
 
 /// A command's result as it travels back (copied if small, else lent), or what it needs first.
@@ -857,6 +892,7 @@ fn classify<E: Into<Fail> + IsNeedsFlush>(e: exec::Exec<'_, E>) -> Classified {
         exec::Exec::Done(o) => o,
         exec::Exec::Read(_) => return Classified::Read,
         exec::Exec::Scan => return Classified::Scan,
+        exec::Exec::Gather => return Classified::Gather,
     };
     Classified::Done(match o {
         exec::Outcome::Ok => Outcome::Ok,
@@ -1030,7 +1066,7 @@ fn with_request<R>(m: &Message, f: impl FnOnce(Op, Args<'_>) -> R) -> Option<R> 
     let p = &m.payload;
     match op_from_flags(m.flags) {
         None => None,
-        Some(op @ (Op::DelMany | Op::ExistsMany | Op::NoneExist)) => {
+        Some(op @ (Op::DelMany | Op::ExistsMany | Op::NoneExist | Op::GetMany)) => {
             // SAFETY: the key list (`p[0]`, `p[1]` entries) and every key in it are memory the requester owns and
             // lends until it has read this request's answer (module docs).
             let keys = unsafe { slice::from_raw_parts(p[0] as *const KeyRef, p[1] as usize) };
@@ -1127,7 +1163,7 @@ pub(crate) fn request_keys(m: &Message) -> ReqKeys {
     let p = &m.payload;
     match op_from_flags(m.flags) {
         None | Some(Op::DbSize | Op::FlushAll) => ReqKeys::None,
-        Some(Op::DelMany | Op::ExistsMany | Op::NoneExist | Op::MSet | Op::MSetNx) => {
+        Some(Op::DelMany | Op::ExistsMany | Op::NoneExist | Op::MSet | Op::MSetNx | Op::GetMany) => {
             ReqKeys::Many { keys: p[0] as *const KeyRef, n: p[1] as usize, cores: p[2] as usize }
         }
         Some(
@@ -1169,9 +1205,9 @@ fn nonnull(p: u64) -> *const u8 {
 pub(crate) fn handle_release(_src: usize, m: &Message) -> Reply {
     let n = (m.payload[0] as usize).min(RELEASE_BATCH);
     for &raw in &m.payload[1..=n] {
-        // SAFETY: each raw loan was made on this core (`Outcome::lent`) and is sent back once, after the requester's
-        // last read of its bytes (the ring orders that read before this message).
-        unsafe { Loan::from_raw(raw as usize) }.release();
+        // SAFETY: each raw loan (or MGET part) was made on this core and is sent back once, after the requester's last
+        // read of its bytes (the ring orders that read before this message).
+        unsafe { release_local(raw as usize) };
     }
     Reply::None
 }
@@ -1208,12 +1244,13 @@ pub(crate) fn handle_report(_src: usize, _m: &Message) -> Reply {
     Reply::None
 }
 
-/// Gives back a loan made on this core.
+/// Gives back what a reply of this core lent: a loan, or an MGET's part with all it lent and its charge ([`gather`]).
+/// The one way back for every `raw` of an [`Outcome`].
 ///
 /// # Safety
 ///
-/// `raw` is an unreleased loan from `Outcome::lent` on this core, released once, after its last reader.
+/// `raw` is unreleased, from an [`Outcome`] made on this core, released once, after its last reader.
 pub(crate) unsafe fn release_local(raw: usize) {
     // SAFETY: forwarded from the caller.
-    unsafe { Loan::from_raw(raw) }.release();
+    gather::give_back(unsafe { kvstore::gather::release(raw) });
 }

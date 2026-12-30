@@ -323,6 +323,9 @@ pub struct Counts {
     pub cleanups: u64,
     pub cleanup_steps: u64,
     pub cleanups_done: u64,
+    /// Cleanups advanced in steps ([`Db::step_running`]) that ran out of room and were abandoned (allowed: `no_room`
+    /// counts compactions).
+    pub cleanups_no_room: u64,
     /// Flushes let into the headroom ([`Opts::headroom_flush`]).
     pub headroom_flushes: u64,
 }
@@ -924,8 +927,9 @@ impl Db {
         self.no_space_ok = false;
         match r {
             Ok(Progress::Running) => self.running = Some(c),
+            // Only a cleanup gets here (`no_space_ok`).
             Ok(Progress::NoSpace) => {
-                self.counts.no_room += 1;
+                self.counts.cleanups_no_room += 1;
                 c.abandon(&mut self.engine);
             }
             Ok(Progress::Done(_)) => c.abandon(&mut self.engine),

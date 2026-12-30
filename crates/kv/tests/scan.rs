@@ -39,7 +39,7 @@ fn write(mem: &mut Memtables, op: Op, k: &[u8], v: &[u8], known: &dyn Known) {
         Exec::Read(_) => {
             exec::execute::<NoLog>(mem, None, op, args, &TableState::Absent, &mut scratch);
         }
-        Exec::Scan => unreachable!(),
+        Exec::Scan | Exec::Gather => unreachable!(),
     }
 }
 

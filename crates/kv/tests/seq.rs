@@ -544,7 +544,7 @@ impl Sut {
                 self.reads.push((id, i));
                 Ok(false)
             }
-            Exec::Scan => unreachable!("no DBSIZE here"),
+            Exec::Scan | Exec::Gather => unreachable!("no DBSIZE here"),
         }
     }
 

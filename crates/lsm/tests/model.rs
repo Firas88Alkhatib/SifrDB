@@ -126,6 +126,8 @@ struct Ran {
     cleanups: u64,
     cleanup_steps: u64,
     cleanups_done: u64,
+    /// Stepped cleanups that ran out of room.
+    cleanups_no_room: u64,
 }
 
 /// How a run compacts.
@@ -267,6 +269,7 @@ fn run(ops: &[Op], step_sort: bool, wal_sectors: u64, how: Mode, interleave: boo
         ran.cleanups += db.counts.cleanups;
         ran.cleanup_steps += db.counts.cleanup_steps;
         ran.cleanups_done += db.counts.cleanups_done;
+        ran.cleanups_no_room += db.counts.cleanups_no_room;
         ran.ties += ties(&db.engine.version());
         for (a, b) in ran.into.iter_mut().zip(db.counts.into) {
             *a += b;
@@ -427,4 +430,40 @@ fn an_output_level_table_between_two_inputs_joins_the_compaction() {
     ];
     let ran = run(&ops, false, 32, Mode::Tiny, false);
     assert!(ran.compactions >= 2, "{ran:?}");
+}
+
+/// A cleanup in the shadow mode (told to keep nearly all of the area free) runs out of room in a later step: it is
+/// abandoned, no compaction was refused, and nothing is lost.
+#[test]
+fn a_stepped_cleanup_out_of_room_is_no_refused_compaction() {
+    let ops = [
+        Op::Put { k: 20, len: 0 },
+        Op::Put { k: 0, len: 0 },
+        Op::Put { k: 3, len: 4069 },
+        Op::Put { k: 0, len: 0 },
+        Op::Put { k: 11, len: 4069 },
+        Op::Put { k: 4, len: 0 },
+        Op::Append { k: 0, len: 3 },
+        Op::Cut { n: 22, mode: 0, seed: 1325816893796848316 },
+        Op::Append { k: 20, len: 120 },
+        Op::FlushAll,
+        Op::Del { k: 34 },
+        Op::Del { k: 43 },
+        Op::Put { k: 24, len: 7 },
+        Op::Put { k: 5, len: 5 },
+        Op::Del { k: 45 },
+        Op::Put { k: 11, len: 54 },
+        Op::Flush,
+        Op::Put { k: 19, len: 37 },
+        Op::Compact,
+        Op::Flush,
+        Op::Cleanup { shadow: true },
+        Op::Put { k: 23, len: 6580 },
+        Op::Flush,
+        Op::Overwrite { k: 12, n: 39 },
+        Op::Flush,
+        Op::Step { n: 19 },
+    ];
+    let r = run(&ops, true, 32, Mode::Area, true);
+    assert!(r.cleanups_no_room > 0, "{r:?}");
 }

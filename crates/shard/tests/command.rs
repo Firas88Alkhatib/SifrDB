@@ -38,6 +38,7 @@ const REDIS: &[(&str, i32, Cmd, Route, bool)] = &[
     ("keys", 2, Cmd::Keys, Route::AllCores, false),
     ("mset", -3, Cmd::MSet, Route::Pairs, true),
     ("msetnx", -3, Cmd::MSetNx, Route::Pairs, true),
+    ("mget", -2, Cmd::MGet, Route::Keys, false),
 ];
 
 #[test]
@@ -144,6 +145,9 @@ fn key_positions() {
     assert!(get.key_positions(2).eq([1]));
     let del = COMMANDS.iter().find(|s| s.cmd == Cmd::Del).unwrap();
     assert!(del.key_positions(4).eq([1, 2, 3]));
+    // Redis 7.0: MGET's first key 1, last -1, step 1.
+    let mget = COMMANDS.iter().find(|s| s.cmd == Cmd::MGet).unwrap();
+    assert!(mget.key_positions(5).eq([1, 2, 3, 4]));
     let ping = COMMANDS.iter().find(|s| s.cmd == Cmd::Ping).unwrap();
     assert_eq!(ping.key_positions(2).count(), 0);
     let mset = COMMANDS.iter().find(|s| s.cmd == Cmd::MSet).unwrap();

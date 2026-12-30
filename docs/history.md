@@ -2035,3 +2035,40 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
   - Follow-ups: a large all-local write left in its socket by `wal_busy` (a single SET too) can still starve behind
     small writes, and so can a large one-key write that must read the tables first (SETNX, GETSET, APPEND: each retry
     reads again); xtask could depend on `shard` and `wal` by path instead of copying the hash.
+
+### 8.1c MGET
+
+- [x] **8.1c MGET** ([ADR 0012](decisions/0012-multi-key-writes-isolated-per-key.md)).
+  - Design. No holds: each owner answers for its keys at once, atomic on that core; the whole may straddle a multi-key
+    write. A core's part (`crates/kv`, `gather`) is one heap block: an item per key, values up to 256 bytes copied into
+    it, larger ones lent, and one loan word for all of it, so 1023 lent values cost one release. Keys of one owner are
+    one plain request (the connection keeps parsing); else a fan-out, its reply written from the parts in the order of
+    the keys (`Reply::Many`, `Reply::Gather`), resumable at any byte.
+  - Table reads: a reader reads a part's cold keys one after another, their values staying with it until the part is
+    made (a key named twice is read once; a flush that ends meanwhile only adds a read). Every 64 keys or
+    256 KiB it pauses until the core's next pass (`reactor::next_turn`, new: a task that wakes itself is polled again in
+    the same pass, so it shares the core with other tasks but never with the network or the mesh); a fully cached MGET
+    does not keep the core from either. DBSIZE's and KEYS's scans had the same flaw and use it too.
+  - Memory: values read from tables and the parts' blocks (also of parts made only from memory) are charged to a budget
+    of 64 MiB per core (`GATHER_CAP`), as the heap rounds them, until the part is released. 1023 values of 256 bytes
+    take a block of 512 KiB; a large block whose last doubling was not needed is cut to its size. Over the budget the
+    reply is `-OOM too much memory in use for MGET replies`; a part never waits for budget (it holds keys and memory: a
+    deadlock). Refusals are `gather_refused=` in the LSM report.
+  - Leak found by the design check and fixed first: a connection that died with some of KEYS's parts arrived and another
+    not sent yet ended its fan-out without giving the arrived ones back (`abandon_unsent`).
+  - A table read that finds no memory for a buffer now answers the ordinary `-OOM` error, for GET, DBSIZE and KEYS too,
+    instead of `-ERR table read failed`.
+  - Limits: a slow client keeps its charge while its reply drains; eight cold values of 8 MiB on one core do not fit
+    (the block needs its share). A block is charged once it is made: until then at most 1 MiB over the budget.
+  - Tests: host unit tests, a proptest against a model and a failing allocator (`crates/kv/tests/gather*.rs`, miri);
+    QEMU `mget_*` (30) and `a_pause_*` (2, the reactor's); `e2e`: replies through redis-cli and pipelined MGETs of 1000 keys over every core.
+  - Also: `crates/lsm`'s model test failed now and then ("a compaction found no room"); a bug of the test, which counted
+    a stepped cleanup that ran out of room (allowed) as a refused compaction. Counted apart now, its seed kept.
+  - Benchmark (WAL off, 12 clients, 64 B values, `--net user`). MGET of 10 keys: 145k keys/s against 114k for GETs with
+    pipeline 10; with pipeline 10 itself 266k; MGET of 100: 444k. No slowdown of PING, SET or GET against de2fe60. GET P16
+    first looked 22 % slower; with both versions pinned to fixed cores and a second VM of the old one as a control,
+    every VM alternates between the same two speeds (0.39 and 0.81 ms average), the new code like the old: 27 and 23
+    rounds, the controls apart as much as the versions. The cause of the two speeds is not known (M9).
+  - Follow-ups: 8.1d, a cap on the readers multi-key jobs use at once; the first MSET of 400-500 KB with many arguments
+    on a new connection stalls about 5 s over slirp, before this task too (seen by the new `e2e` step; a closed receive
+    window is suspected, not confirmed).

@@ -64,7 +64,7 @@ fn once(mem: &mut Memtables, log: Option<&mut MemLog>, op: Op, args: Args<'_>, k
     match exec::execute(mem, log, op, args, known, &mut scratch) {
         Exec::Done(o) => Ok(owned(o)),
         Exec::Read(i) => Err(i),
-        Exec::Scan => panic!("a scan"),
+        Exec::Scan | Exec::Gather => panic!("a scan"),
     }
 }
 

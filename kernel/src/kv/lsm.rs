@@ -110,8 +110,10 @@
 //! (`Get::feed_cached`). Scans and compactions read through without inserting (a scan must not evict the hot set).
 //! Commits that remove tables drop their blocks. Memory: the VM has 4 GiB for 4 cores, all heaps drawing from one
 //! frame allocator; a core holds at most `BUDGET` (2 x 24 MiB) of stores, the cache's budget (64 MiB) plus its table
-//! (about 2 % over), the tables' indexes and filters and its DMA pools (up to 24 MiB of block buffers): about 160
-//! MiB per core, 640 MiB for four.
+//! (about 2 % over), its DMA pools (16 MiB of packet and 24 MiB of block buffers), and MGET's parts with the values
+//! read for them (`gather::GATHER_CAP`, 64 MiB): 217 MiB, about 224 with the tables' indexes and filters, 900 MiB for
+//! four cores. On top, while they read, each of the [`READERS`] holds the block and the value at hand (`ReadBuf`), up
+//! to 8 MiB each.
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -130,7 +132,7 @@ use kvstore::{
     Memtables,
     exec::{Known, TableState},
     mem::MAX_FROZEN,
-    scan::{Scan, ScanStep},
+    scan::{Scan, ScanError, ScanStep},
 };
 
 use super::{
@@ -604,7 +606,7 @@ pub fn print_report() {
     s_println!(
         "{LSM_REPORT}{}: reads={} blocks_read={} read_ns={} read_max_ns={} scans={} waited={} cache_hits={} \
          cache_misses={} cache_inserts={} cache_evictions={} freezes={} flushes={} flushed_entries={} flush_ns={} \
-         compactions={} compact_ns={} parked={} refused={}",
+         compactions={} compact_ns={} parked={} refused={} gather_refused={}",
         get_cpu_id(),
         s.reads,
         s.blocks_read,
@@ -623,7 +625,8 @@ pub fn print_report() {
         s.compactions,
         s.compact_ns,
         s.parked,
-        s.refused
+        s.refused,
+        super::gather::refused(get_cpu_id())
     );
 }
 
@@ -877,7 +880,7 @@ pub(crate) fn begin_scan(pattern: Option<&[u8]>) -> Result<Scan, Room> {
             cell.with(|l| l.stats.scans += 1);
             Ok(scan)
         }
-        Err(kvstore::scan::ScanError::Busy) => Err(park(cell)),
+        Err(ScanError::Busy) => Err(park(cell)),
         Err(_) => Err(Room::Fail(Fail::Oom)),
     }
 }
@@ -2272,6 +2275,17 @@ enum Cached {
     Value,
 }
 
+/// The answer to a command whose table read failed: out of memory (a buffer or a DMA page; the table is fine and the
+/// command may be sent again), or the table is unreadable.
+fn read_fail(e: IoError) -> Fail {
+    match e {
+        IoError::Dma(_) => Fail::Oom,
+        IoError::OutOfRange { .. } | IoError::Buffers | IoError::Status { .. } | IoError::NoQueue | IoError::Broken => {
+            Fail::TableIo
+        }
+    }
+}
+
 /// The state of `key` in the tables, through the block cache and `buf`; `f` gets it (with the bytes of a value)
 /// synchronously, outside the engine's borrow.
 async fn table_state<R>(
@@ -2279,8 +2293,8 @@ async fn table_state<R>(
     key: &[u8],
     buf: &mut ReadBuf,
     f: impl FnOnce(TableState<'_>) -> R,
-) -> Result<R, ()> {
-    let Some(mut get) = cell.with(|l| l.engine.get(key)) else { return Err(()) };
+) -> Result<R, Fail> {
+    let Some(mut get) = cell.with(|l| l.engine.get(key)) else { return Err(Fail::TableIo) };
     loop {
         // Cached blocks first, inside the borrow (no allocation; a value found is copied out, since `f` may borrow
         // this core's state again).
@@ -2292,15 +2306,16 @@ async fn table_state<R>(
                 Ok(CachedStep::Found(Found::Deleted)) => Ok(Cached::Deleted),
                 Ok(CachedStep::Found(Found::Value(v))) => {
                     hit.clear();
-                    hit.try_reserve(v.len()).map_err(|_| "no memory for a cached value")?;
+                    hit.try_reserve(v.len()).map_err(|_| (Fail::Oom, "no memory for a cached value"))?;
                     hit.extend_from_slice(v);
                     Ok(Cached::Value)
                 }
-                Err(_) => Err("a cached block does not decode"),
+                Err(_) => Err((Fail::TableIo, "a cached block does not decode")),
             })
-            .ok_or(())?
-            .map_err(|why| {
+            .ok_or(Fail::TableIo)?
+            .map_err(|(fail, why)| {
                 error!("kv: CPU {}: {why}", get_cpu_id());
+                fail
             })?;
         let (lba, blocks) = match step {
             Cached::Absent => return Ok(f(TableState::Absent)),
@@ -2319,6 +2334,7 @@ async fn table_state<R>(
         let t0 = time::now();
         let bytes = buf.read(lba, blocks).await.map_err(|e| {
             error!("kv: CPU {}: a table read failed ({e:?})", get_cpu_id());
+            read_fail(e)
         })?;
         let took = time::now().saturating_duration_since(t0).as_nanos() as u64;
         // Only reads that succeeded are counted (and timed); the block goes into the cache (CRC checked).
@@ -2333,14 +2349,14 @@ async fn table_state<R>(
                     get.pending_table().is_some_and(|id| l.engine.version().tables().iter().any(|t| t.id() == id));
                 if live { get.feed_cached(l.engine.cache_mut(), bytes) } else { get.feed(bytes) }
             })
-            .ok_or(())?;
+            .ok_or(Fail::TableIo)?;
         match fed {
             Ok(None) => {}
             Ok(Some(Found::Deleted)) => return Ok(f(TableState::Deleted)),
             Ok(Some(Found::Value(v))) => return Ok(f(TableState::Value(v))),
             Err(e) => {
                 error!("kv: CPU {}: a table block does not decode ({e:?})", get_cpu_id());
-                return Err(());
+                return Err(Fail::TableIo);
             }
         }
     }
@@ -2357,12 +2373,16 @@ async fn read_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
                 Ok(super::JobRun::Busy) => jobs::retry(id),
                 Ok(super::JobRun::Read) => jobs::to_read(id),
                 Ok(super::JobRun::Done) => {}
-                Err(()) => jobs::complete(id, Outcome::Err(Fail::TableIo)),
+                Err(f) => jobs::complete(id, Outcome::Err(f)),
             }
         }
         super::ReqKeys::Many { keys, n, cores } => {
             // SAFETY: the key list is lent by the requester until this job is answered (`kv` module docs).
             let keys = unsafe { core::slice::from_raw_parts(keys, n) };
+            if super::op_from_flags(msg.flags) == Some(super::Op::GetMany) {
+                let state = async |key: &[u8], f: &mut dyn FnMut(TableState<'_>)| table_state(cell, key, buf, f).await;
+                return super::gather::read(id, keys, cores, state).await;
+            }
             let me = get_cpu_id();
             loop {
                 // Every key of this core that no memtable has and whose state is not known yet.
@@ -2379,8 +2399,8 @@ async fn read_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
                     }
                     match table_state(cell, key, buf, |s| matches!(s, TableState::Value(_))).await {
                         Ok(exists) => jobs::note_known(id, i, exists),
-                        Err(()) => {
-                            jobs::complete(id, Outcome::Err(Fail::TableIo));
+                        Err(f) => {
+                            jobs::complete(id, Outcome::Err(f));
                             return;
                         }
                     }
@@ -2400,9 +2420,17 @@ async fn read_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
 }
 
 /// Whether no memtable has an entry for `key`.
-fn memtables_miss(m: &Memtables, hash: u64, key: &[u8]) -> bool {
+pub(super) fn memtables_miss(m: &Memtables, hash: u64, key: &[u8]) -> bool {
     matches!(m.active().lookup(hash, key), kvstore::Found::Missing)
         && m.frozen().iter().all(|f| matches!(f.lookup(hash, key), kvstore::Found::Missing))
+}
+
+/// The answer to a scan that failed (as [`read_fail`]).
+fn scan_fail(e: ScanError) -> Fail {
+    match e {
+        ScanError::OutOfMemory => Fail::Oom,
+        ScanError::Get(_) | ScanError::Busy => Fail::TableIo,
+    }
 }
 
 /// Steps job `id`'s scan through the tables and answers it.
@@ -2424,15 +2452,15 @@ async fn scan_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
                 let fed = match buf.read(lba, blocks).await {
                     Ok(bytes) => {
                         cell.with(|l| l.stats.blocks_read += 1);
-                        scan.feed(bytes).is_ok()
+                        scan.feed(bytes).map_err(scan_fail)
                     }
-                    Err(_) => false,
+                    Err(e) => Err(read_fail(e)),
                 };
-                if !fed {
-                    break Outcome::Err(Fail::TableIo);
+                if let Err(f) = fed {
+                    break Outcome::Err(f);
                 }
             }
-            Ok(ScanStep::Yield) => yield_once().await,
+            Ok(ScanStep::Yield) => reactor::next_turn().await,
             Ok(ScanStep::Done) => {
                 let result = scan.finish();
                 let keys = jobs::job_msg(id).is_some_and(|m| super::op_from_flags(m.flags) == Some(super::Op::Keys));
@@ -2442,7 +2470,7 @@ async fn scan_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
                     Outcome::Int(result.count as i64)
                 };
             }
-            Err(_) => break Outcome::Err(Fail::TableIo),
+            Err(e) => break Outcome::Err(scan_fail(e)),
         }
     };
     jobs::complete(id, outcome);

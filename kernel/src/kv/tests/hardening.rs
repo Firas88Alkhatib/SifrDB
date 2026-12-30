@@ -46,10 +46,10 @@ async fn spin(cpu: usize) {
 }
 
 /// A core kept busy while this lives (stopped on drop).
-struct Spinner(usize);
+pub(super) struct Spinner(usize);
 
 impl Spinner {
-    fn start(cpu: usize) -> Spinner {
+    pub(super) fn start(cpu: usize) -> Spinner {
         assert_ne!(cpu, get_cpu_id());
         STOP[cpu].store(false, Ordering::Release);
         reactor::spawn_on(cpu, spin, cpu).expect("spawn the spinner");
@@ -65,7 +65,7 @@ impl Spinner {
         STOP[self.0].store(true, Ordering::Release);
     }
 
-    fn spinning(&self) -> bool {
+    pub(super) fn spinning(&self) -> bool {
         SPINNING[self.0].load(Ordering::Acquire)
     }
 }

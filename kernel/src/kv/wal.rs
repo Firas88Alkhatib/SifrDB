@@ -359,17 +359,19 @@ impl Queue {
     }
 }
 
-/// An outcome turned into an error: its loan (made on this core) goes back.
 /// An outcome turned into an error: its loan (made on this core) goes back, and a part's hold ends (`jobs`: the
 /// error names no hold, so no release will come).
 pub(crate) fn without_loan(outcome: Outcome, fail: Fail) -> Outcome {
+    // Every variant by name: one that carries a loan must give it back here.
     match outcome {
-        Outcome::Loan { raw, .. } | Outcome::Keys { raw, .. } if raw != 0 => {
-            // SAFETY: a loan made on this core by `execute` whose reply was never sent: no other core ever read it.
-            unsafe { super::release_local(raw) };
+        Outcome::Loan { raw, .. } | Outcome::Keys { raw, .. } | Outcome::Many { raw, .. } => {
+            if raw != 0 {
+                // SAFETY: made on this core by `execute` for a reply that was never sent: no other core ever read it.
+                unsafe { super::release_local(raw) };
+            }
         }
         Outcome::Held { hold, .. } => super::jobs::end_hold(hold),
-        _ => {}
+        Outcome::Ok | Outcome::Nil | Outcome::Int(_) | Outcome::Err(_) | Outcome::Small { .. } => {}
     }
     Outcome::Err(fail)
 }
@@ -1190,7 +1192,8 @@ async fn write_batch(
     Ok(times)
 }
 
-/// Lets the rest of this pass run (the next pass polls the task again).
+/// Lets the other ready tasks run. This one may be polled again in the same pass: to let the network and the mesh run,
+/// `reactor::next_turn`.
 pub(crate) async fn yield_once() {
     let mut yielded = false;
     poll_fn(|cx| {

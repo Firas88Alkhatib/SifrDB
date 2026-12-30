@@ -11,6 +11,7 @@
 //!    replies must be byte-exact and in request order;
 //!    and MSET, multi-key DEL and MSETNX over keys of every core while other connections read them one by one: a
 //!    reader that saw one key's new value never sees another's older one after it (ADR 0012);
+//!    and MGETs of a thousand keys of every core (absent, small and large values), pipelined, byte-exact;
 //! 4. a large value (4 MiB) through `redis-cli -x SET` and back with `GET`, byte-exact; and the largest value (~8 MiB;
 //!    one byte more is refused at its header) over the raw client;
 //! 5. a protocol error answered with Redis's text and the connection closed; QUIT closes too;
@@ -112,7 +113,7 @@ pub const TRANSCRIPT: &[(&str, &str)] = &[
     ("COMMAND", "(empty array)"),
     ("COMMAND DOCS", "(empty array)"),
     ("COMMAND DOCS GET", "(empty array)"),
-    ("COMMAND COUNT", "(integer) 22"),
+    ("COMMAND COUNT", "(integer) 23"),
     ("COMMAND COUNT x", "(error) ERR wrong number of arguments for 'command|count' command"),
     ("COMMAND FOO", "(error) ERR unknown subcommand 'FOO'. Try COMMAND HELP."),
     ("HELLO 3", "(error) NOPROTO unsupported protocol version"),
@@ -187,7 +188,7 @@ pub const TRANSCRIPT: &[(&str, &str)] = &[
     ("SELECT", "(error) ERR wrong number of arguments for 'select' command"),
     ("SELECT 0 1", "(error) ERR wrong number of arguments for 'select' command"),
     ("SELECT 9999999999", "(error) ERR value is out of range"),
-    ("COMMAND COUNT", "(integer) 22"),
+    ("COMMAND COUNT", "(integer) 23"),
     ("HELLO 2 x", "(error) ERR Syntax error in HELLO option 'x'"),
     // Not an integer, for every INCR-family command; a failed command changes nothing.
     ("SET s abc", "OK"),
@@ -226,6 +227,9 @@ pub const TRANSCRIPT: &[(&str, &str)] = &[
     ("GET m6", "\"f\""),
     ("mset m1 x m1 y", "OK"),
     ("GET m1", "\"y\""),
+    ("MGET m1 m2 nokey m3 m1", "1) \"y\"\n2) \"b\"\n3) (nil)\n4) \"c\"\n5) \"y\""),
+    ("mget nokey", "1) (nil)"),
+    ("MGET", "(error) ERR wrong number of arguments for 'mget' command"),
     ("MSET m1", "(error) ERR wrong number of arguments for 'mset' command"),
     ("MSET m1 z m2", "(error) ERR wrong number of arguments for 'mset' command"),
     ("GET m1", "\"y\""),
@@ -275,6 +279,8 @@ pub fn checks(port: u16, seed: u64, log: &Tagged) -> Result<RedisNumbers> {
     step("redis-cli --pipe", &mut || pipe_mode(port))?;
     n.checks += 1;
     step("pipelined order across cores", &mut || pipelined_order(addr, seed))?;
+    n.checks += 1;
+    step("MGET over every core", &mut || mget_order(addr, seed))?;
     n.checks += 1;
     step("MSET and MSETNX seen whole", &mut || {
         let (writes, reads) = isolation(addr)?;
@@ -625,6 +631,42 @@ fn disconnects_mid_pipeline(addr: SocketAddr, seed: u64) -> Check<()> {
     let _ = exchange(s, &resp(&[b"FLUSHALL"]), 5)?;
     drop(open);
     Ok(())
+}
+
+/// Pipelined MGETs of 1000 keys each (a third absent, values of 0 bytes to 4 KB, in an order of their own per request),
+/// their replies (hundreds of KB each) byte-exact and in order.
+fn mget_order(addr: SocketAddr, seed: u64) -> Check<()> {
+    const KEYS: usize = 1000;
+    let (mut s, _) = connect_served(addr)?;
+    let key = |i: usize| format!("mget:{seed:x}:{i}").into_bytes();
+    let value = |i: usize| (i % 3 != 2).then(|| vec![b'a' + (i % 26) as u8; [0, 10, 256, 257, 4000][i % 5]]);
+    let mut mset: Vec<Vec<u8>> = vec![b"MSET".to_vec()];
+    (0..KEYS).for_each(|i| mset.extend(value(i).map(|v| [key(i), v]).into_iter().flatten()));
+    // In two halves: at most 1023 arguments each.
+    for half in mset[1..].chunks(KEYS) {
+        let args: Vec<&[u8]> = std::iter::once(&mset[0]).chain(half).map(|a| &a[..]).collect();
+        compare(&exchange(&mut s, &resp(&args), 5)?, b"+OK\r\n")?;
+    }
+    let (mut input, mut want) = (Vec::new(), Vec::new());
+    for step in [1, 7, 333] {
+        let order: Vec<usize> = (0..KEYS).map(|i| i * step % KEYS).collect();
+        let keys: Vec<Vec<u8>> = order.iter().map(|&i| key(i)).collect();
+        let args: Vec<&[u8]> = std::iter::once(&b"MGET"[..]).chain(keys.iter().map(|k| &k[..])).collect();
+        input.extend(resp(&args));
+        want.extend(format!("*{KEYS}\r\n").bytes());
+        for i in order {
+            match value(i) {
+                Some(v) => {
+                    want.extend(format!("${}\r\n", v.len()).bytes());
+                    want.extend(v);
+                    want.extend(b"\r\n");
+                }
+                None => want.extend(b"$-1\r\n"),
+            }
+        }
+    }
+    compare(&exchange(&mut s, &input, want.len())?, &want)?;
+    compare(&exchange(&mut s, &resp(&[b"FLUSHALL"]), 5)?, b"+OK\r\n")
 }
 
 /// Keys of the isolation check (enough that several cores own some), its readers and how long it runs.

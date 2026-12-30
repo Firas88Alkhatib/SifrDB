@@ -35,6 +35,7 @@ pub enum Cmd {
     Keys,
     MSet,
     MSetNx,
+    MGet,
 }
 
 /// Where a command runs.
@@ -44,7 +45,7 @@ pub enum Route {
     Local,
     /// On the owner of `argv[1]`.
     Key,
-    /// Every argument from `argv[1]` is a key: on each key's owner, results summed.
+    /// Every argument from `argv[1]` is a key: on each key's owner, results combined (summed, or MGET's values).
     Keys,
     /// `argv[1..]` are pairs of a key and a value (an odd count is an arity error): on each key's owner.
     Pairs,
@@ -101,7 +102,7 @@ static COMMAND_SUBCOMMANDS: [Spec; 2] = [
 ];
 
 /// Every command, in no particular order (lookup is by length and bytes).
-pub static COMMANDS: [Spec; 22] = [
+pub static COMMANDS: [Spec; 23] = [
     spec(Cmd::Ping, "ping", -1, Route::Local, false),
     spec(Cmd::Echo, "echo", 2, Route::Local, false),
     spec(Cmd::Quit, "quit", -1, Route::Local, false),
@@ -131,6 +132,7 @@ pub static COMMANDS: [Spec; 22] = [
     spec(Cmd::Keys, "keys", 2, Route::AllCores, false),
     spec(Cmd::MSet, "mset", -3, Route::Pairs, true),
     spec(Cmd::MSetNx, "msetnx", -3, Route::Pairs, true),
+    spec(Cmd::MGet, "mget", -2, Route::Keys, false),
 ];
 
 /// What `COMMAND COUNT` replies: the top-level commands.
@@ -186,6 +188,9 @@ pub const ERR_DB_INDEX: &[u8] = b"ERR DB index is out of range";
 pub const ERR_INT_RANGE: &[u8] = b"ERR value is out of range";
 /// Redis `shared.oomerr`: a write refused because its core is over its memory cap.
 pub const ERR_OOM: &[u8] = b"OOM command not allowed when used memory > 'maxmemory'.";
+/// SifrDB: an MGET refused because the replies of MGETs (their blocks, and the values read from the tables for them)
+/// would take a core past its budget for them. Nothing changed.
+pub const ERR_GATHER_OOM: &[u8] = b"OOM too much memory in use for MGET replies";
 /// `HELLO` with a protocol version other than 2 (SifrDB speaks RESP2 only until M8).
 pub const ERR_NOPROTO: &[u8] = b"NOPROTO unsupported protocol version";
 /// `HELLO` with a version that is not an integer.

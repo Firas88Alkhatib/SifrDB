@@ -133,12 +133,12 @@ fn cost(key: &[u8], value: &[u8]) -> usize {
 
 #[test]
 fn op_codes_and_kinds() {
-    for op in [Op::MSet, Op::MSetNx, Op::NoneExist] {
+    for op in [Op::MSet, Op::MSetNx, Op::NoneExist, Op::GetMany] {
         assert_eq!(Op::from_code(op.code()), Some(op));
         assert!(!op.has_value());
-        assert_eq!(op.writes(), op != Op::NoneExist);
+        assert_eq!(op.writes(), !matches!(op, Op::NoneExist | Op::GetMany));
     }
-    assert_eq!(Op::from_code(Op::NoneExist.code() + 1), None);
+    assert_eq!(Op::from_code(Op::GetMany.code() + 1), None);
 }
 
 /// One record per MSET with the pairs as given, the last value of a key named twice (new or not), and the charge

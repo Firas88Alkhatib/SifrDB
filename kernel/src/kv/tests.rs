@@ -20,6 +20,7 @@ mod group;
 mod hardening;
 mod holds;
 mod lsm;
+mod mget;
 mod mset;
 mod wal;
 
@@ -503,7 +504,7 @@ fn every_command_and_its_errors() {
         (&[b"SELECT", b"9999999999"], b"-ERR value is out of range\r\n"),
         (&[b"COMMAND"], b"*0\r\n"),
         (&[b"COMMAND", b"DOCS"], b"*0\r\n"),
-        (&[b"COMMAND", b"COUNT"], b":22\r\n"),
+        (&[b"COMMAND", b"COUNT"], b":23\r\n"),
         (&[b"COMMAND", b"INFO"], b"-ERR unknown subcommand 'INFO'. Try COMMAND HELP.\r\n"),
         (&[b"HELLO", b"3"], b"-NOPROTO unsupported protocol version\r\n"),
         (&[b"HELLO", b"x"], b"-ERR Protocol version is not an integer or out of range\r\n"),
@@ -537,6 +538,9 @@ fn every_command_and_its_errors() {
         (&[b"GET", b"t:a"], b"$1\r\n3\r\n"),
         (&[b"MSETNX", b"t:c", b"1", b"t:b", b"9"], b":0\r\n"),
         (&[b"MSETNX", b"t:c", b"1", b"t:d", b"2"], b":1\r\n"),
+        (&[b"MGET"], b"-ERR wrong number of arguments for 'mget' command\r\n"),
+        (&[b"MGET", b"t:none"], b"*1\r\n$-1\r\n"),
+        (&[b"mget", b"t:c", b"t:none", b"t:a", b"t:c"], b"*4\r\n$1\r\n1\r\n$-1\r\n$1\r\n3\r\n$1\r\n1\r\n"),
         (&[b"DEL", b"t:a", b"t:b", b"t:c", b"t:d"], b":4\r\n"),
         (&[b"FLUSHALL", b"bad"], b"-ERR syntax error\r\n"),
         (&[b"FLUSHALL", b"ASYNC"], b"+OK\r\n"),
