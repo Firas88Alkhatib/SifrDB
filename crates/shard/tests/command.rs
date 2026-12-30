@@ -36,6 +36,8 @@ const REDIS: &[(&str, i32, Cmd, Route, bool)] = &[
     ("dbsize", 1, Cmd::DbSize, Route::AllCores, false),
     ("flushall", -1, Cmd::FlushAll, Route::AllCores, false),
     ("keys", 2, Cmd::Keys, Route::AllCores, false),
+    ("mset", -3, Cmd::MSet, Route::Pairs, true),
+    ("msetnx", -3, Cmd::MSetNx, Route::Pairs, true),
 ];
 
 #[test]
@@ -49,28 +51,31 @@ fn the_table_is_redis_s() {
 }
 
 /// Every command at its arity boundaries: one argument short fails with the arity text, the exact or minimum count
-/// passes, and one more passes only for a negative arity.
+/// passes, and one more passes only for a negative arity (two more for a list of pairs, whose odd counts fail).
 #[test]
 fn every_command_checks_its_arity() {
-    for &(name, arity, cmd, ..) in REDIS {
+    for &(name, arity, cmd, route, _) in REDIS {
         if name == "command" {
             continue; // a container: `COMMAND x` looks up a subcommand (below)
         }
         let need = arity.unsigned_abs() as usize;
-        let argv: Vec<&[u8]> = std::iter::once(name.as_bytes()).chain(std::iter::repeat_n(&b"x"[..], 4)).collect();
+        let argv: Vec<&[u8]> = std::iter::once(name.as_bytes()).chain(std::iter::repeat_n(&b"x"[..], 5)).collect();
         assert_eq!(find(&argv[..need]), Ok(cmd), "{name} with {need}");
         if need > 1 {
             let err = find(&argv[..need - 1]).unwrap_err();
             assert_eq!(text(err, &argv[..need - 1]), format!("ERR wrong number of arguments for '{name}' command"));
         }
         let more = find(&argv[..need + 1]);
-        if arity < 0 {
+        if arity < 0 && route != Route::Pairs {
             assert_eq!(more, Ok(cmd), "{name} takes more");
         } else {
             assert_eq!(
                 text(more.unwrap_err(), &argv[..need + 1]),
                 format!("ERR wrong number of arguments for '{name}' command")
             );
+        }
+        if route == Route::Pairs {
+            assert_eq!(find(&argv[..need + 2]), Ok(cmd), "{name} takes more pairs");
         }
     }
 }
@@ -136,11 +141,13 @@ fn unknown_command_texts_are_redis_s() {
 #[test]
 fn key_positions() {
     let get = COMMANDS.iter().find(|s| s.cmd == Cmd::Get).unwrap();
-    assert_eq!(get.key_positions(2), 1..2);
+    assert!(get.key_positions(2).eq([1]));
     let del = COMMANDS.iter().find(|s| s.cmd == Cmd::Del).unwrap();
-    assert_eq!(del.key_positions(4), 1..4);
+    assert!(del.key_positions(4).eq([1, 2, 3]));
     let ping = COMMANDS.iter().find(|s| s.cmd == Cmd::Ping).unwrap();
-    assert!(ping.key_positions(2).is_empty());
+    assert_eq!(ping.key_positions(2).count(), 0);
+    let mset = COMMANDS.iter().find(|s| s.cmd == Cmd::MSet).unwrap();
+    assert!(mset.key_positions(7).eq([1, 3, 5]));
 }
 
 #[test]

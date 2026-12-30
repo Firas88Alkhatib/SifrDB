@@ -9,6 +9,8 @@
 //!    reply counted, the values checked after);
 //! 3. pipelining across cores: thousands of commands on keys of every core written at once on one connection; the
 //!    replies must be byte-exact and in request order;
+//!    and MSET, multi-key DEL and MSETNX over keys of every core while other connections read them one by one: a
+//!    reader that saw one key's new value never sees another's older one after it (ADR 0012);
 //! 4. a large value (4 MiB) through `redis-cli -x SET` and back with `GET`, byte-exact; and the largest value (~8 MiB;
 //!    one byte more is refused at its header) over the raw client;
 //! 5. a protocol error answered with Redis's text and the connection closed; QUIT closes too;
@@ -110,7 +112,7 @@ pub const TRANSCRIPT: &[(&str, &str)] = &[
     ("COMMAND", "(empty array)"),
     ("COMMAND DOCS", "(empty array)"),
     ("COMMAND DOCS GET", "(empty array)"),
-    ("COMMAND COUNT", "(integer) 20"),
+    ("COMMAND COUNT", "(integer) 22"),
     ("COMMAND COUNT x", "(error) ERR wrong number of arguments for 'command|count' command"),
     ("COMMAND FOO", "(error) ERR unknown subcommand 'FOO'. Try COMMAND HELP."),
     ("HELLO 3", "(error) NOPROTO unsupported protocol version"),
@@ -185,7 +187,7 @@ pub const TRANSCRIPT: &[(&str, &str)] = &[
     ("SELECT", "(error) ERR wrong number of arguments for 'select' command"),
     ("SELECT 0 1", "(error) ERR wrong number of arguments for 'select' command"),
     ("SELECT 9999999999", "(error) ERR value is out of range"),
-    ("COMMAND COUNT", "(integer) 20"),
+    ("COMMAND COUNT", "(integer) 22"),
     ("HELLO 2 x", "(error) ERR Syntax error in HELLO option 'x'"),
     // Not an integer, for every INCR-family command; a failed command changes nothing.
     ("SET s abc", "OK"),
@@ -218,6 +220,24 @@ pub const TRANSCRIPT: &[(&str, &str)] = &[
     ("GET nx2", "(nil)"),
     ("EXISTS nx nx nx2", "(integer) 2"),
     ("DEL nx nx2 nx", "(integer) 1"),
+    // Several keys, over whatever cores the seed gives: all or nothing, the last value of a key named twice.
+    ("MSET m1 a m2 b m3 c m4 d m5 e m6 f", "OK"),
+    ("GET m1", "\"a\""),
+    ("GET m6", "\"f\""),
+    ("mset m1 x m1 y", "OK"),
+    ("GET m1", "\"y\""),
+    ("MSET m1", "(error) ERR wrong number of arguments for 'mset' command"),
+    ("MSET m1 z m2", "(error) ERR wrong number of arguments for 'mset' command"),
+    ("GET m1", "\"y\""),
+    ("MSETNX n1 1 n2 2 n3 3 n4 4 m6 no", "(integer) 0"),
+    ("EXISTS n1 n2 n3 n4", "(integer) 0"),
+    ("MSETNX n1 1 n2 2 n3 3 n4 4 n1 5", "(integer) 1"),
+    ("INCR n1", "(integer) 6"),
+    ("MSETNX n4 x", "(integer) 0"),
+    ("MSETNX n5 x", "(integer) 1"),
+    ("MSETNX n6", "(error) ERR wrong number of arguments for 'msetnx' command"),
+    ("MSETNX n6 1 n7", "(error) ERR wrong number of arguments for 'msetnx' command"),
+    ("DEL m1 m2 m3 m4 m5 m6 n1 n2 n3 n4 n5 n6", "(integer) 11"),
     ("FLUSHALL", "OK"),
     ("QUIT", "OK"),
 ];
@@ -255,6 +275,12 @@ pub fn checks(port: u16, seed: u64, log: &Tagged) -> Result<RedisNumbers> {
     step("redis-cli --pipe", &mut || pipe_mode(port))?;
     n.checks += 1;
     step("pipelined order across cores", &mut || pipelined_order(addr, seed))?;
+    n.checks += 1;
+    step("MSET and MSETNX seen whole", &mut || {
+        let (writes, reads) = isolation(addr)?;
+        log.line(&format!("e2e: redis: {reads} reads during {writes} multi-key writes, none out of order"));
+        Ok(())
+    })?;
     n.checks += 1;
     step("large value via redis-cli", &mut || large_value_cli(port, seed))?;
     n.checks += 1;
@@ -601,6 +627,113 @@ fn disconnects_mid_pipeline(addr: SocketAddr, seed: u64) -> Check<()> {
     Ok(())
 }
 
+/// Keys of the isolation check (enough that several cores own some), its readers and how long it runs.
+const ISO_KEYS: usize = 12;
+const ISO_READERS: usize = 3;
+const ISO_TIME: Duration = Duration::from_millis(1500);
+
+/// What a reader of the isolation check may see next: every write gives all keys the same, growing version, so the
+/// versions one reader sees, key after key, never go back; and after it saw a key deleted, only newer ones follow.
+#[derive(Default)]
+struct IsoReader {
+    floor: u64,
+    nil: bool,
+}
+
+impl IsoReader {
+    fn see(&mut self, version: Option<u64>) -> Check<()> {
+        match version {
+            None if !self.nil => {
+                self.nil = true;
+                self.floor += 1;
+            }
+            None => {}
+            Some(v) if v < self.floor => {
+                return Err(format!("read version {v} after a newer state (at least {} expected)", self.floor));
+            }
+            Some(v) => (self.floor, self.nil) = (v, false),
+        }
+        Ok(())
+    }
+}
+
+/// One connection writes `ISO_KEYS` keys again and again with one command (MSET; now and then a DEL and an MSETNX)
+/// while the readers GET them one at a time, each after the last reply, in different orders. Writes and reads done.
+fn isolation(addr: SocketAddr) -> Check<(u64, u64)> {
+    let keys: Vec<Vec<u8>> = (0..ISO_KEYS).map(|i| format!("iso:{i}").into_bytes()).collect();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let stopped = || stop.load(std::sync::atomic::Ordering::Acquire);
+    let write = || -> Check<u64> {
+        let (mut s, _) = connect_served(addr)?;
+        let start = Instant::now();
+        let mut version = 0u64;
+        while start.elapsed() < ISO_TIME && !stopped() {
+            version += 1;
+            let value = version.to_string().into_bytes();
+            let command = |name: &[u8]| {
+                let mut args = vec![name];
+                args.extend(keys.iter().flat_map(|k| [&k[..], &value[..]]));
+                resp(&args)
+            };
+            if version.is_multiple_of(4) {
+                let mut del: Vec<&[u8]> = vec![b"DEL"];
+                del.extend(keys.iter().map(|k| &k[..]));
+                let want = format!(":{ISO_KEYS}\r\n:1\r\n");
+                compare(&exchange(&mut s, &[resp(&del), command(b"MSETNX")].concat(), want.len())?, want.as_bytes())?;
+            } else {
+                compare(&exchange(&mut s, &command(b"MSET"), 5)?, b"+OK\r\n")?;
+            }
+        }
+        Ok(version)
+    };
+    let read = |r: usize| -> Check<u64> {
+        let (s, _) = connect_served(addr)?;
+        let mut reader = std::io::BufReader::new(s.try_clone().map_err(|e| e.to_string())?);
+        let mut s = s;
+        let mut seen = IsoReader::default();
+        let mut n = 0u64;
+        while !stopped() {
+            // Steps of 1, 5, 7 through 12 keys: every key, in a different order per reader.
+            let key = &keys[n as usize * [1, 5, 7][r % 3] % ISO_KEYS];
+            s.write_all(&resp(&[b"GET", key])).map_err(|e| format!("write: {e}"))?;
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut reader, &mut line).map_err(|e| format!("read: {e}"))?;
+            let version = if line == "$-1\r\n" {
+                None
+            } else {
+                let mut body = String::new();
+                std::io::BufRead::read_line(&mut reader, &mut body).map_err(|e| format!("read: {e}"))?;
+                Some(body.trim_end().parse().map_err(|_| format!("reply {line:?} {body:?}"))?)
+            };
+            let name = String::from_utf8_lossy(key).into_owned();
+            seen.see(version).map_err(|e| format!("reader {r}, read {n}, {name}: {e}"))?;
+            n += 1;
+        }
+        Ok(n)
+    };
+    let (writes, reads) = std::thread::scope(|sc| {
+        // A thread that ends, for any reason, ends the others.
+        let done = |r: Check<u64>| {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            r
+        };
+        let readers: Vec<_> = (0..ISO_READERS).map(|r| sc.spawn(move || done(read(r)))).collect();
+        let writes = done(write());
+        let reads: Vec<Check<u64>> =
+            readers.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("a reader panicked".to_owned()))).collect();
+        (writes, reads)
+    });
+    let reads = reads.into_iter().sum::<Check<u64>>()?;
+    let writes = writes?;
+    if writes < 8 || reads < 100 {
+        return Err(format!("only {writes} writes and {reads} reads: the check saw nothing"));
+    }
+    if cli(addr.port(), &["FLUSHALL"])? != "OK" {
+        return Err("FLUSHALL".to_owned());
+    }
+    Ok((writes, reads))
+}
+
 /// GET round trips on one connection, each timed, and the connects reset before it was served.
 fn round_trips(addr: SocketAddr) -> Check<(Vec<Duration>, u32)> {
     // Right after `disconnects_mid_pipeline` closed 16 connections (`connect_served`).
@@ -667,13 +800,24 @@ mod tests {
         let table = std::fs::read_to_string(crate::workspace_root().join("crates/shard/src/command.rs")).unwrap();
         for name in [
             "ping", "echo", "quit", "select", "hello", "command", "get", "set", "getset", "del", "exists", "incr",
-            "decr", "incrby", "decrby", "append", "strlen", "dbsize", "flushall",
+            "decr", "incrby", "decrby", "append", "strlen", "dbsize", "flushall", "mset", "msetnx",
         ] {
             assert!(table.contains(&format!("\"{name}\"")), "{name} not in the table");
             assert!(
                 TRANSCRIPT.iter().any(|(args, _)| args.split(' ').next().unwrap().eq_ignore_ascii_case(name)),
                 "{name} not in the e2e transcript"
             );
+        }
+    }
+
+    #[test]
+    fn the_isolation_reader_refuses_an_older_version() {
+        let run = |seen: &[Option<u64>]| seen.iter().try_fold(IsoReader::default(), |mut r, &v| r.see(v).map(|()| r));
+        for ok in [&[None, None, Some(1), Some(1), Some(3)][..], &[Some(3), None, None, Some(4)], &[Some(3), None]] {
+            assert!(run(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [&[Some(3), Some(2)][..], &[Some(3), None, Some(3)], &[Some(3), None, None, Some(3)]] {
+            assert!(run(bad).is_err(), "{bad:?}");
         }
     }
 

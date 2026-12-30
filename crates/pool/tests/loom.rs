@@ -28,11 +28,11 @@ struct Pool {
 const USED: usize = 3;
 
 impl Pool {
-    fn new() -> Pool {
-        let n = SizeClass::Block.per_chunk();
+    fn new(chunks: usize) -> Pool {
+        let n = chunks * SizeClass::Block.per_chunk();
         Pool {
             links: (0..n).map(|_| AtomicU32::new(0)).collect(),
-            chunks: vec![AtomicU64::new(0)],
+            chunks: (0..chunks).map(|_| AtomicU64::new(0)).collect(),
             states: (0..n).map(|_| AtomicU8::new(0)).collect(),
             contents: (0..USED).map(|_| UnsafeCell::new(0)).collect(),
         }
@@ -46,7 +46,11 @@ impl Pool {
 /// A pool and its shared part, leaked so threads (`'static`) can use them. A few KiB per model iteration; plain
 /// `Box::leak` (not loom's `Arc`, whose leak check would fail).
 fn leak() -> (&'static Pool, &'static Shared<'static>) {
-    let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
+    leak_chunks(1)
+}
+
+fn leak_chunks(chunks: usize) -> (&'static Pool, &'static Shared<'static>) {
+    let pool: &'static Pool = Box::leak(Box::new(Pool::new(chunks)));
     (pool, Box::leak(Box::new(pool.shared())))
 }
 
@@ -98,6 +102,36 @@ fn concurrent_gives_and_reclaims_return_each_buffer_once_with_its_contents() {
             freer.join().unwrap();
         }
         assert_eq!(local.reclaim(), 0);
+    });
+}
+
+/// The owner grows the pool (`ensure_carved`) while a freer gives a buffer back: it comes back once, apart from the
+/// new chunk's.
+#[test]
+fn growing_while_a_buffer_comes_back_keeps_both() {
+    let mut builder = Builder::new();
+    // Handing out both chunks at the end is an atomic load per buffer, past loom's default of 1000 steps.
+    builder.max_branches = 10_000;
+    builder.check(|| {
+        let (pool, shared) = leak_chunks(2);
+        let n = SizeClass::Block.per_chunk();
+        let mut free = vec![0u32; 2 * n];
+        let mut local = Local::new(shared, &mut free).unwrap();
+        let index = local.alloc(|| Some(0)).unwrap().index;
+        let freer = thread::spawn(move || free_remotely(pool, shared, index, 7));
+        local.ensure_carved(n + 1, || Some(dma_pool::CHUNK_SIZE as u64)).unwrap();
+        let mut got = local.reclaim();
+        while got == 0 {
+            thread::yield_now();
+            got = local.reclaim();
+        }
+        freer.join().unwrap();
+        assert_eq!((got, local.reclaim(), local.free_count()), (1, 0, 2 * n));
+        let mut seen = vec![false; 2 * n];
+        for _ in 0..2 * n {
+            let i = local.alloc(|| None).unwrap().index as usize;
+            assert!(!std::mem::replace(&mut seen[i], true), "buffer {i} handed out twice");
+        }
     });
 }
 

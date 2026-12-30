@@ -226,6 +226,38 @@ fn run(ops: &[Op], refuse: Vec<usize>, cap: usize) -> Result<(), TestCaseError> 
     Ok(())
 }
 
+/// The pairs `redo::decode` gives for a `SetMany` record (`None`: refused).
+#[cfg(not(miri))]
+fn set_many_pairs(rec: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+    match redo::decode(rec) {
+        Ok(Redo::SetMany(pairs)) => Some(pairs.collect()),
+        Err(DecodeError::Malformed) => None,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The same from the record table in `redo`'s docs: after the tag, one or more (key length u32, value length u32, key,
+/// value), nothing after. In `u64`, so no length wraps.
+#[cfg(not(miri))]
+fn reference_pairs(rec: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+    let (mut at, end) = (1u64, rec.len() as u64);
+    let mut out = Vec::new();
+    while at < end {
+        if end - at < 8 {
+            return None;
+        }
+        let len = |i: u64| (0..4).map(|b| u64::from(rec[(i + b) as usize]) << (8 * b)).sum::<u64>();
+        let (key, value) = (at + 8, at + 8 + len(at));
+        let next = value + len(at + 4);
+        if next > end {
+            return None;
+        }
+        out.push((&rec[key as usize..value as usize], &rec[value as usize..next as usize]));
+        at = next;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 #[cfg(not(miri))]
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
@@ -244,12 +276,49 @@ proptest! {
         run(&ops, Vec::new(), cap)?;
     }
 
+    /// `decode` of a `SetMany` against a parser written from the format's table alone, over whole records, cut ones,
+    /// ones with a byte changed and noise: the same pairs or the same refusal.
     #[test]
-    fn decode_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..64)) {
+    fn decode_agrees_with_a_reference(
+        pairs in proptest::collection::vec(
+            (proptest::collection::vec(any::<u8>(), 0..6), proptest::collection::vec(any::<u8>(), 0..12)), 0..6),
+        cut in any::<proptest::sample::Index>(),
+        change in proptest::option::of((any::<proptest::sample::Index>(), prop_oneof![0u8..16, any::<u8>()])),
+    ) {
+        let mut rec = vec![redo::SET_MANY];
+        for (k, v) in &pairs {
+            rec.extend((k.len() as u32).to_le_bytes());
+            rec.extend((v.len() as u32).to_le_bytes());
+            rec.extend(k.iter().chain(v));
+        }
+        let want: Vec<(&[u8], &[u8])> = pairs.iter().map(|(k, v)| (&k[..], &v[..])).collect();
+        prop_assert_eq!(set_many_pairs(&rec), (!want.is_empty()).then_some(want));
+        if let Some((at, to)) = change {
+            let at = 1 + at.index(rec.len());
+            if let Some(b) = rec.get_mut(at) {
+                *b = to;
+            }
+        }
+        for rec in [&rec[..], &rec[..1 + cut.index(rec.len())]] {
+            prop_assert_eq!(set_many_pairs(rec), reference_pairs(rec), "{:?}", rec);
+        }
+    }
+
+    #[test]
+    fn decode_never_panics(
+        mut bytes in proptest::collection::vec(prop_oneof![any::<u8>(), 0u8..4], 0..64),
+        tag in proptest::option::of(1u8..=5),
+    ) {
+        if let (Some(tag), Some(first)) = (tag, bytes.first_mut()) {
+            *first = tag;
+        }
         if let Ok(r) = redo::decode(&bytes) {
             // What decodes also replays (keys of a `Del` iterate to the end).
             if let Redo::Del(keys) = r {
                 prop_assert!(keys.count() >= 1);
+            }
+            if let Redo::SetMany(pairs) = r {
+                prop_assert!(pairs.count() >= 1);
             }
             let mut s = Store::new(usize::MAX);
             prop_assert!(s.replay(&bytes, h).is_ok());
@@ -274,6 +343,21 @@ fn decode_rejects_malformed_records() {
         panic!("del")
     };
     assert_eq!(keys.collect::<Vec<_>>(), [&b"a"[..], b"", b"bc"]);
+    // SetMany: lengths of the key and the value, then both.
+    let bad: [(&[u8], &str); 6] = [
+        (&[redo::SET_MANY], "no pair"),
+        (&[redo::SET_MANY, 1, 0, 0, 0, 1, 0, 0], "short lengths"),
+        (&[redo::SET_MANY, 1, 0, 0, 0, 1, 0, 0, 0, b'k'], "value past the end"),
+        (&[redo::SET_MANY, 2, 0, 0, 0, 0, 0, 0, 0, b'k'], "key past the end"),
+        (&[redo::SET_MANY, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, b'k'], "huge lengths"),
+        (&[redo::SET_MANY, 1, 0, 0, 0, 1, 0, 0, 0, b'k', b'v', 0], "trailing bytes"),
+    ];
+    for (rec, what) in bad {
+        assert_eq!(redo::decode(rec), Err(DecodeError::Malformed), "{what}");
+    }
+    let rec = [&[redo::SET_MANY][..], &[1, 0, 0, 0, 2, 0, 0, 0], b"kvw", &[0; 8]].concat();
+    let Ok(Redo::SetMany(pairs)) = redo::decode(&rec) else { panic!("set many") };
+    assert_eq!(pairs.collect::<Vec<_>>(), [(&b"k"[..], &b"vw"[..]), (b"", b"")]);
 }
 
 /// The record layout of each write, and that a write that changes nothing logs nothing.

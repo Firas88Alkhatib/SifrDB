@@ -33,6 +33,8 @@ pub enum Cmd {
     DbSize,
     FlushAll,
     Keys,
+    MSet,
+    MSetNx,
 }
 
 /// Where a command runs.
@@ -44,6 +46,8 @@ pub enum Route {
     Key,
     /// Every argument from `argv[1]` is a key: on each key's owner, results summed.
     Keys,
+    /// `argv[1..]` are pairs of a key and a value (an odd count is an arity error): on each key's owner.
+    Pairs,
     /// On every core, results combined.
     AllCores,
 }
@@ -64,20 +68,25 @@ pub struct Spec {
 }
 
 impl Spec {
-    /// Whether `argc` arguments (the name included) fit the arity.
+    /// Whether `argc` arguments (the name included) fit the arity (and pairs are whole: Redis's `msetGenericCommand`
+    /// answers a key without a value with the arity error too).
     #[inline]
     pub fn arity_ok(&self, argc: usize) -> bool {
+        if self.route == Route::Pairs && argc.is_multiple_of(2) {
+            return false;
+        }
         let argc = argc as i64;
         let arity = i64::from(self.arity);
         if arity >= 0 { argc == arity } else { argc >= -arity }
     }
 
-    /// Positions of the key arguments in a request of `argc` arguments (Redis key specs: first, last, step 1).
-    pub fn key_positions(&self, argc: usize) -> core::ops::Range<usize> {
+    /// Positions of the key arguments in a request of `argc` arguments (Redis key specs: first, last, step).
+    pub fn key_positions(&self, argc: usize) -> core::iter::StepBy<core::ops::Range<usize>> {
         match self.route {
-            Route::Key => 1..2.min(argc),
-            Route::Keys => 1..argc.max(1),
-            Route::Local | Route::AllCores => 0..0,
+            Route::Key => (1..2.min(argc)).step_by(1),
+            Route::Keys => (1..argc.max(1)).step_by(1),
+            Route::Pairs => (1..argc.max(1)).step_by(2),
+            Route::Local | Route::AllCores => (0..0).step_by(1),
         }
     }
 }
@@ -92,7 +101,7 @@ static COMMAND_SUBCOMMANDS: [Spec; 2] = [
 ];
 
 /// Every command, in no particular order (lookup is by length and bytes).
-pub static COMMANDS: [Spec; 20] = [
+pub static COMMANDS: [Spec; 22] = [
     spec(Cmd::Ping, "ping", -1, Route::Local, false),
     spec(Cmd::Echo, "echo", 2, Route::Local, false),
     spec(Cmd::Quit, "quit", -1, Route::Local, false),
@@ -120,6 +129,8 @@ pub static COMMANDS: [Spec; 20] = [
     spec(Cmd::DbSize, "dbsize", 1, Route::AllCores, false),
     spec(Cmd::FlushAll, "flushall", -1, Route::AllCores, false),
     spec(Cmd::Keys, "keys", 2, Route::AllCores, false),
+    spec(Cmd::MSet, "mset", -3, Route::Pairs, true),
+    spec(Cmd::MSetNx, "msetnx", -3, Route::Pairs, true),
 ];
 
 /// What `COMMAND COUNT` replies: the top-level commands.

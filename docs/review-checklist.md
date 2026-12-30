@@ -170,3 +170,7 @@ these issues are fixed before review instead of after it. Add an item when a rev
 - A flag that waives a wait condition (a back-pressure override) leaves every place that reads the condition as "work
   is needed" (a fallback cleanup, a full check) seeing the underlying condition, and is bounded to the one step it
   unblocks; else the waiver turns off the recovery it exists for.
+- Every parked job has a waker and a terminal error when its log or engine fails (the failure path kicks the retry
+  queue, and the first check a retried job meets reports the failure instead of "busy").
+- Work run between building an I/O and submitting it never takes resources the submit needs (DMA pages, PRP lists), and
+  a multi-page reservation that fails gives back what it took.

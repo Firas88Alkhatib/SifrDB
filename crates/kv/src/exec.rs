@@ -3,12 +3,12 @@
 //! needs first.
 //!
 //! **Older values.** A command that needs a key's current value or existence (GET, GETSET, DEL for its count, EXISTS,
-//! INCR and family, APPEND, STRLEN, SET NX/XX, and per key multi-key DEL/EXISTS) and finds the key in no memtable,
-//! while older data may exist in the tables, cannot answer: [`execute`] returns [`Exec::Read`] with the index of the
-//! key, and nothing changed (not in the stores, not in the log). The caller reads the tables (`lsm::Get`) and runs it
-//! again with the result ([`Known`]); a multi-key command may ask for several keys, one at a time, before it applies
-//! anything (atomic per core). Plain SET is a blind write and never asks. DBSIZE with older data needs a merge scan
-//! ([`Exec::Scan`], [`scan`](crate::scan)).
+//! INCR and family, APPEND, STRLEN, SET NX/XX, and per key multi-key DEL/EXISTS and MSETNX) and finds the key in no
+//! memtable, while older data may exist in the tables, cannot answer: [`execute`] returns [`Exec::Read`] with the index
+//! of the key, and nothing changed (not in the stores, not in the log). The caller reads the tables (`lsm::Get`) and
+//! runs it again with the result ([`Known`]); a multi-key command may ask for several keys, one at a time, before it
+//! applies anything (atomic per core). Plain SET and MSET are blind writes and never ask. DBSIZE with older data needs
+//! a merge scan ([`Exec::Scan`], [`scan`](crate::scan)).
 //!
 //! **The hit path.** A key found in the active store, or any key while nothing lies below, is answered at once with
 //! the same hash lookups as before and no allocation beyond the write's own; `known` is not consulted.
@@ -43,6 +43,13 @@ pub enum Op {
     /// KEYS of a glob pattern (the key argument): always a scan ([`Exec::Scan`]); the caller lists the active store
     /// when nothing lies below it, else runs a merge scan ([`scan`](crate::scan)).
     Keys,
+    /// MSET of the pairs in a pair list that this core owns: a blind write of all of them, or none.
+    MSet,
+    /// MSETNX of the pairs this core owns, when it owns them all: checked and set in one step (1), or not set (0).
+    MSetNx,
+    /// MSETNX's check over several cores: whether none of a key list's keys that this core owns exists (1 or 0). A
+    /// read; the pairs are then set by `MSet`.
+    NoneExist,
 }
 
 impl Op {
@@ -68,18 +75,21 @@ impl Op {
             13 => Op::DbSize,
             14 => Op::FlushAll,
             15 => Op::Keys,
+            16 => Op::MSet,
+            17 => Op::MSetNx,
+            18 => Op::NoneExist,
             _ => return None,
         })
     }
 
-    /// Whether the command takes a value (SET, GETSET, APPEND).
+    /// Whether the command takes one value (SET, GETSET, APPEND; not a pair list's).
     pub fn has_value(self) -> bool {
         matches!(self, Op::Set | Op::SetNx | Op::SetXx | Op::GetSet | Op::Append)
     }
 
     /// Whether the command may write.
     pub fn writes(self) -> bool {
-        !matches!(self, Op::Get | Op::Exists | Op::Strlen | Op::ExistsMany | Op::DbSize | Op::Keys)
+        !matches!(self, Op::Get | Op::Exists | Op::Strlen | Op::ExistsMany | Op::DbSize | Op::Keys | Op::NoneExist)
     }
 }
 
@@ -101,6 +111,29 @@ impl KeyList for Vec<(u64, &[u8])> {
     }
 }
 
+/// The keys of an MSET or MSETNX with their values.
+pub trait PairList: KeyList {
+    /// The value set for the key at position `i` (one `key(i)` gives).
+    fn value(&self, i: usize) -> &[u8];
+}
+
+/// Pairs that are all this store's: `(hash, key, value)`.
+impl KeyList for Vec<(u64, &[u8], &[u8])> {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn key(&self, i: usize) -> Option<(u64, &[u8])> {
+        self.get(i).map(|&(hash, key, _)| (hash, key))
+    }
+}
+
+impl PairList for Vec<(u64, &[u8], &[u8])> {
+    fn value(&self, i: usize) -> &[u8] {
+        self.get(i).map_or(&[], |&(_, _, value)| value)
+    }
+}
+
 /// The arguments of one command.
 #[derive(Clone, Copy)]
 pub enum Args<'a> {
@@ -113,6 +146,8 @@ pub enum Args<'a> {
     },
     /// Keys of several owners: this store takes the ones the list says are its own.
     Keys(&'a dyn KeyList),
+    /// Keys of several owners with their values, likewise.
+    Pairs(&'a dyn PairList),
     None,
 }
 
@@ -219,7 +254,7 @@ fn older_value<'s, E>(o: Older<'s>) -> Outcome<'s, E> {
 }
 
 /// Runs `op` on `mem` through `log` (`None`: no durability), with the table states read so far (`known`; module
-/// docs). `scratch` builds a multi-key DEL's record (reused; allocates only to grow).
+/// docs). `scratch` builds a multi-key write's record (reused; allocates only to grow).
 #[inline]
 pub fn execute<'s, L: Log>(
     mem: &'s mut Memtables,
@@ -267,6 +302,16 @@ pub fn execute<'s, L: Log>(
             Exec::Done(Outcome::Ok)
         }
         (Op::DelMany | Op::ExistsMany, Args::Keys(keys)) => many(mem, log, op, keys, known, scratch),
+        (Op::MSet, Args::Pairs(pairs)) => Exec::of(set_many(mem, log, pairs, scratch), |()| Outcome::Ok),
+        (Op::MSetNx, Args::Pairs(pairs)) => match none_exist(mem, pairs, known) {
+            Err(i) => Exec::Read(i),
+            Ok(false) => Exec::Done(Outcome::Int(0)),
+            Ok(true) => Exec::of(set_many(mem, log, pairs, scratch), |()| Outcome::Int(1)),
+        },
+        (Op::NoneExist, Args::Keys(keys)) => match none_exist(mem, keys, known) {
+            Err(i) => Exec::Read(i),
+            Ok(none) => Exec::Done(Outcome::Int(i64::from(none))),
+        },
         (_, Args::Key { hash, key, value, n }) => one(mem, log, op, hash, key, value, n, known),
         _ => Exec::Done(Outcome::Err(Error::Kv(KvError::Oom))),
     }
@@ -355,10 +400,16 @@ fn one<'s, L: Log>(
             };
             Exec::of(r, int)
         }
-        // GET is answered in `execute`.
-        Op::Get | Op::DelMany | Op::ExistsMany | Op::DbSize | Op::FlushAll | Op::Keys => {
-            Exec::Done(Outcome::Err(Error::Kv(KvError::Oom)))
-        }
+        // GET is answered in `execute`, the others take other arguments.
+        Op::Get
+        | Op::DelMany
+        | Op::ExistsMany
+        | Op::DbSize
+        | Op::FlushAll
+        | Op::Keys
+        | Op::MSet
+        | Op::MSetNx
+        | Op::NoneExist => Exec::Done(Outcome::Err(Error::Kv(KvError::Oom))),
     }
 }
 
@@ -383,6 +434,46 @@ fn twice<'o, T, E>(
 /// The first index before `i` that names `key`, if any.
 fn first_mention(keys: &dyn KeyList, i: usize, key: &[u8]) -> Option<usize> {
     (0..i).find(|&j| keys.key(j).is_some_and(|(_, k)| k == key))
+}
+
+/// MSET's write (`Store::set_many_over`).
+fn set_many<L: Log>(
+    mem: &mut Memtables,
+    log: Option<&mut L>,
+    pairs: &dyn PairList,
+    scratch: &mut Vec<u8>,
+) -> Result<(), WriteError<L::Error>> {
+    match log {
+        Some(log) => mem.active.set_many_over(Some(log), pairs, scratch),
+        None => widen(mem.active.set_many_over::<NoLog>(None, pairs, scratch)),
+    }
+}
+
+/// Whether no key of `keys` this store owns exists; `Err(i)`: key `i` must be read from the tables first. A key found
+/// in a memtable answers without any read.
+fn none_exist(mem: &Memtables, keys: &(impl KeyList + ?Sized), known: &dyn Known) -> Result<bool, usize> {
+    let mut read = None;
+    for i in 0..keys.count() {
+        let Some((hash, key)) = keys.key(i) else { continue };
+        let exists = match mem.active.lookup(hash, key) {
+            crate::Found::Value(_) => true,
+            crate::Found::Tombstone => false,
+            crate::Found::Missing => match Memtables::below(&mem.frozen, mem.older, hash, key) {
+                Some(o) => o.bytes().is_some(),
+                None => match known.state(i) {
+                    Some(s) => matches!(s, TableState::Value(_)),
+                    None => {
+                        read = read.or(Some(i));
+                        false
+                    }
+                },
+            },
+        };
+        if exists {
+            return Ok(false);
+        }
+    }
+    read.map_or(Ok(true), Err)
 }
 
 /// A multi-key DEL or EXISTS over the keys this store owns.

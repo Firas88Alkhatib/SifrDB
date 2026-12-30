@@ -1992,3 +1992,46 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     for that one flush (`stall_waivers`). A compaction abandoned as stale by a FLUSHALL did not
     reclaim the removed tables only its inputs held, so with nothing else running the core stayed full; it reclaims
     at its end now.
+
+### 8.1b MSET, MSETNX
+
+- [x] **8.1b MSET, MSETNX** ([ADR 0012](decisions/0012-multi-key-writes-isolated-per-key.md)).
+  - Design. MSET is a walk of 8.1a with values: each core stages all its pairs (memory, log room), logs them as one
+    record (`redo::SetMany`, so a crash keeps all of a core's part or none) and applies them. MSETNX over several cores
+    makes two passes: checks take the holds in ascending order (`Op::NoneExist`; the first key found answers `:0` and
+    ends the walk), then the writes go out one core at a time, run by the very jobs that hold the keys
+    (`jobs::begin_apply`, `kv::apply_held`). An apply is never queued behind stalled requests (they may wait for its
+    hold), and has reserved credits of its own (`APPLY_CREDITS`), apart from the syncs'.
+  - Departure from the ADR's wording ("every multi-key write holds"), not from its guarantee: a write whose keys all
+    have one owner takes no hold. It runs there as one command, which nothing on that core can interleave with.
+  - Liveness gaps found on the way, each with a test that hung before its fix. A: a part parked for room was never
+    answered when its core's log failed. B: a large record starved behind steady small writes, since parked jobs
+    were kicked only after a batch completed (now also right after one is sealed, when the next is empty). C: a part
+    parked for a flush was never answered when a compaction broke the engine.
+  - Review found that the kick after a seal (gap B) could fail the log: a second record of about 8 MiB drained the
+    core's DMA pool before the sealed batch was submitted, and its first command found no page for its PRP list
+    (reproduced for a stalled request, a parked part and during a flush). Now a batch buffer that finds too few pages
+    gives back what it took; the block pool is 24 MiB (12 chunks); and batches leave `wal::POOL_RESERVE`, 1352
+    pages: 63 PRP lists (a full queue), 2 x 64 write pages (flusher, compactor) and 9 x 129 read pages (8 readers,
+    compactor). For that bound, large blocks are now read 128 pages at a time (one command each, as before). Two
+    batches of 2057 pages plus the reserve fit the cap (const assert), so only a machine out of memory makes a batch
+    wait; the end of the batch in flight then runs it, and a record the pool could not hold even alone is refused
+    (`-OOM`), since the pool never shrinks and small writes would keep it waiting.
+  - Also: a parked multi-key job runs again with the table states it has read (it went back to a reader each time and
+    could lose its room to small writes); MSETNX's check refuses on a failed log or a broken engine.
+  - Tests: host unit tests and a proptest against a model with replay (`crates/kv/tests/mset.rs`); the fuzz target
+    `kv_redo` (decoder and replay, with small caps and frozen stores); QEMU `mset_*` (48) and the gap tests in `holds_*` and `lsm_*`; `e2e`: replies and
+    errors through redis-cli, readers that never see a new value then an old one; the crash loop writes both and checks
+    that a core's share survives whole or not at all (long runs must split a write), with key owners computed from the
+    superblock's hash seed (`owner_of`, a copy of `crates/shard`'s hash for short keys, compared with the guest's
+    `KEYS` order at every verification).
+  - Benchmark (`--net user`, against 2b0d734): no slowdown. WAL off, 12 clients P16: SET 142k/s against 143k, GET 146k
+    against 148k; P1 within 3 %. WAL on, GET within 5 %. Durable SET looked 13-16 % slower in the usual runs, so it was
+    measured again in 10 alternating pairs, medians: c12 P1 1109/s against 1093, c8 P16 9618 against 9852, c12 P16
+    11677 against 11678, with the same records per batch and flushes. Single pairs differ by up to 1.8x, following the
+    host's flush time (5 to 10 ms): compare durable SETs only in alternating pairs.
+  - `bench`: the key fill now proves each connection with a PING (`connect_served`). A connect that landed while the
+    previous case's sockets were closing was reset and ended the run (2 of 3 long runs before, 0 of 3 after).
+  - Follow-ups: a large all-local write left in its socket by `wal_busy` (a single SET too) can still starve behind
+    small writes, and so can a large one-key write that must read the tables first (SETNX, GETSET, APPEND: each retry
+    reads again); xtask could depend on `shard` and `wal` by path instead of copying the hash.

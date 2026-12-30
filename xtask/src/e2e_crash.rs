@@ -51,10 +51,14 @@
 //! value never sent, a torn or mixed value (every SET value names its writer, key and version and every APPEND is a
 //! unique version stamp, so these never repeat; a counter can come back to an earlier number, which only makes the
 //! check more lenient on counters), or a skipped command. Commands: SET of a versioned value (small; on the
-//! `big` keys sometimes 64 KiB to 1 MiB), INCR and INCRBY on counters, APPEND, DEL, and a multi-key DEL over keys of
-//! one writer (atomic per core only, so each of its keys follows the same rule on its own). Every acknowledged reply
-//! is also checked against the model (INCR's result, APPEND's length, DEL's count). After the verification each
-//! key's model is what was read (the unanswered commands resolved).
+//! `big` keys sometimes 64 KiB to 1 MiB), INCR and INCRBY on counters, APPEND, DEL, and a multi-key DEL, an MSET and an
+//! MSETNX over keys of one writer. Those are atomic per core only: each of their keys follows the same rule on its own,
+//! and besides, an unanswered one's keys of one core must have it applied all or none, whichever cores' shares
+//! survived (`check_shares`). Which core owns a key the host computes as the guest does, from the hash seed in the
+//! disk's superblock (`owner_of`), checked each time against the guest's own order of `KEYS *` (`check_owners`).
+//! Whether an MSETNX sets anything is known when it is sent (the writer's commands before it run first); one that does
+//! not touches no key. Every acknowledged reply is also checked against the model (INCR's result, APPEND's length,
+//! DEL's count). After the verification each key's model is what was read (the unanswered commands resolved).
 //!
 //! # Randomness and replay
 //!
@@ -66,8 +70,8 @@
 //! serial output of the boots involved under `target/e2e-crash/` (the paths are in the error).
 
 use std::{
-    collections::VecDeque,
-    io::{self, BufRead, BufReader, Write},
+    collections::{HashMap, VecDeque},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -106,8 +110,9 @@ const BIG_LEN: (usize, usize) = (64 << 10, 1 << 20);
 const BIGS: usize = 8;
 /// The deepest pipeline a writer sends (half its batches are single commands).
 const MAX_DEPTH: u64 = 24;
-/// One command in this many is a multi-key DEL.
+/// One command in this many is a multi-key DEL, and one in this many an MSET or MSETNX.
 const DEL_MANY_ODDS: u64 = 40;
+const SET_MANY_ODDS: u64 = 12;
 /// Odds that an iteration starts with a boot that is killed (numerator, denominator).
 const BOOT_KILL_ODDS: (u64, u64) = (1, 3);
 /// A boot kill lands up to this many thousandths of the measured window past the NVMe line (a bit past the marker).
@@ -217,6 +222,8 @@ pub struct CrashNumbers {
     /// Unanswered commands found at verifications, and how many of them had taken effect.
     pub unanswered: u64,
     pub applied: u64,
+    /// Unanswered multi-key commands that took effect on some keys only (each core's share checked: `check_shares`).
+    pub split: u64,
     /// Keys verified per verification.
     pub keys: usize,
     /// Cores that replayed records in at least one boot (every core's log was exercised).
@@ -253,7 +260,8 @@ pub fn summary(n: &CrashNumbers) -> String {
     format!(
         "crash loop: seed {}, {} iterations ({} boot kills: {}; {} boots finished an interrupted format, {} recovered \
          records; {} fresh disks) in {:.1} s ({:.1} s each); {} commands acknowledged of {} sent; {} unanswered at \
-         the kills, {} of them applied; {} keys verified each time; {} cores replayed records; busiest log reached \
+         the kills, {} of them applied; {} multi-key writes split between cores; {} keys \
+         verified each time; {} cores replayed records; busiest log reached \
          sector {} ({LOG_SECTORS} per lap); {} flushes, {} kills anchored on one, {} kills inside a flush ({} in its \
          commit), up to {} tables recovered; {} compactions begun, {} committed, {} kills anchored on one, {} kills \
          inside a compaction ({} in its commit); {} boots replayed a log over tables, {} skipped records already in \
@@ -271,6 +279,7 @@ pub fn summary(n: &CrashNumbers) -> String {
         n.sent,
         n.unanswered,
         n.applied,
+        n.split,
         n.keys,
         n.cores_replayed,
         n.max_sector,
@@ -502,6 +511,14 @@ impl KeyModel {
         out
     }
 
+    /// How many of the unanswered commands may have taken effect for the key to read `observed`: the fewest and the
+    /// most (`None`: no number of them; `resolve` says so).
+    fn applied_range(&self, observed: &Value) -> Option<(usize, usize)> {
+        let states = self.candidates();
+        let first = states.iter().position(|s| s == observed)?;
+        Some((first, states.iter().rposition(|s| s == observed)?))
+    }
+
     /// Checks `observed` (read after a reboot) against the candidates; on a match the model becomes `observed`
     /// with nothing pending, and the result is how many unanswered commands had taken effect (the shortest prefix
     /// that gives `observed`).
@@ -587,6 +604,24 @@ enum Entry {
     One(usize, Op),
     /// `DEL k1 k2 ...` over distinct keys.
     DelMany(Vec<usize>),
+    /// `MSET k1 v1 k2 v2 ...` over distinct keys.
+    MSet(Vec<(usize, Vec<u8>)>),
+    /// MSETNX, and whether it sets them (no key exists when it runs).
+    MSetNx(Vec<(usize, Vec<u8>)>, bool),
+}
+
+impl Entry {
+    /// What it does to each key it changes.
+    fn ops(&self) -> Vec<(usize, Op)> {
+        match self {
+            Entry::One(k, op) => vec![(*k, op.clone())],
+            Entry::DelMany(keys) => keys.iter().map(|k| (*k, Op::Del)).collect(),
+            Entry::MSet(pairs) | Entry::MSetNx(pairs, true) => {
+                pairs.iter().map(|(k, v)| (*k, Op::Set(v.clone()))).collect()
+            }
+            Entry::MSetNx(_, false) => Vec::new(),
+        }
+    }
 }
 
 /// A RESP reply.
@@ -603,6 +638,8 @@ pub struct Writer {
     id: usize,
     keys: Vec<KeyModel>,
     version: u64,
+    /// The commands sent and not answered, in order.
+    unanswered: VecDeque<Entry>,
 }
 
 impl Writer {
@@ -617,7 +654,7 @@ impl Writer {
                 KeyModel::new(format!("w{id}:{tag}{j}").into_bytes())
             })
             .collect();
-        Writer { id, keys, version: 0 }
+        Writer { id, keys, version: 0, unanswered: VecDeque::new() }
     }
 
     /// A value no other command writes: `w<writer>:k<key>:v<version>:` and `len` letters.
@@ -639,6 +676,9 @@ impl Writer {
                 }
             }
             return Entry::DelMany(keys);
+        }
+        if rng.chance(1, SET_MANY_ODDS) {
+            return self.next_set_many(rng, bigs_left);
         }
         let key = rng.below(KEYS as u64) as usize;
         self.version += 1;
@@ -671,6 +711,45 @@ impl Writer {
         Entry::One(key, op)
     }
 
+    /// Whether key `k` will exist once every command sent so far ran.
+    fn will_exist(&self, k: usize) -> bool {
+        self.keys[k].candidates().last().is_some_and(Option::is_some)
+    }
+
+    /// A random MSET, or an MSETNX (mostly over keys that do not exist, else it would nearly always do nothing).
+    fn next_set_many(&mut self, rng: &mut Rng, bigs_left: &mut usize) -> Entry {
+        let n = rng.range(2, 6) as usize;
+        let nx = rng.chance(1, 2);
+        let mut from: Vec<usize> = (0..KEYS).collect();
+        if nx && rng.chance(3, 4) {
+            let absent: Vec<usize> = from.iter().copied().filter(|&k| !self.will_exist(k)).collect();
+            if absent.len() >= 2 {
+                from = absent;
+            }
+        }
+        let mut pairs = Vec::with_capacity(n);
+        while pairs.len() < n && !from.is_empty() {
+            let key = from.swap_remove(rng.below(from.len() as u64) as usize);
+            self.version += 1;
+            let value = match kind(key) {
+                Kind::Counter => rng.range(1, 1 << 40).to_string().into_bytes(),
+                Kind::Big if *bigs_left > 0 && rng.chance(1, 2) => {
+                    *bigs_left -= 1;
+                    let len = rng.range(BIG_LEN.0 as u64, BIG_LEN.1 as u64) as usize;
+                    self.value(key, len, rng)
+                }
+                _ => self.value(key, rng.below(120) as usize, rng),
+            };
+            pairs.push((key, value));
+        }
+        if nx {
+            let sets = pairs.iter().all(|(k, _)| !self.will_exist(*k));
+            Entry::MSetNx(pairs, sets)
+        } else {
+            Entry::MSet(pairs)
+        }
+    }
+
     /// The RESP request for `entry`.
     fn command(&self, entry: &Entry) -> Vec<u8> {
         match entry {
@@ -689,15 +768,21 @@ impl Writer {
                 args.extend(keys.iter().map(|k| self.keys[*k].name.as_slice()));
                 resp(&args)
             }
+            Entry::MSet(pairs) | Entry::MSetNx(pairs, _) => {
+                let name: &[u8] = if matches!(entry, Entry::MSet(_)) { b"MSET" } else { b"MSETNX" };
+                let mut args = vec![name];
+                args.extend(pairs.iter().flat_map(|(k, v)| [self.keys[*k].name.as_slice(), v.as_slice()]));
+                resp(&args)
+            }
         }
     }
 
-    /// `entry` is about to be sent: it is pending on every key it touches.
+    /// `entry` is about to be sent: it is pending on every key it changes.
     fn send(&mut self, entry: &Entry) {
-        match entry {
-            Entry::One(k, op) => self.keys[*k].send(op.clone()),
-            Entry::DelMany(keys) => keys.iter().for_each(|k| self.keys[*k].send(Op::Del)),
+        for (k, op) in entry.ops() {
+            self.keys[k].send(op);
         }
+        self.unanswered.push_back(entry.clone());
     }
 
     /// The reply Redis gives to `entry` on the acknowledged state.
@@ -716,6 +801,8 @@ impl Writer {
                 }
             }
             Entry::DelMany(keys) => Reply::Int(keys.iter().filter(|k| self.keys[**k].acked.is_some()).count() as i64),
+            Entry::MSet(_) => Reply::Simple("OK".to_owned()),
+            Entry::MSetNx(pairs, _) => Reply::Int(i64::from(pairs.iter().all(|(k, _)| self.keys[*k].acked.is_none()))),
         }
     }
 
@@ -733,11 +820,10 @@ impl Writer {
             let shown = String::from_utf8_lossy(&request[..request.len().min(120)]).into_owned();
             return Err(format!("{shown:?} was answered {reply:?}, expected {want:?}{hint}"));
         }
-        let touched: Vec<(usize, Op)> = match entry {
-            Entry::One(k, op) => vec![(*k, op.clone())],
-            Entry::DelMany(keys) => keys.iter().map(|k| (*k, Op::Del)).collect(),
-        };
-        for (k, op) in touched {
+        if self.unanswered.pop_front().as_ref() != Some(entry) {
+            return Err("model out of step: the answered command was not the oldest unanswered one".to_owned());
+        }
+        for (k, op) in entry.ops() {
             match self.keys[k].ack() {
                 Some(got) if got == op => {}
                 other => return Err(format!("model out of step on key {k}: acked {other:?}, expected {op:?}")),
@@ -745,6 +831,148 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+/// What a crash did to one unanswered multi-key command on one of its keys (`Verified::split`'s input).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Took {
+    Yes,
+    No,
+    /// What the key reads allows both.
+    Either,
+}
+
+/// An unanswered multi-key command that took effect on some of its keys and not on others: the command, for messages,
+/// and each key's name.
+#[derive(Clone, Debug)]
+struct Split {
+    what: String,
+    keys: Vec<(Vec<u8>, Took)>,
+}
+
+impl Writer {
+    /// The unanswered multi-key commands that a crash split, `observed` being what each key reads now. Before the keys
+    /// are resolved.
+    fn split_by(&self, observed: &[Value]) -> Vec<Split> {
+        let applied: Vec<_> = self.keys.iter().zip(observed).map(|(k, v)| k.applied_range(v)).collect();
+        // Commands before this one on each key.
+        let mut before = [0usize; KEYS];
+        let mut out = Vec::new();
+        for entry in &self.unanswered {
+            let mut keys = Vec::new();
+            for (k, _) in entry.ops() {
+                let took = match applied[k] {
+                    Some((fewest, _)) if fewest > before[k] => Took::Yes,
+                    Some((_, most)) if most <= before[k] => Took::No,
+                    _ => Took::Either,
+                };
+                before[k] += 1;
+                keys.push((self.keys[k].name.clone(), took));
+            }
+            if keys.iter().any(|(_, t)| *t == Took::Yes) && keys.iter().any(|(_, t)| *t == Took::No) {
+                let request = self.command(entry);
+                let what = String::from_utf8_lossy(&request[..request.len().min(120)]).into_owned();
+                out.push(Split { what, keys });
+            }
+        }
+        out
+    }
+}
+
+/// Every core's share of a split command must have taken effect whole or not at all (one record per core).
+fn check_shares(splits: &[Split], owner: impl Fn(&[u8]) -> usize) -> std::result::Result<(), String> {
+    for s in splits {
+        let mut shares: HashMap<usize, Vec<&(Vec<u8>, Took)>> = HashMap::new();
+        for key in &s.keys {
+            shares.entry(owner(&key.0)).or_default().push(key);
+        }
+        for (core, share) in shares {
+            let has = |t: Took| share.iter().any(|(_, took)| *took == t);
+            if has(Took::Yes) && has(Took::No) {
+                let share: Vec<String> =
+                    share.iter().map(|(k, t)| format!("{} {t:?}", String::from_utf8_lossy(k))).collect();
+                return Err(format!(
+                    "the share of {:?} of core {core} is torn: applied to [{}]",
+                    s.what,
+                    share.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where a superblock holds the key hash's seed (`crates/wal/src/superblock.rs`, `encode`); core 0's starts the disk.
+const SEED_AT: u64 = 32;
+
+/// The key hash's seed on a formatted disk.
+fn disk_seed(image: &Path) -> std::result::Result<u64, String> {
+    let read = || -> io::Result<([u8; 8], [u8; 8])> {
+        let mut f = std::fs::File::open(image)?;
+        let (mut magic, mut seed) = ([0; 8], [0; 8]);
+        f.read_exact(&mut magic)?;
+        f.seek(io::SeekFrom::Start(SEED_AT))?;
+        f.read_exact(&mut seed)?;
+        Ok((magic, seed))
+    };
+    match read() {
+        Ok((magic, seed)) if &magic == b"SIFRSUPR" => Ok(u64::from_le_bytes(seed)),
+        Ok(_) => Err(format!("{} holds no superblock", image.display())),
+        Err(e) => Err(format!("reading the superblock of {}: {e}", image.display())),
+    }
+}
+
+/// The core (of `VM_SMP`) that owns `key`, of 4 to 16 bytes (every writer's key is): `shard::owner` of
+/// `shard::KeyHasher`'s hash, that length's branch only (`crates/shard/src/lib.rs`; `check_owners` compares it with the
+/// guest's).
+fn owner_of(seed: u64, key: &[u8]) -> usize {
+    const P0: u64 = 0xa076_1d64_78bd_642f;
+    const P1: u64 = 0xe703_7ed1_a0b4_28db;
+    let len = key.len();
+    assert!((4..=16).contains(&len), "owner_of hashes keys of 4 to 16 bytes, not {len}");
+    let mul = |a: u64, b: u64| {
+        let r = u128::from(a) * u128::from(b);
+        (r as u64, (r >> 64) as u64)
+    };
+    let mix = |a: u64, b: u64| {
+        let (lo, hi) = mul(a, b);
+        lo ^ hi
+    };
+    let r4 = |i: usize| u64::from(u32::from_le_bytes(key[i..i + 4].try_into().expect("4 bytes")));
+    let seed = seed ^ mix(seed ^ P0, P1);
+    let q = (len >> 3) << 2;
+    let (a, b) = mul((r4(0) << 32 | r4(q)) ^ P1, (r4(len - 4) << 32 | r4(len - 4 - q)) ^ seed);
+    let hash = mix(a ^ P0 ^ len as u64, b ^ P1);
+    ((u64::from((hash >> 24) as u32) * u64::from(qemu::VM_SMP)) >> 32) as usize
+}
+
+/// Checks `owner` against the guest: `KEYS *` lists the cores' parts one after the other, in core order.
+fn check_owners(
+    stream: &mut std::net::TcpStream,
+    reader: &mut impl BufRead,
+    owner: impl Fn(&[u8]) -> usize,
+) -> std::result::Result<(), String> {
+    stream.write_all(&resp(&[b"KEYS", b"*"])).map_err(|e| format!("sending KEYS: {e}"))?;
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| format!("KEYS: {e}"))?;
+    let n: usize = line
+        .strip_prefix('*')
+        .and_then(|l| l.trim_end().parse().ok())
+        .ok_or_else(|| format!("KEYS was answered {line:?}"))?;
+    let mut cores = Vec::with_capacity(n);
+    for _ in 0..n {
+        match read_reply(reader) {
+            Ok(Reply::Bulk(Some(k))) => cores.push(owner(&k)),
+            other => return Err(format!("KEYS: {other:?}")),
+        }
+    }
+    if !cores.is_sorted() {
+        return Err(format!(
+            "the guest's KEYS does not list the keys by the core `owner_of` gives them (does it still hash as \
+             crates/shard?): {cores:?}"
+        ));
+    }
+    Ok(())
 }
 
 /// Reads one RESP reply. A reply cut short by the connection's end is `UnexpectedEof`; one that is not RESP is
@@ -888,28 +1116,46 @@ struct Verified {
     present: usize,
     unanswered: u64,
     applied: u64,
+    /// `CrashNumbers::split`.
+    split: u64,
 }
 
-/// Reads every key of `writers` (one pipeline of GETs) and resolves each against its model (`KeyModel::resolve`).
-fn verify(addr: SocketAddr, writers: &mut [Writer]) -> std::result::Result<Verified, String> {
+/// Reads every key of `writers` (one pipeline of GETs) and resolves each against its model (`KeyModel::resolve`); then
+/// checks the cores' shares of the multi-key commands the crash split (`check_shares`).
+fn verify(addr: SocketAddr, writers: &mut [Writer], image: &Path) -> std::result::Result<Verified, String> {
     let (mut stream, _) = redis::connect_served(addr)?;
     let mut input = Vec::new();
     for k in writers.iter().flat_map(|w| &w.keys) {
         input.extend(resp(&[b"GET", &k.name]));
     }
     stream.write_all(&input).map_err(|e| format!("sending the GETs: {e}"))?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut v = Verified::default();
-    for k in writers.iter_mut().flat_map(|w| &mut w.keys) {
-        let reply = read_reply(&mut reader).map_err(|e| format!("GET {}: {e}", String::from_utf8_lossy(&k.name)))?;
-        let Reply::Bulk(value) = reply else {
-            return Err(format!("GET {} was answered {reply:?}", String::from_utf8_lossy(&k.name)));
-        };
-        v.unanswered += k.pending.len() as u64;
-        v.present += usize::from(value.is_some());
-        v.applied += k.resolve(value)? as u64;
-        v.keys += 1;
+    let mut splits = Vec::new();
+    for w in writers.iter_mut() {
+        let mut observed = Vec::with_capacity(w.keys.len());
+        for k in &w.keys {
+            let reply =
+                read_reply(&mut reader).map_err(|e| format!("GET {}: {e}", String::from_utf8_lossy(&k.name)))?;
+            let Reply::Bulk(value) = reply else {
+                return Err(format!("GET {} was answered {reply:?}", String::from_utf8_lossy(&k.name)));
+            };
+            observed.push(value);
+        }
+        splits.extend(w.split_by(&observed));
+        w.unanswered.clear();
+        for (k, value) in w.keys.iter_mut().zip(observed) {
+            v.unanswered += k.pending.len() as u64;
+            v.present += usize::from(value.is_some());
+            v.applied += k.resolve(value)? as u64;
+            v.keys += 1;
+        }
     }
+    v.split = splits.len() as u64;
+    let seed = disk_seed(image)?;
+    let owner = |key: &[u8]| owner_of(seed, key);
+    check_owners(&mut stream, &mut reader, owner)?;
+    check_shares(&splits, owner)?;
     Ok(v)
 }
 
@@ -1209,12 +1455,14 @@ impl Loop<'_> {
                 }
             }
             let (port, sectors) = self.boot()?;
-            let v = verify(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), &mut self.writers)?;
+            let v = verify(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), &mut self.writers, &self.disk.path())?;
             self.numbers.unanswered += v.unanswered;
             self.numbers.applied += v.applied;
+            self.numbers.split += v.split;
             self.log.line(&format!(
-                "e2e: iteration {i}: verified {} keys ({} present): {} unanswered commands, {} of them applied",
-                v.keys, v.present, v.unanswered, v.applied
+                "e2e: iteration {i}: verified {} keys ({} present): {} unanswered commands, {} of them applied; {} \
+                 multi-key ones split between cores",
+                v.keys, v.present, v.unanswered, v.applied, v.split
             ));
             let Some(step) = self.steps.get(i).copied() else { break };
             let port = if rotation_due(sectors) { self.rotate(sectors)? } else { port };
@@ -1259,6 +1507,9 @@ impl Loop<'_> {
             }
             if n.in_compaction_commit_kills == 0 {
                 return Err("no write kill landed inside a compaction's commit".into());
+            }
+            if n.split == 0 {
+                return Err("no multi-key write was split between cores (`check_shares` checked nothing)".into());
             }
             if n.skip_replays == 0 {
                 return Err("no boot skipped log records already in tables (a checkpoint inside a batch)".into());
@@ -1589,7 +1840,7 @@ impl Loop<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, io::Read, net::TcpListener};
+    use std::net::{TcpListener, TcpStream};
 
     use super::*;
 
@@ -1696,6 +1947,96 @@ mod tests {
     }
 
     #[test]
+    fn an_mset_and_an_msetnx_follow_the_model() {
+        let mut w = Writer::new(0);
+        w.keys[0].acked = some("x");
+        let pairs = |v: &str| vec![(0, format!("{v}0").into_bytes()), (1, format!("{v}1").into_bytes())];
+        let set = Entry::MSet(pairs("a"));
+        assert_eq!(w.command(&set), resp(&[b"MSET", b"w0:s0", b"a0", b"w0:s1", b"a1"]));
+        // One that finds a key changes nothing.
+        let refused = Entry::MSetNx(pairs("b"), false);
+        assert_eq!(w.command(&refused), resp(&[b"MSETNX", b"w0:s0", b"b0", b"w0:s1", b"b1"]));
+        let del = Entry::DelMany(vec![0, 1]);
+        let taken = Entry::MSetNx(pairs("c"), true);
+        for e in [&set, &refused, &del, &taken] {
+            w.send(e);
+        }
+        assert_eq!(w.keys[1].candidates(), [None, some("a1"), None, some("c1")]);
+        assert!(w.clone_for_test().answer(&set, &Reply::Int(1)).is_err());
+        w.answer(&set, &Reply::Simple("OK".into())).unwrap();
+        assert!(w.clone_for_test().answer(&refused, &Reply::Int(1)).is_err());
+        w.answer(&refused, &Reply::Int(0)).unwrap();
+        w.answer(&del, &Reply::Int(2)).unwrap();
+        assert!(w.clone_for_test().answer(&taken, &Reply::Int(0)).is_err());
+        w.answer(&taken, &Reply::Int(1)).unwrap();
+        assert_eq!((w.keys[0].acked.clone(), w.unanswered.len()), (some("c0"), 0));
+    }
+
+    impl Writer {
+        fn clone_for_test(&self) -> Writer {
+            Writer { id: self.id, keys: self.keys.clone(), version: self.version, unanswered: self.unanswered.clone() }
+        }
+    }
+
+    /// A crash that keeps some cores' shares of an MSET is fine; one that keeps part of a share is caught, unless what
+    /// the keys read leaves it open.
+    #[test]
+    fn a_torn_share_of_a_multi_key_write_is_caught() {
+        let mut w = Writer::new(0);
+        let e = Entry::MSet((0..4).map(|k| (k, format!("v{k}").into_bytes())).collect());
+        w.send(&Entry::One(3, Op::Set(b"first".to_vec())));
+        w.send(&e);
+        let names: Vec<Vec<u8>> = w.keys.iter().map(|k| k.name.clone()).collect();
+        let owner = |key: &[u8]| names.iter().position(|n| n == key).expect("a writer's key") / 2;
+        let observed = |set: [Option<&str>; 4]| -> Vec<Value> {
+            let mut all = vec![None; KEYS];
+            for (v, s) in all.iter_mut().zip(set) {
+                *v = s.and_then(some);
+            }
+            all
+        };
+        let check = |w: &Writer, set| {
+            let splits = w.split_by(&observed(set));
+            (splits.len(), check_shares(&splits, owner))
+        };
+        assert_eq!(check(&w, [None; 4]), (0, Ok(())));
+        assert_eq!(check(&w, [Some("v0"), Some("v1"), Some("v2"), Some("v3")]), (0, Ok(())));
+        assert_eq!(check(&w, [Some("v0"), Some("v1"), None, None]), (1, Ok(())));
+        assert_eq!(check(&w, [None, None, Some("v2"), Some("v3")]), (1, Ok(())));
+        for torn in [[Some("v0"), None, None, None], [Some("v0"), Some("v1"), Some("v2"), Some("first")]] {
+            let (n, r) = check(&w, torn);
+            assert!(n == 1 && r.unwrap_err().contains("torn"), "{torn:?}");
+        }
+        // Key 1 deleted after it: absent says nothing about the MSET.
+        w.send(&Entry::One(1, Op::Del));
+        assert_eq!(check(&w, [Some("v0"), None, None, None]), (1, Ok(())));
+    }
+
+    /// Every writer's key has a length `owner_of` hashes, and its constants are `crates/shard`'s; the guest itself is
+    /// compared at every verification (`check_owners`).
+    #[test]
+    fn owner_of_is_the_kernel_s_for_the_writers_keys() {
+        let shard = std::fs::read_to_string(crate::workspace_root().join("crates/shard/src/lib.rs")).unwrap();
+        assert!(shard.contains("const P0: u64 = 0xa076_1d64_78bd_642f;"));
+        assert!(shard.contains("const P1: u64 = 0xe703_7ed1_a0b4_28db;"));
+        let superblock = std::fs::read_to_string(crate::workspace_root().join("crates/wal/src/superblock.rs")).unwrap();
+        assert!(superblock.contains("b[32..40].copy_from_slice(&self.seed.to_le_bytes());"));
+        let mut per_core = [0; qemu::VM_SMP as usize];
+        for w in (0..WRITERS).map(Writer::new) {
+            w.keys.iter().for_each(|k| per_core[owner_of(7, &k.name)] += 1);
+        }
+        assert!(per_core.iter().all(|&n| n > 20), "{per_core:?}");
+        // The hashes `crates/shard/src/tests.rs` pins for seed 0, routed as `shard::owner` does.
+        for (key, hash) in [(&b"abcd"[..], "0x48df_e2b0_9ab5_2113"), (b"0123456789abcdef", "0xc304_e72c_387c_d229")] {
+            let pinned = std::fs::read_to_string(crate::workspace_root().join("crates/shard/src/tests.rs")).unwrap();
+            assert!(pinned.contains(hash));
+            let hash = u64::from_str_radix(&hash[2..].replace('_', ""), 16).unwrap();
+            let core = (u64::from((hash >> 24) as u32) * u64::from(qemu::VM_SMP)) >> 32;
+            assert_eq!(owner_of(0, key) as u64, core);
+        }
+    }
+
+    #[test]
     fn replies_are_checked_against_the_model() {
         let mut w = Writer::new(1);
         let c = STRING_KEYS; // the first counter
@@ -1723,8 +2064,32 @@ mod tests {
         let mut rng = Rng::new(7);
         let mut bigs_left = BIGS;
         let (mut bigs, mut many, mut values) = (0, 0, std::collections::HashSet::new());
+        let mut set_many = [0; 3];
         for _ in 0..20_000 {
-            match w.next_entry(&mut rng, &mut bigs_left) {
+            let entry = w.next_entry(&mut rng, &mut bigs_left);
+            // Answered at once, so the keys' states are known.
+            w.send(&entry);
+            let reply = w.expected(&entry);
+            w.answer(&entry, &reply).unwrap();
+            match entry {
+                Entry::MSet(_) | Entry::MSetNx(..) => {
+                    let (which, pairs) = match entry {
+                        Entry::MSet(p) => (0, p),
+                        Entry::MSetNx(p, sets) => {
+                            assert_eq!(reply, Reply::Int(i64::from(sets)));
+                            (1 + usize::from(sets), p)
+                        }
+                        _ => unreachable!(),
+                    };
+                    set_many[which] += 1;
+                    assert!((2..=6).contains(&pairs.len()));
+                    let distinct: std::collections::HashSet<usize> = pairs.iter().map(|(k, _)| *k).collect();
+                    assert_eq!(distinct.len(), pairs.len(), "distinct keys");
+                    for (k, v) in pairs {
+                        bigs += usize::from(v.len() >= BIG_LEN.0);
+                        assert!(kind(k) == Kind::Counter || values.insert(v), "every written value is unique");
+                    }
+                }
                 Entry::DelMany(keys) => {
                     many += 1;
                     assert!((2..=5).contains(&keys.len()));
@@ -1751,6 +2116,7 @@ mod tests {
         }
         assert_eq!(bigs, BIGS, "`BIGS` big values per writer and phase");
         assert!(many > 300, "{many} multi-key DELs");
+        assert!(set_many.iter().all(|&n| n > 100), "MSETs, refused and taken MSETNXs: {set_many:?}");
     }
 
     #[test]
@@ -1975,7 +2341,13 @@ mod tests {
         /// Keeps answering until a command named so (`SET` also stands for APPEND, `INCR` for INCRBY) that changes
         /// the key (a single-key DEL only of a present string key), answers it without applying it, then crashes:
         /// an acknowledged write lost.
+        ///
+        /// `MSET`: only its first key is lost, the others are applied.
         LoseNext(&'static str),
+        /// Keeps answering until an MSET (or an MSETNX that sets its keys) comes with two keys of one core and a key of
+        /// another (`owner_of` with `SEED`), applies it without its first key of that share (`true`: torn) or without
+        /// that whole share (`false`: a crash that kept the other cores' logs only), then crashes with no reply.
+        PartOfMSet(bool),
         /// Like `Swallow`, but skips the first swallowed SET or APPEND and applies the later ones: a later command
         /// applied without an earlier one (`reordered` is set when a later APPEND on that key was applied and no SET
         /// or DEL of it came after the skip, which would hide it).
@@ -1988,6 +2360,9 @@ mod tests {
         /// a reply read after the crash flag still counts as acknowledged.
         AckAfterCrash,
     }
+
+    /// The hash seed of the `PartOfMSet` runs.
+    const SEED: u64 = 0x5EED;
 
     /// Applies one command to `m` and returns its reply.
     fn exec(m: &mut HashMap<Vec<u8>, Vec<u8>>, args: &[Vec<u8>]) -> Vec<u8> {
@@ -2008,6 +2383,14 @@ mod tests {
                 format!(":{}\r\n", v.len()).into_bytes()
             }
             b"DEL" => format!(":{}\r\n", args[1..].iter().filter(|k| m.remove(*k).is_some()).count()).into_bytes(),
+            b"MSET" | b"MSETNX" => {
+                let nx = args[0] == b"MSETNX";
+                if nx && args[1..].iter().step_by(2).any(|k| m.contains_key(k)) {
+                    return b":0\r\n".to_vec();
+                }
+                m.extend(args[1..].as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())));
+                if nx { b":1\r\n".to_vec() } else { b"+OK\r\n".to_vec() }
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -2018,8 +2401,17 @@ mod tests {
             b"SET" | b"APPEND" => "SET",
             b"INCR" | b"INCRBY" => "INCR",
             b"DEL" => "DEL",
+            b"MSET" => "MSET",
             _ => "?",
         }
+    }
+
+    /// FIN, then reads until the writer closes: closing with its later commands unread would send a reset, which may
+    /// discard the last replies before the writer reads them.
+    fn finish_replies(s: &mut TcpStream) {
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut sink = [0u8; 4096];
+        while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
     }
 
     /// A RESP server on the host with the commands the writers use, over a map shared with the test; after `answer`
@@ -2071,8 +2463,37 @@ mod tests {
                                 None => m.remove(&args[1]),
                             };
                             drop(m);
+                            crashed.store(true, Ordering::Release);
                             s.write_all(&reply).unwrap();
-                            break;
+                            finish_replies(&mut s);
+                            return;
+                        }
+                        let reply = exec(&mut m, &args);
+                        drop(m);
+                        s.write_all(&reply).unwrap();
+                    }
+                    Fault::PartOfMSet(torn) => {
+                        let sets = args[0] == b"MSET"
+                            || args[0] == b"MSETNX" && args[1..].iter().step_by(2).all(|k| !m.contains_key(k));
+                        let core = |k: &[u8]| owner_of(SEED, k);
+                        let keys: Vec<&[u8]> = args[1..].iter().step_by(2).map(Vec::as_slice).collect();
+                        let of = |c: usize| keys.iter().filter(|k| core(k) == c).count();
+                        // The first key whose core has more of them, of a command over several cores. No value
+                        // stands for "not applied" too (a counter's might, by chance: strings only).
+                        let share = keys.iter().find(|k| (2..keys.len()).contains(&of(core(k))));
+                        if let Some(&lost) =
+                            share.filter(|_| sets && keys.iter().all(|k| !k.windows(2).any(|w| w == b":n")))
+                        {
+                            for pair in args[1..].chunks(2) {
+                                let gone = if torn { pair[0] == lost } else { core(&pair[0]) == core(lost) };
+                                if !gone {
+                                    m.insert(pair[0].clone(), pair[1].clone());
+                                }
+                            }
+                            drop(m);
+                            crashed.store(true, Ordering::Release);
+                            finish_replies(&mut s);
+                            return;
                         }
                         let reply = exec(&mut m, &args);
                         drop(m);
@@ -2083,12 +2504,7 @@ mod tests {
                             drop(m);
                             crashed.store(true, Ordering::Release);
                             s.write_all(b"+OK\r\n").unwrap();
-                            // FIN, then read until the writer closes: closing with its later commands unread would
-                            // send a reset, which may discard the `+OK` before the writer reads it (a flake under
-                            // load).
-                            let _ = s.shutdown(std::net::Shutdown::Write);
-                            let mut sink = [0u8; 4096];
-                            while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
+                            finish_replies(&mut s);
                             return;
                         }
                         let reply = exec(&mut m, &args);
@@ -2113,9 +2529,10 @@ mod tests {
                         if fault == Fault::Skip && skipped.is_none() && write {
                             skipped = Some(args[1].clone());
                         } else if let Some(k) = &skipped {
-                            // A SET or DEL of the key after the skip hides it (legitimately: any prefix ends there).
+                            // A SET, MSET or DEL of the key after the skip hides it (legitimately: any prefix ends
+                            // there).
                             let touches = args[1..].contains(k);
-                            if touches && matches!(args[0].as_slice(), b"SET" | b"DEL") {
+                            if touches && matches!(args[0].as_slice(), b"SET" | b"DEL" | b"MSET" | b"MSETNX") {
                                 masked = true;
                                 applied_after = false;
                             }
@@ -2146,6 +2563,12 @@ mod tests {
     struct FakeRun {
         written: Written,
         verified: std::result::Result<Verified, String>,
+        /// The multi-key commands seen split, and the check of the cores' shares.
+        splits: usize,
+        shares: std::result::Result<(), String>,
+        /// Commands without an answer, and those among them that change no key (a refused MSETNX).
+        unanswered: u64,
+        idle: u64,
         reordered: bool,
     }
 
@@ -2159,12 +2582,25 @@ mod tests {
         let written = write_phase(&mut w, addr, Rng::new(seed), flags);
         let m = store.lock().unwrap();
         let mut v = Verified::default();
+        let observed: Vec<Value> = w.keys.iter().map(|k| m.get(&k.name).cloned()).collect();
+        let splits = w.split_by(&observed);
+        let shares = check_shares(&splits, |k| owner_of(SEED, k));
+        let unanswered = w.unanswered.len() as u64;
+        let idle = w.unanswered.iter().filter(|e| e.ops().is_empty()).count() as u64;
         let result = w.keys.iter_mut().try_for_each(|k| {
             v.unanswered += k.pending.len() as u64;
             v.applied += k.resolve(m.get(&k.name).cloned())? as u64;
             Ok::<_, String>(())
         });
-        FakeRun { written, verified: result.map(|()| v), reordered: reordered.load(Ordering::Acquire) }
+        FakeRun {
+            written,
+            verified: result.map(|()| v),
+            splits: splits.len(),
+            shares,
+            unanswered,
+            idle,
+            reordered: reordered.load(Ordering::Acquire),
+        }
     }
 
     #[test]
@@ -2177,8 +2613,9 @@ mod tests {
             assert_eq!(w.acked, 300);
             assert!(w.sent > 300);
             let v = run.verified.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-            // Every unanswered command is pending on each key it touches (a multi-key DEL on several).
-            assert!(v.unanswered >= w.sent - w.acked, "seed {seed}: {v:?}");
+            // Every unanswered command is pending on each key it changes (a multi-key one on several).
+            assert_eq!(run.unanswered, w.sent - w.acked, "seed {seed}");
+            assert!(v.unanswered >= run.unanswered - run.idle, "seed {seed}: {v:?}");
             applied += v.applied;
         }
         // The swallowed commands the server applied were found applied.
@@ -2187,12 +2624,51 @@ mod tests {
 
     #[test]
     fn every_kind_of_lost_acknowledged_write_is_caught() {
-        for fault in [Fault::LoseNext("SET"), Fault::LoseNext("DEL"), Fault::LoseNext("INCR")] {
+        for fault in ["SET", "DEL", "INCR", "MSET"].map(Fault::LoseNext) {
             for seed in 0..20 {
                 let run = phase_against_fake(seed, 100 + 13 * seed as usize, 0, fault);
                 assert_eq!(run.written.failure, None, "{fault:?} seed {seed}");
                 let e = run.verified.expect_err(&format!("{fault:?} seed {seed}: the loss went unnoticed"));
                 assert!(e.contains("reads"), "{e}");
+            }
+        }
+    }
+
+    /// An unanswered MSET or MSETNX in a real pipeline, cut by a crash: a core's share kept only in part is caught (each
+    /// key on its own is fine: only the shares tell), whole shares of some cores are not an error.
+    #[test]
+    fn a_share_kept_in_part_is_caught_and_whole_ones_are_not() {
+        for seed in 0..20 {
+            for torn in [true, false] {
+                let run = phase_against_fake(seed, 50 + 7 * seed as usize, 0, Fault::PartOfMSet(torn));
+                assert_eq!(run.written.failure, None, "seed {seed}");
+                run.verified.unwrap_or_else(|e| panic!("seed {seed} torn {torn}: {e}"));
+                assert_eq!(run.splits, 1, "seed {seed} torn {torn}");
+                match run.shares {
+                    Err(e) if torn => assert!(e.contains("torn"), "{e}"),
+                    r => assert_eq!((r, torn), (Ok(()), false), "seed {seed}"),
+                }
+            }
+        }
+    }
+
+    /// An acknowledged MSET must be there on every key: gone whole, on one core or on one key, it is a lost write; so
+    /// is an acknowledged MSETNX's.
+    #[test]
+    fn a_lost_acknowledged_mset_is_caught() {
+        let pairs: Vec<(usize, Vec<u8>)> = (0..4).map(|k| (k, format!("v{k}").into_bytes())).collect();
+        for (e, reply) in
+            [(Entry::MSet(pairs.clone()), Reply::Simple("OK".into())), (Entry::MSetNx(pairs, true), Reply::Int(1))]
+        {
+            let mut w = Writer::new(0);
+            w.send(&e);
+            w.answer(&e, &reply).unwrap();
+            for lost in 0..1usize << 4 {
+                let caught = (0..4).filter(|k| {
+                    let value = if lost & 1 << k != 0 { None } else { some(&format!("v{k}")) };
+                    w.keys[*k].clone().resolve(value).is_err()
+                });
+                assert_eq!(caught.count(), lost.count_ones() as usize, "{e:?}: lost keys {lost:#b}");
             }
         }
     }
@@ -2229,7 +2705,8 @@ mod tests {
             assert_eq!(run.written.failure, None, "seed {seed}");
             assert_eq!(run.written.acked, 80 + seed);
             let v = run.verified.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-            assert!(v.unanswered >= 1, "seed {seed}: the cut command is pending");
+            assert!(run.unanswered >= 1, "seed {seed}: the cut command is pending");
+            assert!(v.unanswered >= run.unanswered - run.idle, "seed {seed}: {v:?}");
         }
     }
 

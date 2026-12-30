@@ -11,11 +11,14 @@ use kvstore::mem::MAX_FROZEN;
 
 use super::{
     MemPipe, YieldNow, bulk, cmd, keys_of, serve, setup,
-    wal::{Session, info, pump, recover},
+    wal::{Client, Session, drive, drive_until, info, pump, recover},
 };
 use crate::{
     cpu::{cpu_count, get_cpu_id},
-    kv::lsm::{self, COMPACT_HOLD, FLUSH_HOLD, LsmInfo, TABLE_LIMIT},
+    kv::{
+        lsm::{self, COMPACT_HOLD, FLUSH_HOLD, LsmInfo, TABLE_LIMIT},
+        server::Shared,
+    },
     reactor::block_on,
     run_on,
     time::{self, Duration},
@@ -29,7 +32,7 @@ fn freeze_at_here(bytes: usize) -> u64 {
     0
 }
 
-fn freeze_now_here(_: usize) -> u64 {
+pub(super) fn freeze_now_here(_: usize) -> u64 {
     u64::from(lsm::freeze_now_here())
 }
 
@@ -1987,6 +1990,44 @@ fn lsm_a_failed_compaction_write_breaks_the_engine() {
     kick_compactor(me, true);
     wait_compactions(me, 0);
     check_all(&want, "after a compaction");
+}
+
+/// A compaction breaks the engine while a write waits for a store slot behind flushes that stall (`STALL_FORCE`): the
+/// flusher has nothing more to do, so the failure itself runs the parked part again (roadmap 8.1b), which ends with
+/// the error.
+#[test_case]
+fn lsm_a_broken_engine_ends_the_parts_parked_for_a_flush() {
+    let _s = Session::start();
+    freeze_at_all(SMALL);
+    let c = 1;
+    hold_compactions();
+    set_all(&keys_of(c, 40, "lsm-pbroke"), 0);
+    flush_all();
+    let other = keys_of(2, 1, "lsm-pbroke-o").remove(0);
+    set_all(core::slice::from_ref(&other), 0);
+    lsm::STALL_FORCE[c].store(true, Ordering::SeqCst);
+    assert!(run_on(c, super::holds::fill_store_here, 0).expect("run_on") > 0);
+    let parked = super::wal::jobs_stats(c).holds_parked;
+    let k = keys_of(c, 1, "lsm-pbroke-k").remove(0);
+    let del = cmd(&[b"DEL", &k, &other]);
+    let mut sh = Shared::new();
+    let mut cl = vec![Client::small(del)];
+    drive_until(&mut cl, &mut sh, "the part parked", |_| super::wal::jobs_stats(c).holds_parked > parked);
+    assert!(cl[0].out.is_empty(), "{:?}", cl[0].out);
+    // No batch completes later: it would run the parked part again too.
+    drive_until(&mut cl, &mut sh, "an idle log", |_| {
+        let i = info(c);
+        i.durable == i.appended && !i.in_flight && i.pending_records == 0
+    });
+    drive(&mut cl, &mut sh, 50);
+    assert!(cl[0].out.is_empty(), "{:?}", cl[0].out);
+    lsm::COMPACT_FAIL[c].store(true, Ordering::SeqCst);
+    COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    kick_compactor(c, true);
+    wait_for(c, "a broken engine", |i| i.broken);
+    drive_until(&mut cl, &mut sh, "the DEL's error", |cl| cl[0].out.ends_with(b"\r\n"));
+    assert_eq!(cl[0].out, b"-ERR table read failed\r\n");
+    check_all(&[(other.clone(), Some(value(&other, 0)))], "the walk went past a failed part");
 }
 
 /// Flushes stall at `l0_stop` L0 tables until a compaction catches up: with the compactor held, a core flushes one

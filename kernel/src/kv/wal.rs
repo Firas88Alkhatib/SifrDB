@@ -34,13 +34,14 @@
 //! [`with_log`], and only then applies it (`kvstore::logged`). A log with no room left (no reuse before M7's
 //! checkpoints) refuses the write with `-ERR WAL full`, changing nothing; reads keep working.
 //!
-//! A write over keys of several cores (FLUSHALL, a multi-key DEL) walks its cores in ascending order (ADR 0012,
-//! `kv::jobs`, `server::Fan`): each core logs and applies its own part and holds its keys until every part is applied
-//! and durable, so single-key commands see it whole or not at all. A part's answer goes out at once (not after
-//! durability); the walk then asks each owner for its part's durability ([`handle_sync`]). A crash may still keep the
-//! parts of any subset of its cores. If one core refuses its part (`-ERR WAL full`, `-ERR WAL I/O error`), that core
-//! is unchanged, the parts before it stay applied (and durable), the cores after it are not visited, and the client
-//! gets the error. There is no two-phase admit across cores.
+//! A write over keys of several cores (FLUSHALL, a multi-key DEL, MSET, MSETNX) walks its cores in ascending order
+//! (ADR 0012, `kv::jobs`, `server::Fan`): each core logs and applies its own part (one record, so a crash keeps all of
+//! it or none) and holds its keys until every part is applied and durable, so single-key commands see it whole or not
+//! at all. A part's answer goes out at once (not after durability); the walk then asks each owner for its part's
+//! durability ([`handle_sync`]). A crash may still keep the parts of any subset of its cores. If one core refuses its
+//! part (`-ERR WAL full`, `-ERR WAL I/O error`), that core is unchanged, the parts before it stay applied (and
+//! durable), the cores after it are not visited, and the client gets the error. There is no two-phase admit across
+//! cores.
 //!
 //! # Group commit
 //!
@@ -55,10 +56,11 @@
 //! appended meanwhile go to the other buffer: the next batch. Batch buffers are lists of 4 KiB DMA pages (one per log
 //! sector) taken from the core's pool as appends need them, so a batch holds any record a request can carry (up to
 //! [`BATCH_SECTORS`] sectors, 8 MiB) while small batches use one page; after a batch completes its buffer keeps
-//! [`KEEP_PAGES`] pages and gives the rest back. An I/O error (or a queue gone) stops the core's log for good: it
-//! logs it, answers every held reply with `-ERR WAL I/O error`, and acknowledges nothing more: every later reply
-//! executed on that core, reads included, carries a tag past the durable LSN (the failed batch's records count as
-//! appended) and gets the same error, until a restart recovers the log.
+//! [`KEEP_PAGES`] pages and gives the rest back. Two of the largest batches leave the pool a reserve
+//! ([`POOL_RESERVE`]) for the PRP lists of the commands and for the engine's reads and writes. An I/O error (or a queue
+//! gone) stops the core's log for good: it logs it, answers every held reply with `-ERR WAL I/O error`, and
+//! acknowledges nothing more: every later reply executed on that core, reads included, carries a tag past the durable
+//! LSN (the failed batch's records count as appended) and gets the same error, until a restart recovers the log.
 //!
 //! # Replies wait for durability
 //!
@@ -76,7 +78,8 @@
 //!   an error gives its loan back here.
 //! - **Backpressure** (`Busy`): a local request is left in the socket and parsed again on a later pass; a remote one
 //!   is queued unexecuted, and every later request to this core queues behind it (requests of one connection to one
-//!   core run in order), until the committer, after a batch completes, runs them in order.
+//!   core run in order), until the committer runs them in order: after a batch completes, and right after it sealed
+//!   one (the active batch is empty then, so a record of any size finds its room before small ones fill it).
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -101,7 +104,7 @@ use crate::{
         block::{BlockDevice, IoError},
         fw_cfg,
         nvme::{
-            io::{Disk, disk},
+            io::{Disk, IO_ENTRIES, disk},
             storage,
         },
     },
@@ -125,6 +128,19 @@ pub const MAX_RECORD: usize = super::server::MAX_FRAME + 64;
 pub const BATCH_SECTORS: u32 = (MAX_RECORD + RECORD_HEADER_LEN).div_ceil(PAYLOAD) as u32;
 /// Pages a batch buffer keeps after its batch completes (64 KiB: every batch of small records fits).
 pub const KEEP_PAGES: usize = 16;
+/// Buffers of the core's DMA pool that batch buffers leave to everything else ([`Pages::back`]), so nothing that must
+/// not fail for want of a page does: a write whose PRP list finds no page fails the log, a flush's or a compaction's
+/// breaks the engine. The most the others hold at once: a PRP list per command the queue can have in flight, and the
+/// engine's tasks (`lsm::DMA_PAGES`).
+pub const POOL_RESERVE: usize = IO_ENTRIES as usize - 1 + super::lsm::DMA_PAGES;
+
+// Two batches of the largest record (one in flight, one being filled) never touch the reserve: a batch only finds the
+// pool short when the machine has no memory left for the pool's chunks.
+const _: () = assert!(
+    2 * BATCH_SECTORS as usize + POOL_RESERVE <= dma::BLOCK_CAP_CHUNKS * SizeClass::Block.per_chunk(),
+    "the block pool holds two of the largest batches and the reserve"
+);
+
 /// How long one core's recovery may take at boot (the boot waits for it; a log of 256 MiB reads in seconds).
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -175,50 +191,64 @@ pub fn on() -> bool {
 /// A batch buffer: one 4 KiB page of the core's DMA pool per log sector, backed as appends need them (module docs).
 /// The device only reads these pages (a write command); while a batch is in flight its pages are out of the buffer,
 /// lent to the I/O.
-pub(crate) struct Pages(Box<[Option<DmaBuf>]>);
+pub(crate) struct Pages {
+    pages: Box<[Option<DmaBuf>]>,
+    /// Sectors `0..backed` have a page (those lent to the I/O included).
+    backed: usize,
+}
 
 impl Pages {
     fn new() -> Pages {
-        Pages((0..BATCH_SECTORS).map(|_| None).collect())
+        Pages { pages: (0..BATCH_SECTORS).map(|_| None).collect(), backed: 0 }
     }
 
-    /// Backs sectors `0..n` with pages.
-    fn back(&mut self, n: usize) -> Result<(), DmaError> {
-        for p in self.0.iter_mut().take(n).filter(|p| p.is_none()) {
-            *p = Some(dma::alloc(SizeClass::Block)?);
+    /// Backs sectors `0..n` with pages, while the core's other buffer has `other`: only if the pool then still has
+    /// [`POOL_RESERVE`] buffers beyond the two. On an error it has the pages it had before.
+    fn back(&mut self, n: usize, other: usize) -> Result<(), DmaError> {
+        if n <= self.backed {
+            return Ok(());
         }
+        dma::ensure_carved(SizeClass::Block, n + other + POOL_RESERVE)?;
+        for i in self.backed..n {
+            match dma::alloc(SizeClass::Block) {
+                Ok(p) => self.pages[i] = Some(p),
+                Err(e) => {
+                    self.pages[self.backed..i].fill_with(|| None);
+                    return Err(e);
+                }
+            }
+        }
+        self.backed = n;
         Ok(())
     }
 
     /// Gives the pages past the first `keep` back to the pool.
     fn trim(&mut self, keep: usize) {
-        for p in self.0.iter_mut().skip(keep) {
-            if p.is_none() {
-                break;
-            }
-            *p = None;
+        if keep < self.backed {
+            self.pages[keep..self.backed].fill_with(|| None);
+            self.backed = keep;
         }
     }
 
-    /// Pages backing it now.
+    /// Pages backing it now (tests: counted).
     #[cfg(test)]
     fn backed(&self) -> usize {
-        self.0.iter().filter(|p| p.is_some()).count()
+        self.pages.iter().filter(|p| p.is_some()).count()
     }
 }
 
 impl SectorBuf for Pages {
     fn sectors(&self, size: usize) -> usize {
-        if size == SECTOR { self.0.len() } else { 0 }
+        if size == SECTOR { self.pages.len() } else { 0 }
     }
 
     fn sector(&self, i: usize, _size: usize) -> &[u8] {
         // `reserve` backs every sector an append or a seal reaches before the writer touches it.
-        self.0[i].as_ref().map(DmaBuf::as_bytes).expect("kv: WAL sector without a page")
+        self.pages[i].as_ref().map(DmaBuf::as_bytes).expect("kv: WAL sector without a page")
     }
 
     fn sector_mut(&mut self, i: usize, _size: usize) -> &mut [u8] {
-        self.0[i].as_mut().map(DmaBuf::as_bytes_mut).expect("kv: WAL sector without a page")
+        self.pages[i].as_mut().map(DmaBuf::as_bytes_mut).expect("kv: WAL sector without a page")
     }
 }
 
@@ -407,7 +437,7 @@ struct CoreWal {
     /// The first batch must pad over a torn batch's leftovers (`Recovered::pad_through`).
     pad_pending: bool,
     in_flight: bool,
-    /// A multi-key DEL's record is built here (reused).
+    /// A multi-key DEL's record, and the lengths of an MSET's, are built here (reused).
     scratch: Vec<u8>,
     /// Tell the committer to end (tests).
     stop: bool,
@@ -635,9 +665,22 @@ pub(crate) fn reserve(bound: usize) -> Result<(), Room> {
             // Only a batch that already holds records can be too full; an empty one takes any record.
             return Err(if pending == 0 { Room::Fail(Fail::Internal) } else { Room::Busy });
         }
-        match w.log.writer.active_buf_mut().back(need.div_ceil(PAYLOAD)) {
+        let other = w.log.writer.in_flight_buf_mut().map_or(KEEP_PAGES, |b| b.backed);
+        match w.log.writer.active_buf_mut().back(need.div_ceil(PAYLOAD), other) {
             Ok(()) => Ok(()),
-            // The batch in flight (or the pending one, once written) gives pages back.
+            // No memory for the pool to grow, not even for this record in a batch of its own: waiting would not help
+            // (the pool only grows), and smaller writes would keep it waiting for ever.
+            Err(DmaError::OutOfMemory)
+                if dma::ensure_carved(
+                    SizeClass::Block,
+                    (RECORD_HEADER_LEN + bound).div_ceil(PAYLOAD) + KEEP_PAGES + POOL_RESERVE,
+                )
+                .is_err() =>
+            {
+                Err(Room::Fail(Fail::Oom))
+            }
+            // Too few pages for now. The batch in flight (or the pending one, once written) gives pages back, and its
+            // end runs the waiting writes again.
             Err(_) if w.in_flight || pending > 0 => Err(Room::Busy),
             Err(_) => Err(Room::Fail(Fail::Oom)),
         }
@@ -731,6 +774,15 @@ pub(crate) fn count_local_busy() {
 /// nothing waits for durability, but a request can still wait for a job: `jobs`).
 pub(crate) fn on_request(src: usize, m: &Message) -> Reply {
     let Some(cell) = here() else { return Reply::Now(reply_message(Outcome::Err(Fail::Internal))) };
+    if m.flags & super::jobs::APPLY_FLAG != 0 {
+        // A write under a hold taken before: never behind the stalled requests, which may wait for that very hold.
+        // Its job answers it, whatever happens to it.
+        let target = super::jobs::Target::Remote { src, tag: m.tag };
+        return match super::apply_held(m, target) {
+            Some(_) => Reply::Later,
+            None => Reply::Now(reply_message(Outcome::Err(Fail::WalIo))),
+        };
+    }
     if !cell.stalled.get() {
         match run_request(m) {
             Ran::Done(outcome) => return finish(cell, src, m.tag, outcome),
@@ -870,8 +922,9 @@ fn release(cell: &WalCell) -> bool {
     })
 }
 
-/// Runs the stalled requests in order until one is busy again. Woken by: a completed batch (the committer), a flush
-/// (the flusher, `run_stalled_here`) and a job, a hold or a scan slot coming free (the retrier, `run_stalled_here`).
+/// Runs the stalled requests in order until one is busy again. Woken by: a sealed or completed batch (the committer),
+/// a flush (the flusher, `run_stalled_here`) and a job, a hold or a scan slot coming free (the retrier,
+/// `run_stalled_here`).
 fn run_stalled(cell: &WalCell) {
     loop {
         let Some(e) = cell.with_remote(|r| r.queue.next_stalled()) else { return };
@@ -1034,7 +1087,7 @@ impl CoreWal {
         self.in_flight = true;
         let sectors = sealed.sectors as usize;
         if let Some(buf) = self.log.writer.in_flight_buf_mut() {
-            for (out, page) in flight.iter_mut().zip(buf.0.iter_mut()).take(sectors) {
+            for (out, page) in flight.iter_mut().zip(buf.pages.iter_mut()).take(sectors) {
                 *out = page.take();
             }
         }
@@ -1053,7 +1106,7 @@ impl CoreWal {
         flight: &mut [Option<DmaBuf>],
     ) {
         if let Some(buf) = self.log.writer.in_flight_buf_mut() {
-            for (page, back) in buf.0.iter_mut().zip(flight.iter_mut()).take(job.sectors) {
+            for (page, back) in buf.pages.iter_mut().zip(flight.iter_mut()).take(job.sectors) {
                 *page = back.take();
             }
             if result.is_ok() {
@@ -1154,6 +1207,7 @@ pub(crate) async fn yield_once() {
 /// The committer task of one core (module docs, "Group commit").
 async fn committer(cell: &'static WalCell) {
     let mut flight: Box<[Option<DmaBuf>]> = (0..BATCH_SECTORS).map(|_| None).collect();
+    let mut stalled_first = false;
     loop {
         let go = poll_fn(|cx| {
             let r = cell.with(|w| {
@@ -1196,6 +1250,16 @@ async fn committer(cell: &'static WalCell) {
             }
             None => break,
         };
+        // The next batch is empty now. Small writes fill part of it before this one completes, so a parked or stalled
+        // write whose record needs nearly all of a batch gets its room only here; the two queues take turns at it.
+        stalled_first = !stalled_first;
+        if stalled_first {
+            run_stalled(cell);
+        }
+        super::jobs::kick();
+        if !stalled_first {
+            run_stalled(cell);
+        }
         let result = write_batch(sb, per_sector, job, &mut flight).await;
         cell.with(|w| w.finish(cell, &job, result, &mut flight));
         if cell.failed.get() {
@@ -1392,10 +1456,12 @@ fn start_core(plan: Plan) -> Result<RecoveredLog, StartError> {
     let per_sector = u64::from(sb.wal_sector / sb.block_size);
     let cfg = Config::new(WAL_SECTOR, sb.wal_sectors(), BATCH_SECTORS, sb.log_id, crc()).map_err(StartError::Config)?;
     let (engine, recovered) = open_engine(&d, plan, sb)?;
+    // The reserve and small batches from the start: no write zeroes 2 MiB chunks for them later.
+    dma::ensure_carved(SizeClass::Block, 2 * KEEP_PAGES + POOL_RESERVE)?;
     let mut bufs = [Pages::new(), Pages::new()];
     if let Some(p) = recovered.wal.pad_through {
         // The first batch pads through `p`: its sectors need pages before the seal.
-        bufs[0].back((p + 1 - recovered.wal.next.seq) as usize)?;
+        bufs[0].back((p + 1 - recovered.wal.next.seq) as usize, 0)?;
     }
     let writer = Writer::new(cfg, bufs, recovered.wal.resume()).map_err(StartError::Config)?;
     let lsn = recovered.wal.next.next_lsn - 1;
@@ -1766,5 +1832,36 @@ pub(crate) fn kick_here() {
                 waker.wake();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A buffer that finds too few pages gives back those it took and keeps those it had.
+    #[test_case]
+    fn wal_a_batch_buffer_short_of_pages_gives_back_what_it_took() {
+        let cap = dma::BLOCK_CAP_CHUNKS * SizeClass::Block.per_chunk();
+        dma::ensure_carved(SizeClass::Block, cap).expect("memory for the whole pool");
+        dma::reclaim(SizeClass::Block);
+        let free = || dma::stats(SizeClass::Block).map_or(0, |s| s.free_local);
+        let mut pages = Pages::new();
+        pages.back(5, 0).expect("five pages");
+        let mut held: Vec<DmaBuf> = Vec::new();
+        while free() > 40 {
+            held.push(dma::alloc(SizeClass::Block).expect("a page"));
+        }
+        assert_eq!(pages.back(100, 0), Err(DmaError::Exhausted));
+        assert_eq!((free(), pages.backed, pages.backed()), (40, 5, 5));
+        pages.back(45, 0).expect("the rest");
+        assert_eq!((free(), pages.backed()), (0, 45));
+        pages.trim(16);
+        assert_eq!((free(), pages.backed, pages.backed()), (29, 16, 16));
+        // Past the cap with the reserve: refused before a page is taken.
+        held.clear();
+        let all = free();
+        assert_eq!(pages.back(100, cap - POOL_RESERVE - 99), Err(DmaError::Exhausted));
+        assert_eq!(free(), all);
     }
 }

@@ -98,6 +98,49 @@ fn seed_manifest() -> Vec<Vec<u8>> {
     vec![single, half]
 }
 
+/// `kv_redo`: every kind of record (SetMany with a repeated key and an empty value, before and after an APPEND and a
+/// DEL of its keys) with nothing below and over a value in the tables; and a SetMany whose last length runs past it.
+fn seed_redo() -> Vec<Vec<u8>> {
+    let field = |b: &[u8]| [&(b.len() as u32).to_le_bytes()[..], b].concat();
+    let one = |tag: u8, key: &[u8], rest: &[u8]| [&[tag][..], &field(key), rest].concat();
+    let many = |pairs: &[(&[u8], &[u8])]| {
+        let mut rec = vec![5u8];
+        for (k, v) in pairs {
+            rec.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            rec.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            rec.extend_from_slice(k);
+            rec.extend_from_slice(v);
+        }
+        rec
+    };
+    let input = |flags: [u8; 2], records: &[Vec<u8>]| {
+        let mut out = flags.to_vec();
+        for r in records {
+            out.extend_from_slice(&(r.len() as u16).to_le_bytes());
+            out.extend_from_slice(r);
+        }
+        out
+    };
+    let records = [
+        one(1, b"a", b"1"),
+        many(&[(b"a", b"2"), (b"b", b""), (b"a", b"33")]),
+        one(2, b"b", b"tail"),
+        one(2, b"c", b"new"),
+        [&[3u8][..], &field(b"a"), &field(b"c")].concat(),
+        many(&[(b"c", b"again")]),
+    ];
+    let mut flushed = records.to_vec();
+    flushed.insert(3, vec![4]);
+    let mut torn = many(&[(b"k", b"v"), (b"l", b"w")]);
+    torn.pop();
+    // A cap of 200: a pair past it on the way, the end within; then an APPEND over a frozen value, and one too many.
+    let big = [b'v'; 150];
+    let mut capped = input([2, 0], &[many(&[(b"a", &big), (b"b", &big), (b"a", b""), (b"b", b"")])]);
+    capped.extend_from_slice(&u16::MAX.to_le_bytes());
+    capped.extend_from_slice(&input([0, 0], &[one(2, b"a", b"more"), many(&[(b"c", &big), (b"d", &big)])])[2..]);
+    vec![input([0, 0], &records), input([1, 2], &flushed), input([1, 1], &[one(1, b"k", b"x"), torn]), capped]
+}
+
 /// The seed corpus, per target.
 fn seeds() -> Vec<(&'static str, Vec<Vec<u8>>)> {
     let table = seed_table();
@@ -179,6 +222,7 @@ fn seeds() -> Vec<(&'static str, Vec<Vec<u8>>)> {
         ("netcfg_parse", vec![b"10.0.3.2/24 10.0.3.1".to_vec(), b" 192.168.1.1/31\t192.168.1.0\n".to_vec()]),
         ("nvme_identify", vec![with(&[], &identify)]),
         ("steer_classify", vec![tcp, arp]),
+        ("kv_redo", seed_redo()),
     ]
 }
 

@@ -16,7 +16,7 @@
 //!   states [u8; n]  lifecycle, debug checks           (anyone)
 //! ```
 //!
-//! `n = cap · per_chunk`. With the default caps that is ~110 KiB per core (one order-5 block). A block is
+//! `n = cap · per_chunk`. With the default caps that is ~127 KiB per core (one order-5 block). A block is
 //! page-aligned and belongs to one core, so no core's metadata shares a cache line with another core's; within a block
 //! the remote-written parts (`Shared` heads, `links`, `states`) sit on 128-byte blocks apart from the owner's
 //! (`CorePools`, `free`), so a remote free does not pull the owner's hot lines away. Chunks (2 MiB frames) come from
@@ -361,6 +361,28 @@ pub fn alloc(class: SizeClass) -> Result<DmaBuf, DmaError> {
     let phys = PhysAddr::new(buf.phys);
     let virt = NonNull::new((buf.phys + pools.phys_offset) as *mut u8).expect("dma: buffer maps to null");
     Ok(DmaBuf { virt, phys, id })
+}
+
+/// Test hook: [`ensure_carved`] on this core finds no frame for more than this many buffers (0: off), as if the pool
+/// had carved only those and memory ran out (a pool never shrinks, so a test cannot bring that about).
+#[cfg(test)]
+pub(crate) static CARVE_LIMIT: [core::sync::atomic::AtomicUsize; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; MAX_CPUS];
+
+/// Makes this core's pool of `class` own at least `buffers` buffers, free or in use, taking 2 MiB frames as needed: a
+/// user that then stays below `buffers` minus what the others use never finds the pool empty. `Exhausted` if the cap
+/// is lower, `OutOfMemory` if LLFree has no frame, `NotReady` before `init`. Not from interrupt handlers.
+#[inline]
+pub fn ensure_carved(class: SizeClass, buffers: usize) -> Result<(), DmaError> {
+    let pools = local().ok_or(DmaError::NotReady)?;
+    #[cfg(test)]
+    if (1..buffers).contains(&CARVE_LIMIT[pools.me].load(Ordering::Relaxed)) {
+        return Err(DmaError::OutOfMemory);
+    }
+    pools.with_local(class, |l| l.ensure_carved(buffers, grow_chunk)).map_err(|e| match e {
+        AllocError::Exhausted => DmaError::Exhausted,
+        AllocError::OutOfChunks => DmaError::OutOfMemory,
+    })
 }
 
 impl DmaBuf {

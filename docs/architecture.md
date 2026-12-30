@@ -70,13 +70,14 @@ cache-coherent, so device memory is write-back RAM from LLFree reached through t
 `DmaRegion` (rings, queues; cold path): one contiguous LLFree block, rounded to 4 KiB (the block is a power of two),
 4 KiB or 2 MiB aligned, zeroed, freed on drop, typed views for `DmaPod` types. `DmaBuf` (packets, blocks; hot path):
 per-core pools of two size classes, 2 KiB packets and 4 KiB blocks, carved from 2 MiB chunks (each buffer aligned to
-its size, so none crosses a page), chunks taken on demand up to a per-core cap (8 chunks = 16 MiB per class) and never
-returned. Each core's metadata (LIFO free stacks, chunk tables, remote-free links, debug lifecycle states; ~110 KiB) is
-one zeroed LLFree block allocated by that core at init, reached through `PerCPU.dma`; the remote-written parts sit on
-their own 128-byte blocks. Owner alloc/free: a pop/push, no atomics, no heap, no locks (~2.2 ns per pair, KVM
-release). A buffer dropped on another core goes back through the owner's lock-free stack (one CAS, no ABA: push-only,
-the owner takes the whole stack in one swap when its own stack runs dry). `into_raw`/`unsafe from_raw` lend a buffer to
-a device as (phys, `BufId`: core, class, index in a `u32`). Planned: per-core arenas for the heap (7.1).
+its size, so none crosses a page), chunks taken on demand up to a per-core cap (8 chunks = 16 MiB of packets, 12 = 24
+MiB of blocks) and never returned. Each core's metadata (LIFO free stacks, chunk tables, remote-free links, debug
+lifecycle states; ~127 KiB) is one zeroed LLFree block allocated by that core at init, reached through `PerCPU.dma`; the
+remote-written parts sit on their own 128-byte blocks. Owner alloc/free: a pop/push, no atomics, no heap, no locks (~2.2
+ns per pair, KVM release). A buffer dropped on another core goes back through the owner's lock-free stack (one CAS, no
+ABA: push-only, the owner takes the whole stack in one swap when its own stack runs dry). `into_raw`/`unsafe from_raw`
+lend a buffer to a device as (phys, `BufId`: core, class, index in a `u32`). Planned: per-core arenas for the heap
+(7.1).
 
 ### Concurrency
 Seastar-style shared-nothing ([ADR 0005](decisions/0005-concurrency-shared-nothing-seastar-style.md)). Each core owns a

@@ -156,7 +156,7 @@ impl Memtables {
     /// Applies one redo record of LSN `lsn` (`hash` gives a key's hash) at recovery. An `Append` whose key neither
     /// store has finds its base in the tables (`tables`: `lsm::replay`'s resolver; ADR 0010): records are relative
     /// only for APPEND; INCR and the others log their result. A `Del` leaves tombstones when older data exists. On
-    /// an error the store may hold part of a `Del` record's deletions (the caller stops replaying anyway).
+    /// an error the store may hold part of a `Del` or `SetMany` record (the caller stops replaying anyway).
     pub fn replay<T: TableRead>(
         &mut self,
         lsn: u64,
@@ -221,6 +221,7 @@ impl Memtables {
                 }
             }
             Redo::FlushAll => self.flush_all(),
+            Redo::SetMany(pairs) => self.active.replay_pairs(pairs, hash).map_err(ReplayError::Kv)?,
         }
         self.active.note_lsn(lsn);
         Ok(())

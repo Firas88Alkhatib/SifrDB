@@ -34,10 +34,12 @@
 //! # Commands over several cores
 //!
 //! A command over keys of several cores runs as one part per owner. A multi-key read (EXISTS) sends its parts at
-//! once and may straddle a concurrent write. A multi-key write (multi-key DEL, FLUSHALL) is isolated against
-//! single-key commands (ADR 0012): its parts go one core at a time in ascending order, each admitted through its
-//! owner's sequencer and keeping its keys held ([`jobs`], with the log on or off) until the requester releases them,
-//! once every part is applied and durable. It is not atomic across a crash: each core's log keeps its own part.
+//! once and may straddle a concurrent write. A multi-key write (multi-key DEL, MSET, MSETNX, FLUSHALL) is isolated
+//! against single-key commands (ADR 0012): its parts go one core at a time in ascending order, each admitted through
+//! its owner's sequencer and keeping its keys held ([`jobs`], with the log on or off) until the requester releases
+//! them, once every part is applied and durable. MSETNX visits its cores twice: a check that takes the holds and
+//! changes nothing, then the writes under those same holds. Not atomic across a crash: each core's log keeps its own
+//! part, whole or not at all. A write whose keys one core owns is that core's one step: no hold.
 //!
 //! # Memory
 //!
@@ -84,6 +86,7 @@ use crate::{
     reactor::Reply,
     run_on_all,
 };
+use jobs::Hold;
 
 /// Bytes each core's store may charge (module docs). The largest value (`server::MAX_VALUE`, charged as the 8 MiB page
 /// run the heap takes for it) fits twice on an empty core.
@@ -104,8 +107,8 @@ pub fn hasher() -> KeyHasher {
 }
 
 /// One core's memtables (`kvstore::Memtables`: the active store and, with the WAL on, the frozen ones being flushed:
-/// `lsm`), used only by that core. `lent` refuses a nested borrow (a handler re-entering the server's own use of the store, which cannot happen
-/// today: the device poll and the mesh poll never nest).
+/// `lsm`), used only by that core. `lent` refuses a nested borrow (a handler re-entering the server's own use of the
+/// store, which cannot happen today: the device poll and the mesh poll never nest).
 struct OwnedStore {
     lent: Cell<bool>,
     store: UnsafeCell<Memtables>,
@@ -257,6 +260,12 @@ pub(crate) enum Args<'a> {
         keys: &'a [KeyRef],
         cores: usize,
     },
+    /// The same with a value per key (MSET, MSETNX): `values` is as long as `keys`.
+    Pairs {
+        keys: &'a [KeyRef],
+        values: &'a [Lent],
+        cores: usize,
+    },
     None,
 }
 
@@ -350,9 +359,10 @@ pub(crate) enum Outcome {
         core: usize,
         count: u64,
     },
-    /// A multi-key write's part applied on its owner (`n`: its count, DEL's keys deleted), whose keys stay held
-    /// until the walk releases `hold` (`jobs`, ADR 0012). Answered at once: `lsn` is the owner's log tag the part
-    /// is durable at (0: nothing to wait for), which the walk waits for (`KV_SYNC`) before any release.
+    /// A multi-key write's part applied on its owner (`n`: its count, DEL's keys deleted), or MSETNX's check passed
+    /// there (none of its keys exists), whose keys stay held until the walk releases `hold` (`jobs`, ADR 0012).
+    /// Answered at once: `lsn` is the owner's log tag the part is durable at (0: nothing to wait for, as for a
+    /// check), which the walk waits for (`KV_SYNC`) before any release.
     Held {
         n: i64,
         hold: jobs::Hold,
@@ -537,7 +547,7 @@ fn execute_held(op: Op, args: Args<'_>) -> Ran {
         c.0.store(c.0.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
     match step {
-        Step::Done(o) => Ran::Done(jobs::hold_ran(p, o)),
+        Step::Done(o) => Ran::Done(jobs::hold_ran(p, op, o)),
         Step::Busy | Step::Wait => {
             jobs::park(p);
             Ran::Defer(p)
@@ -577,6 +587,20 @@ pub(crate) fn run_job(id: u16, known: &dyn Known) -> JobRun {
     }
 }
 
+/// Runs a write under the hold its request names (MSETNX's second pass: `jobs::APPLY_FLAG`), as the job that already
+/// holds its keys: no order check, no new hold. The answer always comes from the job, success or error (`target`;
+/// local: [`jobs::take`] with the `Pending` returned). `None`: that hold is gone (the log failed). No room: the job
+/// parks and still holds.
+pub(crate) fn apply_held(m: &Message, target: jobs::Target) -> Option<jobs::Pending> {
+    let (p, id) = jobs::begin_apply(Hold::unpack(m.payload[4]), *m, target)?;
+    match run_job(id, &NoTables) {
+        JobRun::Done => {}
+        JobRun::Busy => jobs::park(p),
+        JobRun::Read => jobs::to_read(id),
+    }
+    Some(p)
+}
+
 /// Runs `op` once (module docs of `jobs` and `lsm`): `fresh` commands first check the per-key order (log on or off:
 /// one load while nothing waits); writes make room first.
 fn run(op: Op, args: Args<'_>, known: &dyn Known, fresh: bool) -> Step {
@@ -595,6 +619,12 @@ fn run(op: Op, args: Args<'_>, known: &dyn Known, fresh: bool) -> Step {
             _ => Step::Done(Outcome::Err(Fail::Internal)),
         };
     }
+    // MSETNX's check sees a core that cannot take its writes before any core writes.
+    if op == Op::NoneExist
+        && let Some(f) = lsm::refuses_adds()
+    {
+        return Step::Done(Outcome::Err(f));
+    }
     let bound = record_bound(op, &args, me);
     if op.writes() {
         let kind = match op {
@@ -602,7 +632,7 @@ fn run(op: Op, args: Args<'_>, known: &dyn Known, fresh: bool) -> Step {
             Op::FlushAll => lsm::WriteKind::FlushAll,
             _ => lsm::WriteKind::Adds,
         };
-        match lsm::admit(mem_growth(op, &args), bound, kind) {
+        match lsm::admit(mem_growth(op, &args, me), bound, kind) {
             Ok(()) => {}
             Err(wal::Room::Busy) => return Step::Busy,
             Err(wal::Room::Fail(f)) => return Step::Done(Outcome::Err(f)),
@@ -657,21 +687,29 @@ pub(crate) fn seq_keys<'a>(op: Op, args: &Args<'a>, me: usize) -> jobs::SeqKeys<
     match (op, args) {
         (Op::DbSize | Op::FlushAll | Op::Keys, _) => jobs::SeqKeys::All,
         (_, Args::Key { hash, .. }) => jobs::SeqKeys::One(*hash),
-        (_, Args::Keys { keys, cores }) => jobs::SeqKeys::Owned { keys, cores: *cores, me },
+        (_, Args::Keys { keys, cores } | Args::Pairs { keys, cores, .. }) => {
+            jobs::SeqKeys::Owned { keys, cores: *cores, me }
+        }
         _ => jobs::SeqKeys::All,
     }
 }
 
-/// How much a write may grow the active store (an estimate for `lsm::admit`; the store's cap is the real check).
-fn mem_growth(op: Op, args: &Args<'_>) -> usize {
-    use kvstore::{entry_cost, value::HEADER};
+/// How much a write may grow core `me`'s active store (an estimate for `lsm::admit`; the store's cap is the real
+/// check).
+fn mem_growth(op: Op, args: &Args<'_>, me: usize) -> usize {
+    use kvstore::{Value, entry_cost, value::HEADER};
     match (op, args) {
         (Op::Set | Op::SetNx | Op::SetXx | Op::GetSet | Op::Append, Args::Key { key, value, .. }) => {
             entry_cost(key.len(), value.len() + HEADER)
         }
         (Op::IncrBy, Args::Key { key, .. }) => entry_cost(key.len(), 20 + HEADER),
         (Op::Del, Args::Key { key, .. }) => entry_cost(key.len(), 0),
-        (Op::DelMany, Args::Keys { keys, .. }) => keys.iter().map(|k| entry_cost(k.len, 0)).sum(),
+        (Op::DelMany, Args::Keys { keys, cores }) => {
+            keys.iter().filter(|k| shard::owner(k.hash, *cores) == me).map(|k| entry_cost(k.len, 0)).sum()
+        }
+        (Op::MSet | Op::MSetNx, Args::Pairs { keys, values, cores }) => {
+            own_pairs(keys, values, *cores, me).map(|(k, v)| entry_cost(k, Value::footprint_of(v))).sum()
+        }
         _ => 0,
     }
 }
@@ -752,9 +790,21 @@ fn keys_value(count: u64, encoded: &[u8]) -> Outcome {
     }
 }
 
-/// The keys of a multi-key command that core `me` owns (of `cores`), lent by the requester.
+/// The key and value lengths of the pairs core `me` owns (of `cores`).
+fn own_pairs<'a>(
+    keys: &'a [KeyRef],
+    values: &'a [Lent],
+    cores: usize,
+    me: usize,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    keys.iter().zip(values).filter(move |(k, _)| shard::owner(k.hash, cores) == me).map(|(k, v)| (k.len, v.len))
+}
+
+/// The keys of a multi-key command that core `me` owns (of `cores`), lent by the requester, and their values (MSET,
+/// MSETNX; else empty).
 struct OwnedKeys<'a> {
     keys: &'a [KeyRef],
+    values: &'a [Lent],
     cores: usize,
     me: usize,
 }
@@ -772,12 +822,21 @@ impl exec::KeyList for OwnedKeys<'_> {
     }
 }
 
+impl exec::PairList for OwnedKeys<'_> {
+    fn value(&self, i: usize) -> &[u8] {
+        // SAFETY: as the keys (`key`): lent until this request's answer, or the caller's own bytes. The pointer is of
+        // a slice, so never null.
+        self.values.get(i).map_or(&[], |v| unsafe { slice::from_raw_parts(v.ptr, v.len) })
+    }
+}
+
 /// `f` with the arguments as `kvstore::exec` takes them.
 #[inline]
 fn with_args<R>(args: Args<'_>, me: usize, f: impl FnOnce(exec::Args<'_>) -> R) -> R {
     match args {
         Args::Key { hash, key, value, n } => f(exec::Args::Key { hash, key, value, n }),
-        Args::Keys { keys, cores } => f(exec::Args::Keys(&OwnedKeys { keys, cores, me })),
+        Args::Keys { keys, cores } => f(exec::Args::Keys(&OwnedKeys { keys, values: &[], cores, me })),
+        Args::Pairs { keys, values, cores } => f(exec::Args::Pairs(&OwnedKeys { keys, values, cores, me })),
         Args::None => f(exec::Args::None),
     }
 }
@@ -857,6 +916,11 @@ fn record_bound(op: Op, args: &Args<'_>, me: usize) -> usize {
         (Op::IncrBy, Args::Key { key, .. }) => KEY + key.len() + 20,
         (Op::Del, Args::Key { key, .. }) => KEY + key.len(),
         (Op::DelMany, Args::Keys { keys, cores }) => del_many_bound(keys, *cores, me),
+        (Op::MSet | Op::MSetNx, Args::Pairs { keys, values, cores }) => {
+            let bytes: usize =
+                own_pairs(keys, values, *cores, me).map(|(k, v)| kvstore::redo::PAIR_OVERHEAD + k + v).sum();
+            if bytes == 0 { 0 } else { 1 + bytes }
+        }
         (Op::FlushAll, _) => 1,
         _ => 0,
     }
@@ -925,6 +989,15 @@ pub(crate) fn keys_message(op: Op, keys: *const KeyRef, n: usize, cores: usize) 
     m
 }
 
+/// The request message of MSET or MSETNX over keys of several cores (`op`: `MSet`, or `NoneExist` for MSETNX's check
+/// pass, which leaves the values unread): `keys` and `values`, `n` entries each, everything lent. An apply under a hold
+/// (`jobs::APPLY_FLAG`) names it in `payload[4]`.
+pub(crate) fn pairs_message(op: Op, keys: *const KeyRef, values: *const Lent, n: usize, cores: usize) -> Message {
+    let mut m = keys_message(op, keys, n, cores);
+    m.payload[3] = values as u64;
+    m
+}
+
 /// The request message of a command without arguments (DBSIZE, FLUSHALL).
 pub(crate) fn bare_message(op: Op) -> Message {
     let mut m = Message::new(crate::reactor::kinds::KV, 0);
@@ -957,14 +1030,36 @@ fn with_request<R>(m: &Message, f: impl FnOnce(Op, Args<'_>) -> R) -> Option<R> 
     let p = &m.payload;
     match op_from_flags(m.flags) {
         None => None,
-        Some(op @ (Op::DelMany | Op::ExistsMany)) => {
+        Some(op @ (Op::DelMany | Op::ExistsMany | Op::NoneExist)) => {
             // SAFETY: the key list (`p[0]`, `p[1]` entries) and every key in it are memory the requester owns and
             // lends until it has read this request's answer (module docs).
             let keys = unsafe { slice::from_raw_parts(p[0] as *const KeyRef, p[1] as usize) };
             Some(f(op, Args::Keys { keys, cores: p[2] as usize }))
         }
+        Some(op @ (Op::MSet | Op::MSetNx)) => {
+            // SAFETY: as above; the value list (`p[3]`) has as many entries, lent with their bytes in the same way.
+            let (keys, values) = unsafe {
+                (
+                    slice::from_raw_parts(p[0] as *const KeyRef, p[1] as usize),
+                    slice::from_raw_parts(p[3] as *const Lent, p[1] as usize),
+                )
+            };
+            Some(f(op, Args::Pairs { keys, values, cores: p[2] as usize }))
+        }
         Some(op @ (Op::DbSize | Op::FlushAll)) => Some(f(op, Args::None)),
-        Some(op) => {
+        Some(
+            op @ (Op::Get
+            | Op::Set
+            | Op::SetNx
+            | Op::SetXx
+            | Op::GetSet
+            | Op::Del
+            | Op::Exists
+            | Op::IncrBy
+            | Op::Append
+            | Op::Strlen
+            | Op::Keys),
+        ) => {
             let inline = (m.flags >> INLINE_SHIFT & 0xFF) as usize;
             let mut bytes = [0u8; INLINE_KEY];
             let (hash, key, record, n): (u64, &[u8], u64, i64) = if inline != 0 {
@@ -1032,10 +1127,22 @@ pub(crate) fn request_keys(m: &Message) -> ReqKeys {
     let p = &m.payload;
     match op_from_flags(m.flags) {
         None | Some(Op::DbSize | Op::FlushAll) => ReqKeys::None,
-        Some(Op::DelMany | Op::ExistsMany) => {
+        Some(Op::DelMany | Op::ExistsMany | Op::NoneExist | Op::MSet | Op::MSetNx) => {
             ReqKeys::Many { keys: p[0] as *const KeyRef, n: p[1] as usize, cores: p[2] as usize }
         }
-        Some(_) => {
+        Some(
+            Op::Get
+            | Op::Set
+            | Op::SetNx
+            | Op::SetXx
+            | Op::GetSet
+            | Op::Del
+            | Op::Exists
+            | Op::IncrBy
+            | Op::Append
+            | Op::Strlen
+            | Op::Keys,
+        ) => {
             let inline = (m.flags >> INLINE_SHIFT & 0xFF) as usize;
             let mut key = KeyBuf { inline: [0; INLINE_KEY], ptr: core::ptr::null(), len: 0 };
             if inline != 0 {

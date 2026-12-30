@@ -48,7 +48,10 @@
 //! *walk* their cores instead (ADR 0012): one part at a time, in ascending core order (this core's in its place),
 //! each part holding its keys on its owner (`super::jobs`) until every part is applied and durable, then a one-way
 //! release to each owner. Single-key commands thus see such a write whole or not at all; a multi-key read may
-//! straddle it, and a crash may keep the parts of any subset of its cores.
+//! straddle it, and a crash may keep the parts of any subset of its cores. MSET walks the same way. MSETNX walks
+//! twice: a check that holds the keys if none exists (the first core where one does ends it: `:0`, nothing written),
+//! then the writes under those holds. A multi-key write whose keys one core owns needs none of this: it runs there
+//! in one step (here, or as one plain request), which no other command can see half of.
 //!
 //! # Durability
 //!
@@ -56,8 +59,9 @@
 //! is durable: each slot keeps the tag `wal::tag` gave when it ran, and `retire` writes a reply only once
 //! `wal::durable` reaches it (one comparison per reply; a tag of 0, the log off or nothing written yet, never waits).
 //! The connection keeps being polled meanwhile (it has requests queued). A remote reply arrives only once its owner
-//! made it durable (a walk's part excepted: its walk waits for that itself, `KV_SYNC`). A local write that finds no room in the log's batch (`kv::Busy`) is left in the socket and parsed
-//! again on a later pass, as a request that finds the arena full; a linearized one stays in its buffer.
+//! made it durable (a walk's part excepted: its walk waits for that itself, `KV_SYNC`). A local write that finds no
+//! room in the log's batch (`kv::Busy`) is left in the socket and parsed again on a later pass, as a request that finds
+//! the arena full; a linearized one stays in its buffer.
 //!
 //! # Ending a connection
 //!
@@ -65,11 +69,11 @@
 //! queued. A peer that half-closes is answered, then closed. A connection that dies (reset, timeout) sends nothing
 //! more, but its requests already sent finish before the connection's state (arena, blocks) is reused: their owners
 //! may still read what they lend; a walk sends no more parts, but waits for its syncs and sends every release
-//! (retried while the ring is full) before its state is reset. Then the socket listens again, in the same pass as the drain that retired the last
-//! request (a closed socket has no smoltcp deadline: a later pass may come only with the next frame, after the core
-//! slept). An owner that never answers keeps the socket out of service for good (counted, and logged after [`STALL`]),
-//! and keeps its core awake: every pass of a draining connection counts as work, so the core polls (ADR 0009's idle
-//! sleep never starts) until the owner answers.
+//! (retried while the ring is full) before its state is reset. Then the socket listens again, in the same pass as the
+//! drain that retired the last request (a closed socket has no smoltcp deadline: a later pass may come only with the
+//! next frame, after the core slept). An owner that never answers keeps the socket out of service for good (counted,
+//! and logged after [`STALL`]), and keeps its core awake: every pass of a draining connection counts as work, so the
+//! core polls (ADR 0009's idle sleep never starts) until the owner answers.
 //!
 //! There is no listen backlog: a SYN that arrives while every socket is busy or still closing (its FIN handshake) is
 //! reset. Follow-up: spare listeners beyond the served connections.
@@ -101,7 +105,7 @@ use smoltcp::{
 
 use super::{
     Args, Fail, INLINE_KEY, KeyArg, KeyRef, Lent, Op, Outcome, RELEASE_BATCH, Ran, bare_message, execute,
-    jobs::{self, HOLD_FLAG, Hold},
+    jobs::{self, APPLY_FLAG, HOLD_FLAG, Hold},
     key_message, keys_message, release_local, run_request,
 };
 use crate::{
@@ -123,11 +127,20 @@ pub const SLOT_BUF: usize = 352;
 const _: () = assert!(SLOT_BUF >= command::ERR_TEXT_MAX + 3);
 /// Arguments per request.
 pub const MAX_ARGS: usize = 1024;
+/// Pairs of one MSET.
+const MAX_PAIRS: usize = (MAX_ARGS - 1) / 2;
 /// Bytes of a connection's arena for the arguments its requests lend (module docs).
 pub const ARENA: usize = 32 * 1024;
 /// Room a linearization buffer keeps after its request for the request's records (a key list of `MAX_ARGS` entries,
 /// a value record, alignment), so handing the buffer over needs no reallocation.
 const LIN_SLACK: usize = MAX_ARGS * size_of::<KeyRef>() + 64;
+const _: () = assert!(MAX_PAIRS * (size_of::<KeyRef>() + size_of::<Lent>()) + 16 <= LIN_SLACK, "a pair list fits too");
+// An MSET's record fits the largest: a pair costs it 8 bytes and its request at least 12 (`$n`, CRLF, CRLF, twice), or
+// the request is an inline one, far smaller.
+const _: () = assert!(
+    kvstore::redo::PAIR_OVERHEAD <= 2 * b"$1\r\n\r\n".len()
+        && LIMITS.max_inline + MAX_PAIRS * kvstore::redo::PAIR_OVERHEAD < super::wal::MAX_RECORD
+);
 /// Longest request: its linearization buffer, with `LIN_SLACK`, fits one 8 MiB block of the heap (which takes a
 /// power-of-two page run for every large allocation: a request just over 8 MiB would take 16).
 pub const MAX_FRAME: usize = (8 << 20) - 32 * 1024;
@@ -145,7 +158,12 @@ const CREDIT_RESERVE: usize = 8;
 /// requests on a held key wait at its owner with their credits until the walk's release, and the walk's syncs must
 /// still go out. A sync never waits on a hold, so these always come back.
 const SYNC_CREDITS: u16 = 4;
-const _: () = assert!(SYNC_CREDITS as usize <= CREDIT_RESERVE, "syncs take entries of the reserve");
+/// MSETNX's writes under their holds (`jobs::APPLY_FLAG`) in flight from this core beyond the credits at most, from the
+/// same reserve: a request like any other when a credit is free, but the credits may all be with requests that wait for
+/// those very holds. Apart from the syncs', so that writes parked for a flush on one core never stop another walk's
+/// syncs. A write under its hold waits only for room, so these always come back.
+const APPLY_CREDITS: u16 = 2;
+const _: () = assert!((SYNC_CREDITS + APPLY_CREDITS) as usize <= CREDIT_RESERVE, "both take entries of the reserve");
 /// A walk's part refused for want of a hold (`Fail::Busy`) is tried again after this long, doubled on each refusal up
 /// to `BUSY_MAX_NS` (ns).
 const BUSY_MIN_NS: u64 = 20_000;
@@ -243,12 +261,16 @@ pub(crate) struct Shared {
     cores: usize,
     hasher: KeyHasher,
     argv: Box<[Arg]>,
+    /// MSET's values where the request's bytes are, next to `Conn::keys`, while it is dispatched.
+    values: Box<[Lent]>,
     /// Requests in flight per destination core.
     credits: Box<[u16]>,
     credit_max: u16,
     /// `KV_SYNC`s in flight (to any core) and their bound ([`SYNC_CREDITS`]; tests lower it).
     syncs: u16,
     sync_max: u16,
+    /// Writes under a hold in flight on a credit of their own (at most [`APPLY_CREDITS`]).
+    applies: u16,
     /// Loans (core, raw) waiting to go back to their owners (`KV_RELEASE`, batched). Never grows past its initial
     /// capacity: a reply whose loan finds it full is not retired until a flush makes room.
     releases: Vec<(usize, usize)>,
@@ -268,10 +290,12 @@ impl Shared {
             cores,
             hasher: super::hasher(),
             argv: vec![Arg::default(); MAX_ARGS].into_boxed_slice(),
+            values: vec![Lent { ptr: ptr::null(), len: 0 }; MAX_PAIRS].into_boxed_slice(),
             credits: vec![0; cores].into_boxed_slice(),
             credit_max: per_core.clamp(1, u16::MAX as usize) as u16,
             syncs: 0,
             sync_max: SYNC_CREDITS,
+            applies: 0,
             releases: Vec::with_capacity(KV_SOCKETS * DEPTH),
             next_id: 0,
             moved: false,
@@ -301,24 +325,27 @@ impl Shared {
         }
     }
 
-    /// Takes a credit for a walk's request to `dst`: a `KV_SYNC` from the syncs' own ([`SYNC_CREDITS`]), anything else
-    /// as [`take_credit`](Self::take_credit).
-    fn take_part_credit(&mut self, mine: &mut [u16], dst: usize, sync: bool) -> bool {
-        if !sync {
-            return self.take_credit(mine, dst);
+    /// Takes a credit for a walk's request of `phase` to `dst`: a sync one of the syncs' own, a write under its hold an
+    /// ordinary one or else one of the applies' own, anything else as [`take_credit`](Self::take_credit).
+    fn take_walk_credit(&mut self, mine: &mut [u16], dst: usize, phase: Phase) -> Option<Credit> {
+        let own = |used: &mut u16, max: u16| {
+            let free = *used < max;
+            *used += u16::from(free);
+            free
+        };
+        match phase {
+            Phase::Syncs => own(&mut self.syncs, self.sync_max).then_some(Credit::Sync),
+            Phase::Parts | Phase::Applies if self.take_credit(mine, dst) => Some(Credit::Normal),
+            Phase::Parts => None,
+            Phase::Applies => own(&mut self.applies, APPLY_CREDITS).then_some(Credit::Apply),
         }
-        if self.syncs >= self.sync_max {
-            return false;
-        }
-        self.syncs += 1;
-        true
     }
 
-    fn return_part_credit(&mut self, mine: &mut [u16], dst: usize, sync: bool) {
-        if sync {
-            self.syncs = self.syncs.saturating_sub(1);
-        } else {
-            self.return_credit(mine, dst);
+    fn return_walk_credit(&mut self, mine: &mut [u16], dst: usize, credit: Credit) {
+        match credit {
+            Credit::Normal => self.return_credit(mine, dst),
+            Credit::Sync => self.syncs = self.syncs.saturating_sub(1),
+            Credit::Apply => self.applies = self.applies.saturating_sub(1),
         }
     }
 
@@ -385,17 +412,22 @@ impl Shared {
     }
 }
 
-/// Test hooks: the per-core credit limit and the credits in use.
 /// Test hook: a walk of core `r` neither runs nor sends a part to a core at or above `WALK_GATE[r]` (its parts
 /// already applied stay held) until the gate is raised (`usize::MAX`: no gate).
 #[cfg(test)]
 pub(crate) static WALK_GATE: [core::sync::atomic::AtomicUsize; MAX_CPUS] =
     [const { core::sync::atomic::AtomicUsize::new(usize::MAX) }; MAX_CPUS];
 
+/// Test hook: as [`WALK_GATE`], for MSETNX's writes under their holds (its check passes run on).
+#[cfg(test)]
+pub(crate) static APPLY_GATE: [core::sync::atomic::AtomicUsize; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(usize::MAX) }; MAX_CPUS];
+
 /// Test hook: the next this many `KV_UNHOLD`s act as if the ring were full (the walk sends them again later).
 #[cfg(test)]
 pub(crate) static UNHOLD_FAIL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// Test hooks: the credit limits and the credits in use.
 #[cfg(test)]
 impl Shared {
     pub(crate) fn credit_max(&self) -> u16 {
@@ -405,6 +437,11 @@ impl Shared {
     /// Syncs in flight allowed from now on (0: none goes out).
     pub(crate) fn set_sync_max(&mut self, max: u16) {
         self.sync_max = max;
+    }
+
+    /// Writes under a hold in flight on credits of their own.
+    pub(crate) fn applies_in_use(&self) -> u16 {
+        self.applies
     }
 
     pub(crate) fn set_credit_max(&mut self, max: u16) {
@@ -729,6 +766,28 @@ enum Dispatch {
     TookLin,
 }
 
+/// Which count a request of a fan-out is in flight on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Credit {
+    /// The destination's and the connection's (`Shared::take_credit`).
+    Normal,
+    /// [`SYNC_CREDITS`].
+    Sync,
+    /// [`APPLY_CREDITS`].
+    Apply,
+}
+
+/// Where a walk is ([`Fan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// The parts that take the holds: the write itself, or MSETNX's check.
+    Parts,
+    /// MSETNX's writes, under the holds its check took.
+    Applies,
+    /// The waits for the parts' durability (`KV_SYNC`).
+    Syncs,
+}
+
 /// One part of a fan-out: a request to one core.
 enum Part {
     Idle,
@@ -736,6 +795,7 @@ enum Part {
     Sent {
         msg: Message,
         req: Request,
+        credit: Credit,
     },
     /// This core's part, deferred (`jobs`).
     Local(jobs::Pending),
@@ -758,8 +818,8 @@ struct KeysPart {
     core: usize,
 }
 
-/// A command run on several cores (multi-key EXISTS, DBSIZE and KEYS at once; multi-key DEL and FLUSHALL as a
-/// *walk*), at most one per connection.
+/// A command run on several cores (multi-key EXISTS, DBSIZE and KEYS at once; multi-key DEL, MSET, MSETNX and FLUSHALL
+/// as a *walk*), at most one per connection.
 ///
 /// A walk (ADR 0012) visits its owner cores one after another in ascending core order, this core in its place: each
 /// part (a request with `jobs::HOLD_FLAG`) is admitted on its owner after the earlier commands on its keys, applied
@@ -772,6 +832,13 @@ struct KeysPart {
 /// on later passes while the ring is full); only then is the reply ready. So every single-key command sees the write
 /// whole or not at all, and no reader sees a part a crash could take back. A dead connection's walk sends no more
 /// parts but waits for the ones sent and their syncs, and releases every hold taken before its state is reset.
+///
+/// MSETNX has one phase more ([`Phase`]). Its parts are checks: each holds its keys if none exists; the first that
+/// finds one answers so (holding nothing, once what it saw is durable) and ends the walk (`found`: the holds are
+/// released, the reply is `:0`). When every check held, its writes go out under those holds, again one at a time in
+/// ascending order; a write that fails gives its hold up on its owner and ends the walk like a refused part. These
+/// writes go back to a lower core while requests waiting for the holds may have every credit to it: they have credits
+/// of their own ([`APPLY_CREDITS`]) and wait behind no request of this connection (the ones before the walk are out).
 struct Fan {
     parts: Box<[Part]>,
     /// Parts not answered yet.
@@ -788,10 +855,13 @@ struct Fan {
     /// A walk (above), and each core's hold not released yet.
     walk: bool,
     holds: Box<[Option<Hold>]>,
-    /// A walk's remote parts' log tags on their owners (0: none to wait for), and whether the walk is past its
-    /// parts, waiting for those tags (`KV_SYNC`).
+    /// A walk's remote parts' log tags on their owners (0: none to wait for).
     lsns: Box<[u64]>,
-    syncing: bool,
+    phase: Phase,
+    /// The walk's parts' request (MSETNX: its check, which its writes' are made from).
+    msg: Message,
+    /// MSETNX: a check found a key.
+    found: bool,
     /// A part was refused for want of a hold (`Fail::Busy`): not tried again before `busy_until` (`time::now`, ns);
     /// `busy_ns` is the current backoff (0: none).
     busy_until: u64,
@@ -815,6 +885,8 @@ impl Fan {
     /// Takes core `core`'s outcome into the result.
     fn take(&mut self, core: usize, o: Outcome) {
         match o {
+            // A check's success is `Held`: this one found a key.
+            Outcome::Int(_) if self.op == Op::MSetNx => self.found = true,
             Outcome::Int(v) => self.sum += v,
             Outcome::Ok => {}
             Outcome::Err(f) => self.fail = Some(f),
@@ -838,6 +910,27 @@ impl Fan {
             }
             _ => self.fail = Some(Fail::Internal),
         }
+    }
+
+    /// Core `dst`'s part is over.
+    fn done(&mut self, dst: usize) {
+        self.parts[dst] = Part::Idle;
+        self.open -= 1;
+    }
+
+    /// A walk's request to core `dst` was answered with `o`. A part or a write that failed there has no hold any more
+    /// (an error frees it on its owner); a sync's error ends no hold.
+    fn part_answered(&mut self, dst: usize, o: Outcome) {
+        if self.phase != Phase::Syncs && matches!(o, Outcome::Err(_)) {
+            self.holds[dst] = None;
+        }
+        self.take(dst, o);
+        self.done(dst);
+    }
+
+    /// The reply waits for what this core's part `o` (run at tag `lsn`) wrote or saw: a check that holds, nothing.
+    fn wait_for(&mut self, o: &Outcome, lsn: u64) {
+        self.lsn = self.lsn.max(if let Outcome::Held { lsn, .. } = *o { lsn } else { lsn });
     }
 
     /// Gives KEYS's loans back (queued for their owners); `false` if the release queue had no room for all (the rest
@@ -980,7 +1073,9 @@ impl Conn {
                 walk: false,
                 holds: (0..cores).map(|_| None).collect(),
                 lsns: (0..cores).map(|_| 0).collect(),
-                syncing: false,
+                phase: Phase::Parts,
+                msg: Message::new(0, 0),
+                found: false,
                 busy_until: 0,
                 busy_ns: 0,
             },
@@ -1120,7 +1215,8 @@ impl Conn {
                         // A core refused its part (e.g. its disk is full): the client gets that error, though the
                         // cores the walk visited before applied theirs (`Fan`: isolated, not crash-atomic).
                         (Some(f), _) => slot.outcome(Outcome::Err(f)),
-                        (None, Op::FlushAll) => slot.outcome(Outcome::Ok),
+                        (None, Op::FlushAll | Op::MSet) => slot.outcome(Outcome::Ok),
+                        (None, Op::MSetNx) => slot.outcome(Outcome::Int(i64::from(!fan.found))),
                         (None, Op::Keys) => {
                             slot.reply = Reply::Keys { count: fan.count };
                             slot.state = SlotState::Ready;
@@ -1200,9 +1296,9 @@ impl Conn {
                     continue;
                 }
                 sh.stats.forwarded += 1;
-                *part = Part::Sent { msg, req: reactor::request(dst, msg) };
+                *part = Part::Sent { msg, req: reactor::request(dst, msg), credit: Credit::Normal };
             }
-            if let Part::Sent { msg, req } = part {
+            if let Part::Sent { msg, req, .. } = part {
                 let msg = *msg;
                 if dead && !req.is_sent() {
                     continue;
@@ -1235,33 +1331,41 @@ impl Conn {
         fan.open == 0
     }
 
-    /// Advances the walk (`Fan`): its parts one at a time in ascending core order, then the waits for the remote
-    /// parts' durability (`KV_SYNC`, all at once), then the releases; whether it is complete.
+    /// Advances the walk (`Fan`): its parts one at a time in ascending core order, for MSETNX then its writes in the
+    /// same way, then the waits for the remote parts' durability (`KV_SYNC`, all at once), then the releases; whether
+    /// it is complete.
     fn walk_progress(&mut self, sh: &mut Shared, blocked: &mut Blocked) -> bool {
         let (fan, inflight, dead) = (&mut self.fan, &mut self.inflight, self.dead);
         loop {
             // Syncs go out together and are never dropped (a dead connection still waits for them before its
-            // releases); parts go one at a time.
-            let syncing = fan.syncing;
+            // releases); the parts and MSETNX's writes go one at a time.
+            let phase = fan.phase;
+            let syncing = phase == Phase::Syncs;
             for dst in 0..fan.parts.len() {
-                // Not sent yet and never to be: a dead connection, or the walk ended at a refused part.
-                let drop = !syncing && (dead || fan.fail.is_some());
+                // Not sent yet and never to be: a dead connection, or the walk ended at a refused part or a found key.
+                let drop = !syncing && (dead || fan.fail.is_some() || fan.found);
                 #[cfg(test)]
-                if !syncing
-                    && !drop
-                    && matches!(fan.parts[dst], Part::Here(_) | Part::Waiting(_))
-                    && dst >= WALK_GATE[sh.me].load(core::sync::atomic::Ordering::Relaxed)
-                {
-                    return false;
+                if !syncing && !drop && matches!(fan.parts[dst], Part::Here(_) | Part::Waiting(_)) {
+                    let gate = if phase == Phase::Parts { &WALK_GATE } else { &APPLY_GATE };
+                    if dst >= gate[sh.me].load(core::sync::atomic::Ordering::Relaxed) {
+                        return false;
+                    }
                 }
                 match fan.parts[dst] {
                     Part::Idle => continue,
                     Part::Here(_) | Part::Waiting(_) if drop => {
-                        fan.parts[dst] = Part::Idle;
-                        fan.open -= 1;
+                        fan.done(dst);
                         continue;
                     }
                     Part::Here(_) | Part::Waiting(_) if !syncing && fan.backing_off() => return false,
+                    // Its hold's job runs it and answers, now or once there is room.
+                    Part::Here(msg) if phase == Phase::Applies => match super::apply_held(&msg, jobs::Target::Local) {
+                        Some(p) => fan.parts[dst] = Part::Local(p),
+                        None => {
+                            fan.part_answered(dst, Outcome::Err(Fail::WalIo));
+                            continue;
+                        }
+                    },
                     Part::Here(msg) => match run_request(&msg) {
                         // No hold free here: nothing changed; again after a backoff.
                         Ran::Done(Outcome::Err(Fail::Busy)) => {
@@ -1273,10 +1377,8 @@ impl Conn {
                         Ran::Done(o) => {
                             fan.busy_ns = 0;
                             fan.busy_until = 0;
-                            fan.lsn = fan.lsn.max(super::wal::tag());
-                            fan.take(dst, o);
-                            fan.parts[dst] = Part::Idle;
-                            fan.open -= 1;
+                            fan.wait_for(&o, super::wal::tag());
+                            fan.part_answered(dst, o);
                             continue;
                         }
                         Ran::Defer(p) => {
@@ -1285,82 +1387,75 @@ impl Conn {
                             return false;
                         }
                     },
-                    Part::Local(p) => match jobs::take(p) {
-                        Some((o, lsn)) => {
-                            fan.lsn = fan.lsn.max(lsn);
-                            fan.take(dst, o);
-                            fan.parts[dst] = Part::Idle;
-                            fan.open -= 1;
-                            continue;
-                        }
-                        None => return false,
-                    },
                     Part::Waiting(msg) => {
-                        // A part after this connection's earlier requests to `dst`; a sync from its own credits,
-                        // which requests waiting on this walk's holds cannot take.
-                        let sync = msg.kind == reactor::kinds::KV_SYNC;
-                        if (!sync && blocked.has(dst)) || !sh.take_part_credit(inflight, dst, sync) {
-                            if !sync {
+                        // A part after this connection's earlier requests to `dst`; a sync, and a write under its
+                        // hold, whatever waits (they have credits that requests waiting on this walk's holds cannot
+                        // take).
+                        let in_order = phase == Phase::Parts;
+                        let credit =
+                            if in_order && blocked.has(dst) { None } else { sh.take_walk_credit(inflight, dst, phase) };
+                        let Some(credit) = credit else {
+                            if in_order {
                                 blocked.set(dst);
                             }
                             if syncing {
                                 continue;
                             }
                             return false;
-                        }
+                        };
                         sh.stats.forwarded += 1;
-                        fan.parts[dst] = Part::Sent { msg, req: reactor::request(dst, msg) };
+                        fan.parts[dst] = Part::Sent { msg, req: reactor::request(dst, msg), credit };
                     }
-                    Part::Sent { .. } => {}
+                    Part::Local(_) | Part::Sent { .. } => {}
                 }
-                let Part::Sent { msg, req } = &mut fan.parts[dst] else { continue };
-                let msg = *msg;
-                let sync = msg.kind == reactor::kinds::KV_SYNC;
+                if let Part::Local(p) = fan.parts[dst] {
+                    let Some((o, lsn)) = jobs::take(p) else { return false };
+                    fan.wait_for(&o, lsn);
+                    fan.part_answered(dst, o);
+                    continue;
+                }
+                let Part::Sent { msg, req, credit } = &mut fan.parts[dst] else { continue };
+                let (msg, credit) = (*msg, *credit);
                 if dead && !syncing && !req.is_sent() {
-                    sh.return_part_credit(inflight, dst, sync);
-                    fan.parts[dst] = Part::Idle;
-                    fan.open -= 1;
+                    sh.return_walk_credit(inflight, dst, credit);
+                    fan.done(dst);
                     continue;
                 }
                 let polled = poll_request(req);
                 let sent = req.is_sent();
+                if polled.is_ready() {
+                    sh.return_walk_credit(inflight, dst, credit);
+                }
                 match polled {
-                    Poll::Ready(Ok(reply)) => {
-                        sh.return_part_credit(inflight, dst, sync);
-                        match Outcome::from_reply(dst, &reply) {
-                            // No hold free there: sent again after a backoff.
-                            Outcome::Err(Fail::Busy) => {
-                                fan.parts[dst] = Part::Waiting(msg);
-                                fan.refused();
-                                return false;
-                            }
-                            o => {
-                                fan.busy_ns = 0;
-                                fan.busy_until = 0;
-                                fan.parts[dst] = Part::Idle;
-                                fan.open -= 1;
-                                fan.take(dst, o);
-                            }
+                    Poll::Ready(Ok(reply)) => match Outcome::from_reply(dst, &reply) {
+                        // No hold free there: sent again after a backoff.
+                        Outcome::Err(Fail::Busy) => {
+                            fan.parts[dst] = Part::Waiting(msg);
+                            fan.refused();
+                            return false;
                         }
-                    }
+                        o => {
+                            fan.busy_ns = 0;
+                            fan.busy_until = 0;
+                            fan.part_answered(dst, o);
+                        }
+                    },
                     Poll::Ready(Err(RequestError::Busy)) => {
-                        sh.return_part_credit(inflight, dst, sync);
                         fan.parts[dst] = Part::Waiting(msg);
-                        if !sync {
+                        if phase == Phase::Parts {
                             blocked.set(dst);
                         }
                         if !syncing {
                             return false;
                         }
                     }
+                    // The request itself failed (its hold, if it had one, may still be there: released below).
                     Poll::Ready(Err(_)) => {
-                        sh.return_part_credit(inflight, dst, sync);
                         fan.fail = Some(Fail::Internal);
-                        fan.parts[dst] = Part::Idle;
-                        fan.open -= 1;
+                        fan.done(dst);
                     }
                     Poll::Pending => {
-                        if !sent && !sync {
+                        if !sent && phase == Phase::Parts {
                             blocked.set(dst);
                         }
                         if !syncing {
@@ -1372,20 +1467,35 @@ impl Conn {
             if fan.open > 0 {
                 return false;
             }
-            if syncing {
-                break;
-            }
-            // Every part answered: ask each remote owner whose part is not known durable to answer once it is.
-            fan.syncing = true;
             let me = sh.me;
-            for (c, lsn) in fan.lsns.iter_mut().enumerate() {
-                if c != me && *lsn != 0 && fan.holds[c].is_some() {
-                    let mut m = Message::new(reactor::kinds::KV_SYNC, 0);
-                    m.payload[0] = *lsn;
-                    fan.parts[c] = Part::Waiting(m);
-                    fan.open += 1;
+            let goes_on = !dead && fan.fail.is_none() && !fan.found;
+            match phase {
+                // Every check held: the writes, under those holds.
+                Phase::Parts if fan.op == Op::MSetNx && goes_on => {
+                    fan.phase = Phase::Applies;
+                    for (c, hold) in fan.holds.iter().enumerate() {
+                        let Some(hold) = hold else { continue };
+                        let mut m = fan.msg;
+                        m.flags = u32::from(Op::MSet.code()) | APPLY_FLAG;
+                        m.payload[4] = hold.pack();
+                        fan.parts[c] = if c == me { Part::Here(m) } else { Part::Waiting(m) };
+                        fan.open += 1;
+                    }
                 }
-                *lsn = 0;
+                // Every part answered: ask each remote owner whose part is not known durable to answer once it is.
+                Phase::Parts | Phase::Applies => {
+                    fan.phase = Phase::Syncs;
+                    for (c, lsn) in fan.lsns.iter_mut().enumerate() {
+                        if c != me && *lsn != 0 && fan.holds[c].is_some() {
+                            let mut m = Message::new(reactor::kinds::KV_SYNC, 0);
+                            m.payload[0] = *lsn;
+                            fan.parts[c] = Part::Waiting(m);
+                            fan.open += 1;
+                        }
+                        *lsn = 0;
+                    }
+                }
+                Phase::Syncs => break,
             }
         }
         // Every part answered and durable: the releases, once this core's part is durable too.
@@ -1868,8 +1978,13 @@ impl Conn {
             Cmd::GetSet => Some((Op::GetSet, a(2), 0)),
             Cmd::Del if argc == 2 => Some((Op::Del, NONE, 0)),
             Cmd::Exists if argc == 2 => Some((Op::Exists, NONE, 0)),
-            Cmd::Del | Cmd::Exists => {
-                let op = if spec.cmd == Cmd::Del { Op::DelMany } else { Op::ExistsMany };
+            Cmd::Del | Cmd::Exists | Cmd::MSet | Cmd::MSetNx => {
+                let op = match spec.cmd {
+                    Cmd::Del => Op::DelMany,
+                    Cmd::MSet => Op::MSet,
+                    Cmd::MSetNx => Op::MSetNx,
+                    _ => Op::ExistsMany,
+                };
                 return self.fan_keys(sh, idx, op, argc, input, scratch, lin, scratch_used);
             }
             Cmd::Incr => Some((Op::IncrBy, NONE, 1)),
@@ -2029,8 +2144,9 @@ impl Conn {
         }
     }
 
-    /// Multi-key DEL/EXISTS over keys of this core only: run here and now. Else EXISTS runs the local keys at once
-    /// and sends the others in one request per owner core; DEL walks its owners (`Fan`).
+    /// A multi-key command (DEL, EXISTS, MSET, MSETNX). Keys of this core only: run here and now. A write whose keys
+    /// one other core owns: one plain request (its owner runs it in one step: no hold). Else EXISTS runs the local keys
+    /// at once and sends the others in one request per owner core, and a write walks its owners (`Fan`).
     #[allow(clippy::too_many_arguments)]
     fn fan_keys(
         &mut self,
@@ -2043,73 +2159,110 @@ impl Conn {
         lin: Option<LinBuf>,
         scratch_used: bool,
     ) -> Dispatch {
-        let n = argc - 1;
+        let pairs = matches!(op, Op::MSet | Op::MSetNx);
+        // The arity check let only whole pairs through.
+        let step = if pairs { 2 } else { 1 };
+        let n = (argc - 1) / step;
         let mut remote = Blocked([0; 4]);
-        let mut any_remote = false;
+        let mut remotes = 0;
+        let mut last_remote = sh.me;
         let mut any_local = false;
         let mut bytes = 0;
-        for (k, arg) in self.keys[..n].iter_mut().zip(&sh.argv[1..argc]) {
-            let key = arg.get(input, scratch);
+        for (i, k) in self.keys[..n].iter_mut().enumerate() {
+            let key = sh.argv[1 + i * step].get(input, scratch);
             let hash = sh.hasher.hash(key);
             *k = KeyRef { ptr: key.as_ptr(), len: key.len(), hash };
             bytes += lent_size(key.len());
+            if pairs {
+                let v = sh.argv[2 + i * step].get(input, scratch);
+                sh.values[i] = Lent { ptr: v.as_ptr(), len: v.len() };
+                bytes += lent_size(v.len());
+            }
             let owner = shard::owner(hash, sh.cores);
-            if owner != sh.me {
-                remote.set(owner);
-                any_remote = true;
-            } else {
+            if owner == sh.me {
                 any_local = true;
+            } else if !remote.has(owner) {
+                remote.set(owner);
+                remotes += 1;
+                last_remote = owner;
             }
         }
-        if !any_remote {
-            // Only this core's keys: run here and now, from the request's bytes.
-            match execute(op, Args::Keys { keys: &self.keys[..n], cores: sh.cores }) {
+        // Only this core's keys: run here and now, from the request's bytes.
+        let mut deferred = None;
+        if remotes == 0 {
+            let (keys, cores) = (&self.keys[..n], sh.cores);
+            let args =
+                if pairs { Args::Pairs { keys, values: &sh.values[..n], cores } } else { Args::Keys { keys, cores } };
+            match execute(op, args) {
                 Ran::Done(local) => {
                     self.slots[idx].outcome(local);
                     self.slots[idx].tag(super::wal::tag());
                     return Dispatch::Done;
                 }
                 Ran::Busy => return self.wal_busy(sh),
-                // Deferred: it runs again below on keys placed in its home (nothing changed so far).
-                Ran::Defer(p) => jobs::cancel(p),
+                // A job of this core runs it, once its arguments are placed (below): they must outlive the request's
+                // bytes in the socket.
+                Ran::Defer(p) => deferred = Some(p),
             }
         }
-        let walk = op == Op::DelMany;
         // EXISTS's local part runs below, after its home is taken: a job for it first (log on or off) should it be
         // deferred or find no room, so nothing placed has to be taken back. (A walk's local part runs in its turn,
         // `walk_progress`.)
-        if !walk && !jobs::job_free() {
+        if !op.writes() && deferred.is_none() && !jobs::job_free() {
             return self.wal_busy(sh);
         }
-        let records = n * size_of::<KeyRef>() + 8;
+        let records = n * (size_of::<KeyRef>() + if pairs { size_of::<Lent>() } else { 0 }) + 8;
         let (mut w, home, took) = match self.place(records + bytes, records, lin, scratch_used) {
             Placed::At(w, home, took) => (w, home, took),
-            Placed::Full => {
-                self.unpush_slot(sh);
-                return Dispatch::Retry;
-            }
-            Placed::Oom => {
+            refused => {
+                if let Some(p) = deferred {
+                    jobs::cancel(p);
+                }
+                if matches!(refused, Placed::Full) {
+                    self.unpush_slot(sh);
+                    return Dispatch::Retry;
+                }
                 self.slot_oom(idx);
                 return Dispatch::Done;
             }
         };
         let list = w.reserve::<KeyRef>(n);
-        for (i, arg) in sh.argv[1..argc].iter().enumerate() {
-            let key = arg.get(input, scratch);
+        let values = if pairs { w.reserve::<Lent>(n) } else { ptr::null_mut() };
+        for i in 0..n {
+            let key = sh.argv[1 + i * step].get(input, scratch);
             let ptr = w.bytes(key);
             // SAFETY: `reserve` gave aligned, in-bounds room for `n` entries in the request's home.
             unsafe { list.add(i).write(KeyRef { ptr, len: key.len(), hash: self.keys[i].hash }) };
+            if pairs {
+                let v = sh.argv[2 + i * step].get(input, scratch);
+                let ptr = w.bytes(v);
+                // SAFETY: as above, for the `n` values (reserved because `pairs`).
+                unsafe { values.add(i).write(Lent { ptr, len: v.len() }) };
+            }
         }
-        // SAFETY: the `n` entries were just written; from here they are only read (here and by the owners) until the
-        // slot retires.
-        let keys = unsafe { slice::from_raw_parts(list.cast_const(), n) };
-        let mut msg = keys_message(op, list.cast_const(), n, sh.cores);
+        // From here the lists are only read (here and by the owners) until the slot retires.
         self.set_home(idx, home);
-        if walk {
+        let single = remotes == 1 && !any_local && op.writes();
+        // MSETNX's walk starts with its check.
+        let walk = op.writes() && !single && deferred.is_none();
+        let sent = if walk && op == Op::MSetNx { Op::NoneExist } else { op };
+        let mut msg = if pairs {
+            super::pairs_message(sent, list.cast_const(), values.cast_const(), n, sh.cores)
+        } else {
+            keys_message(sent, list.cast_const(), n, sh.cores)
+        };
+        if let Some(p) = deferred {
+            jobs::submit(p, msg, jobs::Target::Local);
+            self.slots[idx].state = SlotState::Job(p);
+        } else if single {
+            self.slots[idx].state = SlotState::Waiting { dst: last_remote, msg };
+        } else if walk {
             msg.flags |= HOLD_FLAG;
             let me = sh.me;
             self.start_walk(idx, op, |c| remote.has(c) || (c == me && any_local), msg);
         } else {
+            // SAFETY: the `n` entries were just written, and nothing writes them until the slot retires.
+            let keys = unsafe { slice::from_raw_parts(list.cast_const(), n) };
             let args = Args::Keys { keys, cores: sh.cores };
             let seq = super::seq_keys(op, &args, sh.me);
             let local = self.local_part(execute(op, args), msg, &seq);
@@ -2211,9 +2364,10 @@ impl Conn {
     /// Starts slot `idx`'s walk of `op` over the cores `to` names (`msg`: each part's request, with `HOLD_FLAG`).
     fn start_walk(&mut self, idx: usize, op: Op, to: impl Fn(usize) -> bool, msg: Message) {
         let me = get_cpu_id();
-        self.start_fan(idx, op, LocalPart::Done(Outcome::Int(0)), |c| c != me && to(c), msg);
+        self.start_fan(idx, op, LocalPart::Done(Outcome::Ok), |c| c != me && to(c), msg);
         let fan = &mut self.fan;
         fan.walk = true;
+        fan.msg = msg;
         if to(me)
             && let Some(part) = fan.parts.get_mut(me)
         {
@@ -2227,7 +2381,8 @@ impl Conn {
         let fan = &mut self.fan;
         fan.op = op;
         fan.walk = false;
-        fan.syncing = false;
+        fan.phase = Phase::Parts;
+        fan.found = false;
         fan.busy_until = 0;
         fan.busy_ns = 0;
         fan.holds.iter_mut().for_each(|h| *h = None);

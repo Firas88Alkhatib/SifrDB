@@ -345,6 +345,63 @@ fn out_of_chunks_is_not_exhaustion_and_recovers() {
 }
 
 #[test]
+fn ensure_carved_grows_to_the_count_and_reports_the_cap_and_a_missing_frame() {
+    let class = SizeClass::Block;
+    let n = class.per_chunk();
+    let meta = Meta::new(class, 3);
+    let mut free = meta.free.clone();
+    let shared = meta.shared(class);
+    let mut local = Local::new(&shared, &mut free).unwrap();
+    let mut chunks = Chunks::new();
+    local.ensure_carved(0, || None).unwrap();
+    assert_eq!(local.carved(), 0);
+    let mut calls = 0;
+    let mut grow = || {
+        calls += 1;
+        Some(calls * CHUNK_SIZE as u64)
+    };
+    local.ensure_carved(1, &mut grow).unwrap();
+    assert_eq!((local.carved(), local.free_count()), (n, n));
+    // Buffers in use count as carved: no growth for them.
+    let used: Vec<_> = (0..n).map(|_| local.alloc(chunks.grow()).unwrap()).collect();
+    local.ensure_carved(n, || None).unwrap();
+    local.ensure_carved(n + 1, &mut grow).unwrap();
+    assert_eq!((local.carved(), local.free_count()), (2 * n, n));
+    assert_eq!(local.ensure_carved(3 * n, || None), Err(AllocError::OutOfChunks));
+    assert_eq!(local.carved(), 2 * n);
+    assert_eq!(local.ensure_carved(3 * n + 1, &mut grow), Err(AllocError::Exhausted));
+    assert_eq!((calls, local.carved()), (3, 3 * n));
+    assert_eq!(used.len(), n);
+}
+
+/// Growing with remote frees not yet taken back: after a reclaim every index is handed out exactly once.
+#[test]
+fn ensure_carved_with_remote_frees_outstanding_loses_and_doubles_nothing() {
+    let class = SizeClass::Block;
+    let n = class.per_chunk();
+    let meta = Meta::new(class, 3);
+    let mut free = meta.free.clone();
+    let shared = meta.shared(class);
+    let mut local = Local::new(&shared, &mut free).unwrap();
+    let mut chunks = 0;
+    let mut grow = || {
+        chunks += 1;
+        Some(chunks * CHUNK_SIZE as u64)
+    };
+    let bufs: Vec<u32> = (0..n).map(|_| local.alloc(&mut grow).unwrap().index).collect();
+    let (remote, kept) = bufs.split_at(100);
+    remote.iter().for_each(|&i| shared.give_back(i));
+    local.ensure_carved(3 * n, &mut grow).unwrap();
+    assert_eq!((local.carved(), local.free_count()), (3 * n, 2 * n));
+    assert!(!shared.remote_is_empty(), "growing took the remote frees");
+    kept.iter().for_each(|&i| local.free(i));
+    assert_eq!(local.reclaim(), remote.len());
+    let out: BTreeSet<u32> = (0..3 * n).map(|_| local.alloc(|| None).unwrap().index).collect();
+    assert_eq!(out, (0..3 * n as u32).collect());
+    assert_eq!(local.alloc(|| None), Err(AllocError::Exhausted));
+}
+
+#[test]
 #[should_panic(expected = "not 2 MiB aligned")]
 fn a_misaligned_chunk_panics() {
     let class = SizeClass::Packet;
@@ -491,6 +548,8 @@ mod model {
         /// Free the n-th live buffer from another core.
         FreeRemote(usize),
         Reclaim,
+        /// Grow until one chunk more than now is carved (below the cap).
+        Ensure,
         /// The next `grow` finds no chunk.
         FailNextGrow,
     }
@@ -499,13 +558,14 @@ mod model {
         op_weighted(6)
     }
 
-    /// `alloc_weight` against 3 + 3 + 1 + 1 for the others: 6 keeps the pool partly free, 24 drives it to its cap.
+    /// `alloc_weight` against 3 + 3 + 1 + 1 + 1 for the others: 6 keeps the pool partly free, 24 drives it to its cap.
     fn op_weighted(alloc_weight: u32) -> impl Strategy<Value = Op> {
         prop_oneof![
             alloc_weight => Just(Op::Alloc),
             3 => any::<usize>().prop_map(Op::FreeLocal),
             3 => any::<usize>().prop_map(Op::FreeRemote),
             1 => Just(Op::Reclaim),
+            1 => Just(Op::Ensure),
             1 => Just(Op::FailNextGrow),
         ]
     }
@@ -601,6 +661,25 @@ mod model {
                     Op::Reclaim => {
                         prop_assert_eq!(local.reclaim(), remote_pending);
                         remote_pending = 0;
+                    }
+                    Op::Ensure => {
+                        let want = local.carved() + 1;
+                        let (chunks, failing) = (local.chunk_count(), fail_grow);
+                        let result = local.ensure_carved(want, || {
+                            if core::mem::take(&mut fail_grow) {
+                                return None;
+                            }
+                            let base = (chunk_bases.len() as u64 + 7) * CHUNK_SIZE as u64;
+                            chunk_bases.push(base);
+                            Some(base)
+                        });
+                        let expected = match (chunks == max_chunks, failing) {
+                            (true, _) => Err(AllocError::Exhausted),
+                            (false, true) => Err(AllocError::OutOfChunks),
+                            (false, false) => Ok(()),
+                        };
+                        prop_assert_eq!(result, expected);
+                        prop_assert_eq!(local.chunk_count(), chunks + usize::from(result.is_ok()));
                     }
                     Op::FailNextGrow => fail_grow = true,
                 }

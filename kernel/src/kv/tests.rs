@@ -20,6 +20,7 @@ mod group;
 mod hardening;
 mod holds;
 mod lsm;
+mod mset;
 mod wal;
 
 use super::{
@@ -502,7 +503,7 @@ fn every_command_and_its_errors() {
         (&[b"SELECT", b"9999999999"], b"-ERR value is out of range\r\n"),
         (&[b"COMMAND"], b"*0\r\n"),
         (&[b"COMMAND", b"DOCS"], b"*0\r\n"),
-        (&[b"COMMAND", b"COUNT"], b":20\r\n"),
+        (&[b"COMMAND", b"COUNT"], b":22\r\n"),
         (&[b"COMMAND", b"INFO"], b"-ERR unknown subcommand 'INFO'. Try COMMAND HELP.\r\n"),
         (&[b"HELLO", b"3"], b"-NOPROTO unsupported protocol version\r\n"),
         (&[b"HELLO", b"x"], b"-ERR Protocol version is not an integer or out of range\r\n"),
@@ -530,6 +531,13 @@ fn every_command_and_its_errors() {
         (&[b"EXISTS", b"t:k", b"t:m", b"t:k", b"t:none"], b":3\r\n"),
         (&[b"DEL", b"t:k", b"t:k", b"t:none"], b":1\r\n"),
         (&[b"DBSIZE"], b":1\r\n"),
+        (&[b"MSET", b"t:a", b"1", b"t:b"], b"-ERR wrong number of arguments for 'mset' command\r\n"),
+        (&[b"MSETNX", b"t:a"], b"-ERR wrong number of arguments for 'msetnx' command\r\n"),
+        (&[b"MSET", b"t:a", b"1", b"t:b", b"2", b"t:a", b"3"], b"+OK\r\n"),
+        (&[b"GET", b"t:a"], b"$1\r\n3\r\n"),
+        (&[b"MSETNX", b"t:c", b"1", b"t:b", b"9"], b":0\r\n"),
+        (&[b"MSETNX", b"t:c", b"1", b"t:d", b"2"], b":1\r\n"),
+        (&[b"DEL", b"t:a", b"t:b", b"t:c", b"t:d"], b":4\r\n"),
         (&[b"FLUSHALL", b"bad"], b"-ERR syntax error\r\n"),
         (&[b"FLUSHALL", b"ASYNC"], b"+OK\r\n"),
         (&[b"DBSIZE"], b":0\r\n"),

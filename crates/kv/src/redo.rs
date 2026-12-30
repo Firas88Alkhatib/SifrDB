@@ -18,6 +18,7 @@
 //! | `Append` | [`APPEND`], key length (`u32`), key, appended bytes (the rest) |
 //! | `Del` | [`DEL`], then one or more (key length `u32`, key): the keys one DEL deleted on this core, one record (a multi-key DEL is atomic per core) |
 //! | `FlushAll` | [`FLUSH_ALL`] |
+//! | `SetMany` | [`SET_MANY`], then one or more (key length `u32`, value length `u32`, key, value): the pairs one MSET or MSETNX set on this core, in order (the last value of a repeated key wins) |
 //!
 //! [`decode`] checks every length against the record before anything is read: arbitrary bytes give an error, never a
 //! panic.
@@ -34,9 +35,12 @@ pub const SET: u8 = 1;
 pub const APPEND: u8 = 2;
 pub const DEL: u8 = 3;
 pub const FLUSH_ALL: u8 = 4;
+pub const SET_MANY: u8 = 5;
 
 /// Bytes a record adds to its key and value: the tag and the key length.
 pub const KEY_RECORD_OVERHEAD: usize = 1 + 4;
+/// Bytes a `SetMany` record adds to each pair's key and value: the two lengths (the tag comes once more).
+pub const PAIR_OVERHEAD: usize = 4 + 4;
 
 /// A decoded record, borrowing the record's bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +49,7 @@ pub enum Redo<'a> {
     Append { key: &'a [u8], data: &'a [u8] },
     Del(DelKeys<'a>),
     FlushAll,
+    SetMany(SetPairs<'a>),
 }
 
 /// The keys of a `Del` record (validated by [`decode`]: iterating cannot fail).
@@ -61,12 +66,26 @@ impl<'a> Iterator for DelKeys<'a> {
     }
 }
 
+/// The `(key, value)` pairs of a `SetMany` record (validated by [`decode`]: iterating cannot fail).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetPairs<'a>(&'a [u8]);
+
+impl<'a> Iterator for SetPairs<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (pair, rest) = split_pair(self.0)?;
+        self.0 = rest;
+        Some(pair)
+    }
+}
+
 /// Why a record could not be decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
     Empty,
     UnknownTag(u8),
-    /// A key length runs past the record, a `Del` has no key, or a `FlushAll` has trailing bytes.
+    /// A length runs past the record, a `Del` has no key, a `SetMany` no pair, or a `FlushAll` has trailing bytes.
     Malformed,
 }
 
@@ -75,6 +94,20 @@ fn split_key(b: &[u8]) -> Option<(&[u8], &[u8])> {
     let (len, rest) = b.split_first_chunk::<4>()?;
     let len = usize::try_from(u32::from_le_bytes(*len)).ok()?;
     (len <= rest.len()).then(|| rest.split_at(len))
+}
+
+/// A `(key, value)` pair.
+type Pair<'a> = (&'a [u8], &'a [u8]);
+
+/// `((key, value), rest)` of `[key len u32][value len u32][key][value]rest`, if the lengths fit.
+fn split_pair(b: &[u8]) -> Option<(Pair<'_>, &[u8])> {
+    let (klen, rest) = b.split_first_chunk::<4>()?;
+    let (vlen, rest) = rest.split_first_chunk::<4>()?;
+    let klen = usize::try_from(u32::from_le_bytes(*klen)).ok()?;
+    let vlen = usize::try_from(u32::from_le_bytes(*vlen)).ok()?;
+    let (key, rest) = rest.split_at_checked(klen)?;
+    let (value, rest) = rest.split_at_checked(vlen)?;
+    Some(((key, value), rest))
 }
 
 /// Decodes one record (module docs).
@@ -95,13 +128,32 @@ pub fn decode(rec: &[u8]) -> Result<Redo<'_>, DecodeError> {
             }
             Ok(Redo::Del(DelKeys(body)))
         }
+        SET_MANY => {
+            let mut b = body;
+            if b.is_empty() {
+                return Err(DecodeError::Malformed);
+            }
+            while !b.is_empty() {
+                b = split_pair(b).ok_or(DecodeError::Malformed)?.1;
+            }
+            Ok(Redo::SetMany(SetPairs(body)))
+        }
         FLUSH_ALL if body.is_empty() => Ok(Redo::FlushAll),
         FLUSH_ALL => Err(DecodeError::Malformed),
         other => Err(DecodeError::UnknownTag(other)),
     }
 }
 
-/// The `[len u32]` of a key in a record. Keys are at most a request long (far below 4 GiB).
+/// The lengths in front of a `SetMany` record's pair.
+#[inline]
+pub fn pair_header(key: &[u8], value: &[u8]) -> [u8; PAIR_OVERHEAD] {
+    let mut h = [0; PAIR_OVERHEAD];
+    h[..4].copy_from_slice(&key_len(key));
+    h[4..].copy_from_slice(&key_len(value));
+    h
+}
+
+/// The `[len u32]` of a key (or value) in a record. Both are at most a request long (far below 4 GiB).
 #[inline]
 pub fn key_len(key: &[u8]) -> [u8; 4] {
     debug_assert!(u32::try_from(key.len()).is_ok());
@@ -147,8 +199,8 @@ impl<D: lsm::ReadDisk> TableRead for lsm::Resolver<'_, '_, D> {
 
 impl Store {
     /// Applies one redo record to a store with nothing below it (`hash` gives a key's hash, the one the server routes
-    /// with). On an error the store may hold part of a `Del` record's deletions (each is a plain delete; the caller
-    /// stops replaying anyway). [`Memtables::replay`](crate::Memtables::replay) is the form with tables below.
+    /// with). On an error the store may hold part of a `Del` record's deletions or a `SetMany` record's pairs (the
+    /// caller stops replaying anyway). [`Memtables::replay`](crate::Memtables::replay) is the form with tables below.
     pub fn replay(&mut self, rec: &[u8], hash: impl Fn(&[u8]) -> u64) -> Result<(), ReplayError> {
         match decode(rec).map_err(ReplayError::Decode)? {
             Redo::Set { key, value } => {
@@ -163,7 +215,25 @@ impl Store {
                 }
             }
             Redo::FlushAll => self.flush(),
+            Redo::SetMany(pairs) => self.replay_pairs(pairs, hash).map_err(ReplayError::Kv)?,
         }
         Ok(())
+    }
+
+    /// Sets a `SetMany` record's pairs in order. The cap judges the end state only, as it judged the write
+    /// (`Store::set_many_over`): a pair that grows the store before a later one shrinks it is not refused.
+    pub(crate) fn replay_pairs(&mut self, pairs: SetPairs<'_>, hash: impl Fn(&[u8]) -> u64) -> Result<(), KvError> {
+        let (cap, before) = (self.cap(), self.used());
+        self.set_cap(usize::MAX);
+        let mut r = Ok(());
+        for (key, value) in pairs {
+            r = self.set(hash(key), key, value, crate::Cond::Always).map(|_| ());
+            if r.is_err() {
+                break;
+            }
+        }
+        self.set_cap(cap);
+        r?;
+        if self.used() > cap && self.used() > before { Err(KvError::Oom) } else { Ok(()) }
     }
 }

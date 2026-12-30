@@ -32,11 +32,13 @@ mod region;
 mod tests;
 
 pub use dma_pool::{BufId, SizeClass};
+#[cfg(test)]
+pub(crate) use pool::CARVE_LIMIT;
 pub(crate) use pool::CorePools;
 /// Test hook: takes back this core's remote frees now (other modules' tests count buffers in use).
 #[cfg(test)]
 pub(crate) use pool::reclaim;
-pub use pool::{DmaBuf, PoolStats, alloc, init, stats};
+pub use pool::{DmaBuf, PoolStats, alloc, ensure_carved, init, stats};
 pub use region::{DmaPod, DmaRegion, RegionAlign};
 
 /// Why a DMA allocation failed.
@@ -63,9 +65,10 @@ pub enum DmaError {
 /// 1024 descriptors each (4.3: one per core) keeps up to 2048 buffers posted, which leaves 3/4 of the pool for packets
 /// being processed or queued for transmit.
 pub const PACKET_CAP_CHUNKS: usize = 8;
-/// Most 2 MiB chunks of [`SizeClass::Block`] buffers per core: 8 (16 MiB, 4096 buffers): an NVMe queue of depth 1024
-/// (5.2) plus WAL group-commit and LSM flush buffers. Raise with the storage milestones if needed.
-pub const BLOCK_CAP_CHUNKS: usize = 8;
+/// Most 2 MiB chunks of [`SizeClass::Block`] buffers per core: 12 (24 MiB, 6144 buffers): two log batches of the
+/// largest record and the reserve of everything else that writes or reads the disk (`kv::wal::POOL_RESERVE`; a const
+/// assert there).
+pub const BLOCK_CAP_CHUNKS: usize = 12;
 
 /// Most chunks per core of `class`: the cap every pool grows to on demand (never shrinks).
 pub const fn cap_chunks(class: SizeClass) -> usize {

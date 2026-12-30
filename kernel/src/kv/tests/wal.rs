@@ -74,6 +74,8 @@ impl Drop for Session {
             lsm::COMPACT_FAULT[c].store(lsm::FAULT_NONE, Ordering::SeqCst);
             lsm::READ_PAUSE[c].store(false, Ordering::SeqCst);
             lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+            lsm::PIECE_FAIL[c].store(false, Ordering::SeqCst);
+            dma::CARVE_LIMIT[c].store(0, Ordering::SeqCst);
             wal::FREE_LIMIT[c].store(0, Ordering::SeqCst);
         }
         group::HOLD_UNTIL.store(0, Ordering::SeqCst);

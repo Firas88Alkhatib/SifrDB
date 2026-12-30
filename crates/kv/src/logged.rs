@@ -12,7 +12,8 @@
 use alloc::{boxed::Box, vec::Vec};
 
 use crate::{
-    Cond, Entry, Found, KvError, Older, Prev, Store, Value, WriteError, admits, boxed_key, entry_cost, exec::KeyList,
+    Cond, Entry, Found, KvError, Older, Prev, Store, Value, WriteError, admits, boxed_key, entry_cost,
+    exec::{KeyList, PairList},
     format_i64, heap_cost, incr_result, no_older, redo, rehash, value_cost,
 };
 
@@ -42,6 +43,12 @@ impl<E> From<WriteError<E>> for LoggedError<E> {
         }
     }
 }
+
+/// Pairs an MSET sets on one core without an allocation for its staging and its record.
+pub const FEW_PAIRS: usize = 8;
+
+/// An MSET's pair, copied: the key (if the store has no entry for it) and the value.
+type StagedPair = (Option<Box<[u8]>>, Value);
 
 /// A write that was admitted and allocated: [`Store::apply`] cannot fail. Valid only until the store changes.
 enum Staged<'a> {
@@ -454,6 +461,121 @@ impl Store {
             }
         }
         Ok(n)
+    }
+
+    /// Sets every pair of `pairs` this store owns (a blind write; a key named twice ends with its last value), all or
+    /// nothing, through `log` if any: one `SetMany` record. Staged first: the cap judges the end state (a replaced
+    /// value's charge is credited and a repeated key counts once), then every key and value is copied and the table
+    /// room reserved; then the record is appended (its lengths built in `scratch`, the keys and values as they are),
+    /// and the apply cannot fail. Up to [`FEW_PAIRS`] pairs need no allocation beyond the entries' own.
+    pub(crate) fn set_many_over<L: Log>(
+        &mut self,
+        log: Option<&mut L>,
+        pairs: &dyn PairList,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), WriteError<L::Error>> {
+        let owned = || (0..pairs.count()).filter_map(|i| pairs.key(i).map(|(hash, key)| (hash, key, pairs.value(i))));
+        // An upper bound of the growth first (nothing credited): exact only when that does not fit.
+        let (mut n, mut grow) = (0usize, 0usize);
+        for (_, key, value) in owned() {
+            n += 1;
+            grow = grow.saturating_add(entry_cost(key.len(), Value::footprint_of(value.len())));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        if !admits(self.used, self.cap, 0, grow) {
+            let (old, new) = self.many_charges(pairs);
+            if !admits(self.used, self.cap, old, new) {
+                return Err(KvError::Oom.into());
+            }
+        }
+        // The new entries: the value, and the key's copy if the store has no entry for it.
+        let mut few = [const { None }; FEW_PAIRS];
+        let mut many = Vec::new();
+        let staged: &mut [Option<StagedPair>] = if n <= FEW_PAIRS {
+            &mut few[..n]
+        } else {
+            many.try_reserve_exact(n).map_err(|_| KvError::Oom)?;
+            many.resize_with(n, || None);
+            &mut many
+        };
+        let mut inserts = 0;
+        for (slot, (hash, key, value)) in staged.iter_mut().zip(owned()) {
+            let boxed = match self.find(hash, key) {
+                Some(_) => None,
+                None => {
+                    inserts += 1;
+                    Some(boxed_key(key)?)
+                }
+            };
+            *slot = Some((boxed, Value::try_from_slice(value).map_err(|_| KvError::Oom)?));
+        }
+        self.table.try_reserve(inserts, rehash).map_err(|_| KvError::Oom)?;
+        if let Some(log) = log {
+            scratch.clear();
+            scratch.try_reserve(n * redo::PAIR_OVERHEAD).map_err(|_| KvError::Oom)?;
+            for (_, key, value) in owned() {
+                scratch.extend_from_slice(&redo::pair_header(key, value));
+            }
+            // The tag, then three parts per pair.
+            let mut few: [&[u8]; 1 + 3 * FEW_PAIRS] = [&[]; 1 + 3 * FEW_PAIRS];
+            let mut many = Vec::new();
+            let parts: &mut [&[u8]] = if n <= FEW_PAIRS {
+                &mut few[..1 + 3 * n]
+            } else {
+                many.try_reserve_exact(1 + 3 * n).map_err(|_| KvError::Oom)?;
+                many.resize(1 + 3 * n, &[][..]);
+                &mut many
+            };
+            parts[0] = &[redo::SET_MANY];
+            let headers = scratch.as_chunks::<{ redo::PAIR_OVERHEAD }>().0;
+            for ((part, header), (_, key, value)) in
+                parts[1..].as_chunks_mut::<3>().0.iter_mut().zip(headers).zip(owned())
+            {
+                *part = [header, key, value];
+            }
+            append(self, log, parts)?;
+        }
+        // Applied in order (a repeated new key finds the entry of its first mention: its own copy is dropped).
+        for (slot, (hash, key, _)) in staged.iter_mut().zip(owned()) {
+            let Some((boxed, value)) = slot.take() else { continue };
+            let used = self.used;
+            match self.table.find_mut(hash, |e| e.hash == hash && *e.key == *key) {
+                Some(e) => {
+                    self.used = used - value_cost(&e.value) + heap_cost(value.footprint());
+                    self.dead -= usize::from(e.value.replace(value).is_none());
+                }
+                None => {
+                    let Some(key) = boxed else {
+                        debug_assert!(false, "kv: a staged key vanished");
+                        continue;
+                    };
+                    self.used += entry_cost(key.len(), value.footprint());
+                    // Room was reserved above: no allocation here.
+                    self.table.insert_unique(hash, Entry { hash, key, value: Some(value) }, rehash);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The charges `pairs`' keys have now and would have with their last values, each key once. Quadratic in the
+    /// pairs (at most half a request's arguments), and only for a store near its cap.
+    fn many_charges(&self, pairs: &dyn PairList) -> (usize, usize) {
+        let n = pairs.count();
+        let (mut old, mut new) = (0usize, 0usize);
+        for i in 0..n {
+            let Some((hash, key)) = pairs.key(i) else { continue };
+            if (i + 1..n).any(|j| pairs.key(j).is_some_and(|(h, k)| h == hash && k == key)) {
+                continue;
+            }
+            if let Some(e) = self.find(hash, key) {
+                old = old.saturating_add(entry_cost(key.len(), e.value.as_ref().map_or(0, Value::footprint)));
+            }
+            new = new.saturating_add(entry_cost(key.len(), Value::footprint_of(pairs.value(i).len())));
+        }
+        (old, new)
     }
 
     /// FLUSHALL through `log`. Logs `FlushAll` unless the store is empty.

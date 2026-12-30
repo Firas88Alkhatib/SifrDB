@@ -24,13 +24,13 @@
 //! A write that finds no room (the log, the hard cap, the budget, or `MAX_FROZEN` stores waiting) is parked through
 //! the log's existing `Busy` path (a local request stays in its socket, a remote one is queued unexecuted) until a
 //! flush frees room; nothing changed. A command that waits for a job or a scan slot (none free), and a remote job's
-//! answer that met a full ring, are run again by the retrier task (`kv::jobs`) when a job or a slot comes free or the ring has
-//! room (`want_retry`); `retry_q` is also run after every log batch and every flush. Flushes stall while L0 holds
-//! `l0_stop` tables or a level below it holds twice its target ([`STALL_SCORE`]; one above the base level holding
-//! anything too): the flusher waits for the compactor (woken by each compaction commit), writes park as above.
-//! Without the second rule a fast writer kept L0 at its stop while the base level, picked first for its score, grew
-//! to about the size of the bottom one (twice the live data below L0, measured). Only a full table area (below,
-//! "Disk full") or a broken table write turn that into an error (`-ERR disk full`, `-ERR table read failed`).
+//! answer that met a full ring, are run again by the retrier task (`kv::jobs`) when a job or a slot comes free or the
+//! ring has room (`want_retry`); `retry_q` is also run after every log batch and every flush. Flushes stall while L0
+//! holds `l0_stop` tables or a level below it holds twice its target ([`STALL_SCORE`]; one above the base level holding
+//! anything too): the flusher waits for the compactor (woken by each compaction commit), writes park as above. Without
+//! the second rule a fast writer kept L0 at its stop while the base level, picked first for its score, grew to about
+//! the size of the bottom one (twice the live data below L0, measured). Only a full table area (below, "Disk full") or
+//! a broken table write turn that into an error (`-ERR disk full`, `-ERR table read failed`).
 //!
 //! # Disk full
 //!
@@ -110,8 +110,8 @@
 //! (`Get::feed_cached`). Scans and compactions read through without inserting (a scan must not evict the hot set).
 //! Commits that remove tables drop their blocks. Memory: the VM has 4 GiB for 4 cores, all heaps drawing from one
 //! frame allocator; a core holds at most `BUDGET` (2 x 24 MiB) of stores, the cache's budget (64 MiB) plus its table
-//! (about 2 % over), the tables' indexes and filters and its DMA pools (up to 16 MiB of block buffers): about 150
-//! MiB per core, 600 MiB for four.
+//! (about 2 % over), the tables' indexes and filters and its DMA pools (up to 24 MiB of block buffers): about 160
+//! MiB per core, 640 MiB for four.
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -189,6 +189,12 @@ const SCAN_STEP: usize = 1024;
 pub const IO_PAGES: usize = 64;
 /// DMA pages the compactor keeps for its reads (`LevelConfig::read_pages` of the kernel's areas).
 const COMPACT_READ_PAGES: usize = 32;
+/// Pages one read command of a reader or the compactor carries at most (512 KiB, a device's usual MDTS): a larger block
+/// (a large value's) is read in pieces, so the DMA pages a task holds do not grow with the value.
+const READ_PAGES: usize = 128;
+/// The DMA pages this core's engine holds at most at once (part of `wal::POOL_RESERVE`): the flusher's and the
+/// compactor's write pages, and a one-page buffer plus a piece's pages for each reader and the compactor.
+pub(crate) const DMA_PAGES: usize = 2 * IO_PAGES + (READERS + 1) * (1 + READ_PAGES);
 /// Bytes of a page.
 const PAGE: usize = ::lsm::PAGE;
 
@@ -671,6 +677,11 @@ pub(crate) const FAULT_OOM: u8 = 3;
 pub(crate) static READ_PAUSE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 #[cfg(test)]
 pub(crate) static READ_PAUSED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Test hooks: the commands of multi-page table reads so far (per core); the next one after a read's first fails.
+#[cfg(test)]
+pub(crate) static PIECES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+#[cfg(test)]
+pub(crate) static PIECE_FAIL: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// Test hook: the full state's floor in pages instead of `LsmCore::full_floor`'s (per core, 0: off).
 #[cfg(test)]
 pub(crate) static FLOOR_PAGES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -778,11 +789,31 @@ fn log_share(freeze_at: usize, log_third: u64) -> u64 {
     log_third.min((freeze_at as u64 * 2).div_ceil(wal::SECTOR_BYTES as u64).max(1))
 }
 
-/// A write must wait for a flush: `Busy`, or an error when no flush can make room.
+/// Why this core cannot take writes that add data now, if it cannot (its log failed, its engine broke, or the disk is
+/// full: module docs, "Disk full"), counted as a refusal: MSETNX's check pass asks, so that it fails before any core
+/// wrote. A broken engine still takes writes until its stores are full; a walk must not start on what is left.
+pub(crate) fn refuses_adds() -> Option<Fail> {
+    if wal::failed() {
+        return Some(Fail::WalIo);
+    }
+    here()?
+        .with(|l| {
+            let why = if l.broken { Some(Fail::TableIo) } else { l.disk_full.then_some(Fail::DiskFull) };
+            l.stats.refused += u64::from(why.is_some());
+            why
+        })
+        .flatten()
+}
+
+/// A write must wait for a flush: `Busy`, or an error when no flush can make room (a failed log makes no checkpoint
+/// durable, so no flush ends: the write would wait for ever).
 fn park(cell: &LsmCell) -> Room {
     cell.with(|l| {
         l.wake_flusher();
-        if l.broken {
+        if wal::failed() {
+            l.stats.refused += 1;
+            Room::Fail(Fail::WalIo)
+        } else if l.broken {
             l.stats.refused += 1;
             Room::Fail(Fail::TableIo)
         } else if l.disk_full {
@@ -1002,16 +1033,37 @@ impl ReadBuf {
             d.read(lba, blocks, &mut self.one).await?;
             return Ok(&self.one[0].as_ref().ok_or(IoError::Buffers)?.as_bytes()[..bytes]);
         }
-        let ps = self.many.take(n)?;
-        d.read(lba, blocks, ps).await?;
         self.big.clear();
-        self.big.try_reserve(bytes).map_err(|_| IoError::Dma(dma::DmaError::Exhausted))?;
-        for p in ps.iter() {
-            self.big.extend_from_slice(p.as_ref().ok_or(IoError::Buffers)?.as_bytes());
-        }
+        self.big.try_reserve(n * PAGE).map_err(|_| IoError::Dma(dma::DmaError::Exhausted))?;
+        let read = self.read_pieces(&d, lba, blocks).await;
+        // After an error too: the pages go back.
         self.many.trim();
+        read?;
         self.big.truncate(bytes);
         Ok(&self.big)
+    }
+
+    /// Reads `blocks` blocks at `lba` into `big` (room reserved), up to [`READ_PAGES`] pages per command.
+    async fn read_pieces(&mut self, d: &Disk, lba: u64, blocks: u64) -> Result<(), IoError> {
+        let step = (READ_PAGES * PAGE) as u64 / u64::from(d.block_size());
+        let mut at = 0;
+        while at < blocks {
+            let now = (blocks - at).min(step);
+            #[cfg(test)]
+            {
+                PIECES[get_cpu_id()].fetch_add(1, Ordering::Relaxed);
+                if at > 0 && PIECE_FAIL[get_cpu_id()].swap(false, Ordering::Relaxed) {
+                    return Err(IoError::Broken);
+                }
+            }
+            let ps = self.many.take(pages_for(d.block_size(), now))?;
+            d.read(lba + at, now, ps).await?;
+            for p in ps.iter() {
+                self.big.extend_from_slice(p.as_ref().ok_or(IoError::Buffers)?.as_bytes());
+            }
+            at += now;
+        }
+        Ok(())
     }
 }
 
@@ -1334,7 +1386,8 @@ async fn flusher(cell: &'static LsmCell) {
     cell.tasks.set(cell.tasks.get() - 1);
 }
 
-/// Marks the engine broken after a failed write (logged once).
+/// Marks the engine broken after a failed write (logged once). The commands parked for a flush run again, to their
+/// error: a flusher that was stalled when a compaction broke the engine flushes nothing more, so it kicks nobody.
 fn broke(cell: &LsmCell, what: &str) {
     cell.with(|l| {
         if !l.broken {
@@ -1344,6 +1397,15 @@ fn broke(cell: &LsmCell, what: &str) {
             l.changed();
         }
     });
+    jobs::want_retry();
+}
+
+/// Test hook: this core's engine breaks, as after a failed write.
+#[cfg(test)]
+pub(crate) fn break_here() {
+    if let Some(cell) = here() {
+        broke(cell, "test hook");
+    }
 }
 
 /// Removes every table (a FLUSHALL asked for it). The ids and the removal are taken in one borrow, so a compaction

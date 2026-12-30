@@ -77,7 +77,10 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
   and its jobs with the log off too, holds that outlive a request (a budget of their own, reserved before any change,
   a one-way release), parts tracking more than four keys, FLUSHALL walking the cores in order; multi-key DEL on the
   walk.
-- [ ] **8.1b MGET, MSET, MSETNX** on the walk of 8.1a (MSETNX: a check pass, then an apply pass).
+- [x] **8.1b MSET, MSETNX** ([notes](history.md#81b-mset-msetnx)) on the walk of 8.1a: one log record per core's part, atomic on that core (MSETNX: a check
+  pass, then an apply pass by the jobs that hold the keys).
+- [ ] **8.1c MGET**: a part per core at once, values gathered in key order (copied if small, else lent), table reads
+  that keep each key's value.
 - [ ] **8.2 Expiry data model**: an expiry time in the memtable, SSTable and WAL records, a wall-clock source,
   expired entries dropped at compaction (design check first: on-disk formats).
 - [ ] **8.3 Expiry commands**: SET EX/PX/EXAT/PXAT/KEEPTTL/NX/XX/GET, SETEX/PSETEX, EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT,

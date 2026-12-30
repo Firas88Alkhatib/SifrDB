@@ -19,6 +19,7 @@ members = ["."]
 [dependencies]
 libfuzzer-sys = "0.4"
 crc32c = { path = "../crates/crc32c" }
+kv = { path = "../crates/kv" }
 lsm = { path = "../crates/lsm" }
 netcfg = { path = "../crates/netcfg" }
 nvme-core = { path = "../crates/nvme" }
@@ -125,6 +126,13 @@ bench = false
 [[bin]]
 name = "steer_classify"
 path = "fuzz_targets/steer_classify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kv_redo"
+path = "fuzz_targets/kv_redo.rs"
 test = false
 doc = false
 bench = false

@@ -12,7 +12,7 @@
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use kvstore::mem::MAX_FROZEN;
@@ -21,18 +21,18 @@ use super::{
     MemPipe, YieldNow, bulk, cmd, ends_with_n_replies, keys_of,
     lsm::{SMALL, flush_all, freeze_at_all, kick_flusher_here, lsm_info, value, wake_readers},
     serve, setup,
-    wal::{Client, Session, big_set, drive, fill_ring_to_bsp, get, info, jobs_stats, kick_here, recover},
+    wal::{Client, Session, big_set, drive, fill_ring_to_bsp, get, half_batch, info, jobs_stats, kick_here, recover},
 };
 use crate::{
     cpu::{cpu_count, get_cpu_id},
     kv::{
-        Outcome,
+        Args, Op, Outcome, Ran, execute, hasher,
         jobs::{
             self, APPLIED_AT, APPLY_SEQ, HOLD_LIMIT, Hold, JobsInfo, Need, SeqKeys, UNHOLD_BATCH, hold_ran,
             reserve_hold,
         },
         lsm,
-        server::{Conn, Shared, WALK_GATE},
+        server::{APPLY_GATE, Conn, MAX_VALUE, Shared, WALK_GATE},
         wal::{FAIL_NEXT, FULL, HOLD},
     },
     mesh::Message,
@@ -41,11 +41,11 @@ use crate::{
     time::{self, Duration},
 };
 
-const NIL: &[u8] = b"$-1\r\n";
-const OK: &[u8] = b"+OK\r\n";
-const IO: &[u8] = b"-ERR WAL I/O error: not durable\r\n";
+pub(super) const NIL: &[u8] = b"$-1\r\n";
+pub(super) const OK: &[u8] = b"+OK\r\n";
+pub(super) const IO: &[u8] = b"-ERR WAL I/O error: not durable\r\n";
 
-fn int(n: usize) -> Vec<u8> {
+pub(super) fn int(n: usize) -> Vec<u8> {
     format!(":{n}\r\n").into_bytes()
 }
 
@@ -56,7 +56,7 @@ fn parse_int(o: &[u8]) -> Option<i64> {
 }
 
 /// One complete simple, error, integer or bulk reply.
-fn one_reply(o: &[u8]) -> bool {
+pub(super) fn one_reply(o: &[u8]) -> bool {
     let Some(eol) = o.windows(2).position(|w| w == b"\r\n") else { return false };
     if o[0] != b'$' || o.starts_with(b"$-1") {
         return true;
@@ -66,27 +66,27 @@ fn one_reply(o: &[u8]) -> bool {
 }
 
 /// Sends `input` on a fresh connection of this core and waits for `n` reply lines.
-fn ask(input: &[u8], n: usize) -> Vec<u8> {
+pub(super) fn ask(input: &[u8], n: usize) -> Vec<u8> {
     let (mut conn, mut sh) = setup();
     let mut pipe = MemPipe::new(4096, usize::MAX);
     serve(&mut conn, &mut sh, &mut pipe, input, ends_with_n_replies(n))
 }
 
 /// `DEL` over `keys`.
-fn del(keys: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn del(keys: &[Vec<u8>]) -> Vec<u8> {
     let mut args: Vec<&[u8]> = vec![b"DEL"];
     args.extend(keys.iter().map(Vec::as_slice));
     cmd(&args)
 }
 
 /// Sets every key to `v`.
-fn set_all(keys: &[Vec<u8>], v: &[u8]) {
+pub(super) fn set_all(keys: &[Vec<u8>], v: &[u8]) {
     let input: Vec<u8> = keys.iter().flat_map(|k| cmd(&[b"SET", k, v])).collect();
     assert_eq!(ask(&input, keys.len()), OK.repeat(keys.len()));
 }
 
 /// Core `c`'s jobs.
-fn jobs_on(c: usize) -> JobsInfo {
+pub(super) fn jobs_on(c: usize) -> JobsInfo {
     fn on(arg: usize) -> u64 {
         // SAFETY: `arg` is the caller's `JobsInfo`, alive and not otherwise used until `run_on` returned.
         unsafe { *(arg as *mut JobsInfo) = jobs::inspect() };
@@ -107,7 +107,7 @@ fn quiet(c: usize) -> bool {
 }
 
 /// Drives the clients until `done` holds (checked between rounds of passes); panics after 30 s with every core's jobs.
-fn until(clients: &mut [Client], sh: &mut Shared, what: &str, mut done: impl FnMut(&[Client]) -> bool) {
+pub(super) fn until(clients: &mut [Client], sh: &mut Shared, what: &str, mut done: impl FnMut(&[Client]) -> bool) {
     let deadline = time::now() + Duration::from_secs(30);
     loop {
         drive(clients, sh, 20);
@@ -124,13 +124,13 @@ fn until(clients: &mut [Client], sh: &mut Shared, what: &str, mut done: impl FnM
 }
 
 /// Waits until every core is [`quiet`] (driving the clients meanwhile).
-fn wait_quiet(clients: &mut [Client], sh: &mut Shared) {
+pub(super) fn wait_quiet(clients: &mut [Client], sh: &mut Shared) {
     until(clients, sh, "every core's sequencer idle", |_| (0..cpu_count()).all(quiet));
 }
 
-/// No walk gate on any core (also after a test that set one).
-fn open_gates() {
-    for g in &WALK_GATE[..cpu_count()] {
+/// No walk or apply gate on any core (also after a test that set one).
+pub(super) fn open_gates() {
+    for g in WALK_GATE[..cpu_count()].iter().chain(&APPLY_GATE[..cpu_count()]) {
         g.store(usize::MAX, Ordering::SeqCst);
     }
 }
@@ -140,7 +140,7 @@ fn open_gates() {
 
 /// A client connection run as a task on another core: its commands one at a time (each after the previous reply),
 /// its replies kept until `done`.
-struct Remote {
+pub(super) struct Remote {
     cmds: Vec<Vec<u8>>,
     replies: UnsafeCell<Vec<Vec<u8>>>,
     done: AtomicBool,
@@ -152,19 +152,19 @@ unsafe impl Sync for Remote {}
 
 impl Remote {
     /// Starts the client on core `core` (leaked: a few bytes per test).
-    fn start(core: usize, cmds: Vec<Vec<u8>>) -> &'static Remote {
+    pub(super) fn start(core: usize, cmds: Vec<Vec<u8>>) -> &'static Remote {
         let r: &'static Remote =
             Box::leak(Box::new(Remote { cmds, replies: UnsafeCell::new(Vec::new()), done: AtomicBool::new(false) }));
         reactor::spawn_on(core, remote_client, r as *const Remote as usize).expect("spawn_on");
         r
     }
 
-    fn done(&self) -> bool {
+    pub(super) fn done(&self) -> bool {
         self.done.load(Ordering::Acquire)
     }
 
     /// Its replies, one per command (`-TIMEOUT` for one that never came, after 30 s).
-    fn replies(&self) -> &[Vec<u8>] {
+    pub(super) fn replies(&self) -> &[Vec<u8>] {
         assert!(self.done(), "the remote client is still running");
         // SAFETY: `done` was seen set: the task wrote `replies` before and never touches it again.
         unsafe { &*self.replies.get() }
@@ -954,10 +954,10 @@ fn holds_a_refused_part_ends_the_walk() {
 }
 
 /// A hold taken by `reserve_hold` and turned into a hold by its part's success (as `execute_held` does), on this core.
-fn take_hold(keys: &SeqKeys<'_>) -> Hold {
+pub(super) fn take_hold(keys: &SeqKeys<'_>) -> Hold {
     let (p, waiting) = reserve_hold(keys).expect("a hold free");
     assert!(!waiting, "nothing holds these keys");
-    match hold_ran(p, Outcome::Int(1)) {
+    match hold_ran(p, Op::DelMany, Outcome::Int(1)) {
         Outcome::Held { n: 1, hold, .. } => hold,
         o => panic!("a part's success did not hold: {o:?}"),
     }
@@ -1034,7 +1034,7 @@ fn holds_the_budget_at_exactly_full() {
     let mut held = Vec::new();
     while let Some((p, waiting)) = reserve_hold(&key(held.len())) {
         assert!(!waiting && held.len() < budget, "more holds than the budget: {}", held.len());
-        let Outcome::Held { hold, .. } = hold_ran(p, Outcome::Ok) else { panic!("no hold") };
+        let Outcome::Held { hold, .. } = hold_ran(p, Op::FlushAll, Outcome::Ok) else { panic!("no hold") };
         held.push(hold);
     }
     assert_eq!(held.len(), budget, "holds taken");
@@ -1057,7 +1057,7 @@ fn holds_the_budget_at_exactly_full() {
     // One release: one hold free, no more.
     jobs::unhold(held.pop().expect("a hold"));
     let (p, _) = reserve_hold(&key(budget + 2)).expect("no hold free after a release");
-    let Outcome::Held { hold, .. } = hold_ran(p, Outcome::Ok) else { panic!("no hold") };
+    let Outcome::Held { hold, .. } = hold_ran(p, Op::FlushAll, Outcome::Ok) else { panic!("no hold") };
     held.push(hold);
     assert!(reserve_hold(&key(budget + 3)).is_none(), "two holds free after one release");
     for h in held {
@@ -1172,7 +1172,7 @@ fn holds_a_sync_goes_out_while_every_credit_waits_on_its_hold() {
 
 /// Drives a connection of this core with `input` until `ready`, then kills it and drains it `passes` times
 /// (asserting it is not done); whether `ready` came.
-fn feed_then_kill(conn: &mut Conn, sh: &mut Shared, input: &[u8], ready: impl Fn() -> bool, passes: usize) {
+pub(super) fn feed_then_kill(conn: &mut Conn, sh: &mut Shared, input: &[u8], ready: impl Fn() -> bool, passes: usize) {
     let mut pipe = MemPipe::new(4096, usize::MAX);
     let deadline = time::now() + Duration::from_secs(20);
     block_on(async {
@@ -1193,7 +1193,7 @@ fn feed_then_kill(conn: &mut Conn, sh: &mut Shared, input: &[u8], ready: impl Fn
 }
 
 /// Drains a dead connection to its end.
-fn drain_dead(conn: &mut Conn, sh: &mut Shared) {
+pub(super) fn drain_dead(conn: &mut Conn, sh: &mut Shared) {
     let deadline = time::now() + Duration::from_secs(20);
     block_on(async {
         while conn.drain(sh) || sh.pending_releases() > 0 {
@@ -1342,4 +1342,161 @@ fn holds_a_part_answer_kept_for_ring_room_while_its_owner_log_fails() {
     drop(cl);
     recover(ca);
     assert_eq!(get(&ka), bulk(b"v"));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Parked parts (roadmap 8.1b): the log failing under one, and one near the largest record under steady small writes.
+
+/// On this core: SETs of 512-byte values straight into the store and the log (no reply waits) until one finds no
+/// room; how many ran.
+pub(super) fn fill_store_here(_: usize) -> u64 {
+    let me = get_cpu_id();
+    let h = hasher();
+    for (i, k) in keys_of(me, 2000, "hold-fill").iter().enumerate() {
+        match execute(Op::Set, Args::Key { hash: h.hash(k), key: k, value: &value(k, 0), n: 0 }) {
+            Ran::Done(Outcome::Ok) => {}
+            Ran::Busy => return i as u64,
+            r => panic!("filling core {me}'s store: {r:?}"),
+        }
+    }
+    panic!("core {me}'s store never filled");
+}
+
+/// On this core: one record of over half a batch in the log's active batch.
+pub(super) fn half_fill_batch_here(_: usize) -> u64 {
+    let k = keys_of(get_cpu_id(), 1, "hold-half").remove(0);
+    let v = vec![7u8; half_batch()];
+    let ran = execute(Op::Set, Args::Key { hash: hasher().hash(&k), key: &k, value: &v, n: 0 });
+    u64::from(matches!(ran, Ran::Done(Outcome::Ok)))
+}
+
+/// The log of core `c` fails its next batch, which is written now.
+pub(super) fn fail_log(c: usize) {
+    FAIL_NEXT[c].store(true, Ordering::SeqCst);
+    HOLD[c].store(false, Ordering::SeqCst);
+    run_on(c, kick_here, 0).expect("run_on");
+}
+
+/// Core 1's log fails while an MSET's part is parked there with its hold: for want of room in the stores (every frozen
+/// slot waits for its flush, held), or in the log's batch (`batch`). The part ends with the error, so the client gets
+/// it and every sequencer ends idle.
+fn a_parked_part_ends_when_its_owner_log_fails(batch: bool) {
+    let _s = Session::start();
+    let c = 1;
+    let (ka, kb) = (keys_of(c, 2, "hold-pfail-a"), keys_of(2, 2, "hold-pfail-b"));
+    set_all(&kb, b"v");
+    HOLD[c].store(true, Ordering::SeqCst);
+    // No two of the batch's records fit one batch: of the two parts parked then, the first gets the next batch when
+    // this one is sealed, so the second is still parked when the write fails.
+    let parts = if batch {
+        assert_eq!(run_on(c, half_fill_batch_here, 0), Ok(1));
+        2
+    } else {
+        freeze_at_all(SMALL);
+        lsm::FLUSH_HOLD[c].store(true, Ordering::SeqCst);
+        assert!(run_on(c, fill_store_here, 0).expect("run_on") > 0);
+        1
+    };
+    let v = vec![9u8; if batch { half_batch() } else { 512 }];
+    let parked = jobs_stats(c).holds_parked;
+    let mut sh = Shared::new();
+    let mut cl = Vec::new();
+    for (a, b) in ka.iter().zip(&kb).take(parts) {
+        cl.push(Client::new(cmd(&[b"MSET", b, b"new", a, &v])));
+        until(&mut cl, &mut sh, "the part parked", |cl| jobs_stats(c).holds_parked >= parked + cl.len() as u64);
+    }
+    drive(&mut cl, &mut sh, 50);
+    assert!(cl.iter().all(|c| c.out.is_empty()), "answered with its part parked");
+    fail_log(c);
+    until(&mut cl, &mut sh, "the errors", |cl| cl.iter().all(|c| one_reply(&c.out)));
+    assert!(cl.iter().all(|c| c.out == IO), "{:?}", cl.last().map(|c| &c.out));
+    assert_eq!(get(&kb[parts - 1]), bulk(b"v"), "the walk went past a failed part");
+    wait_quiet(&mut cl, &mut sh);
+}
+
+#[test_case]
+fn holds_a_part_parked_for_store_room_ends_when_its_owner_log_fails() {
+    a_parked_part_ends_when_its_owner_log_fails(false);
+}
+
+#[test_case]
+fn holds_a_part_parked_for_batch_room_ends_when_its_owner_log_fails() {
+    a_parked_part_ends_when_its_owner_log_fails(true);
+}
+
+/// A key of `len` bytes that core `c` owns.
+pub(super) fn big_key_of(c: usize, len: usize) -> Vec<u8> {
+    let h = hasher();
+    let mut k = vec![b'K'; len];
+    for i in 0..u32::MAX {
+        k[..4].copy_from_slice(&i.to_le_bytes());
+        if shard::owner(h.hash(&k), cpu_count()) == c {
+            return k;
+        }
+    }
+    unreachable!("no key for core {c}")
+}
+
+static STREAM_STOP: AtomicBool = AtomicBool::new(false);
+static STREAM_DONE: AtomicBool = AtomicBool::new(false);
+static STREAM_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// A task that keeps a few 8 KiB writes in its core's active batch (looked at every pass, no reply waits), so a batch
+/// in flight always finds some of the next one filled when it completes, until `STREAM_STOP`.
+async fn small_writes(_: usize) {
+    let k = keys_of(get_cpu_id(), 1, "hold-stream").remove(0);
+    let v = vec![b's'; 8 << 10];
+    while !STREAM_STOP.load(Ordering::Acquire) {
+        if crate::kv::wal::inspect(|i| i.pending_records).is_none_or(|n| n >= 4) {
+            YieldNow(false).await;
+            continue;
+        }
+        match execute(Op::Set, Args::Key { hash: hasher().hash(&k), key: &k, value: &v, n: 0 }) {
+            Ran::Done(_) => {
+                STREAM_WRITES.fetch_add(1, Ordering::Relaxed);
+            }
+            Ran::Busy => {}
+            Ran::Defer(p) => jobs::cancel(p),
+        }
+        YieldNow(false).await;
+    }
+    STREAM_DONE.store(true, Ordering::Release);
+}
+
+/// Starts the small writes ([`small_writes`]) on core `c` and waits until they run.
+pub(super) fn start_stream(c: usize) {
+    STREAM_STOP.store(false, Ordering::SeqCst);
+    STREAM_DONE.store(false, Ordering::SeqCst);
+    STREAM_WRITES.store(0, Ordering::SeqCst);
+    reactor::spawn_on(c, small_writes, 0).expect("spawn_on");
+    until(&mut [], &mut Shared::new(), "the small writes", |_| STREAM_WRITES.load(Ordering::SeqCst) > 100);
+}
+
+pub(super) fn stop_stream(cl: &mut [Client], sh: &mut Shared) {
+    STREAM_STOP.store(true, Ordering::SeqCst);
+    until(cl, sh, "the stream's end", |_| STREAM_DONE.load(Ordering::SeqCst));
+}
+
+/// A write whose part's record needs nearly a whole batch, while its owner takes small local writes every pass: it
+/// still gets its batch (right after one is sealed), for a walk's parked part and for a stalled remote request.
+#[test_case]
+fn holds_a_part_near_the_largest_record_is_not_starved_by_small_writes() {
+    let _s = Session::start();
+    let c = 1;
+    let big = big_key_of(c, MAX_VALUE - 64);
+    let other = keys_of(2, 1, "hold-starve").remove(0);
+    for walk in [true, false] {
+        let mut sh = Shared::new();
+        start_stream(c);
+        let parked = jobs_stats(c).holds_parked;
+        let input = if walk { del(&[big.clone(), other.clone()]) } else { cmd(&[b"DEL", &big]) };
+        let mut cl = vec![Client::new(input)];
+        until(&mut cl, &mut sh, "the large write", |cl| one_reply(&cl[0].out));
+        assert_eq!(cl[0].out, int(0));
+        stop_stream(&mut cl, &mut sh);
+        if walk {
+            assert!(jobs_stats(c).holds_parked > parked, "the part never parked: the test is vacuous");
+        }
+        wait_quiet(&mut cl, &mut sh);
+    }
 }

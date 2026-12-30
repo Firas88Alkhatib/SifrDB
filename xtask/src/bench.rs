@@ -616,10 +616,12 @@ pub fn tap_redis_addr() -> SocketAddr {
 /// SETs the keys `range` of what redis-benchmark draws (`key:%012d`, `VALUE_SIZE` bytes), over `FILL_CONNECTIONS`
 /// pipelined connections at once (`fill_shares`), `FILL_BATCH` per exchange, after a FLUSHALL if the range starts at
 /// 0 (else the keys below it are there, `fill_plan`), then checks that `DBSIZE` is its end.
+/// Every connection is proven by a PING first (`connect_served`): the guest resets one that lands while the previous
+/// case's sockets are still closing.
 fn fill(addr: SocketAddr, range: std::ops::Range<usize>) -> Result<()> {
     let start = Instant::now();
     let keys = range.end;
-    let mut s = redis::connect(addr)?;
+    let mut s = redis::connect_served(addr)?.0;
     let err = |e: String| format!("bench: filling keys {range:?}: {e}");
     if range.start == 0 {
         let got = redis::exchange(&mut s, &redis::resp(&[b"FLUSHALL"]), 5).map_err(err)?;
@@ -655,7 +657,7 @@ pub fn fill_shares(range: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>>
 /// One connection's share of `fill`: SETs of the keys in `share`, `FILL_BATCH` per pipelined exchange, each reply
 /// checked.
 fn fill_share(addr: SocketAddr, share: std::ops::Range<usize>) -> std::result::Result<(), String> {
-    let mut s = redis::connect(addr)?;
+    let mut s = redis::connect_served(addr)?.0;
     let value = vec![b'x'; VALUE_SIZE];
     for from in share.clone().step_by(FILL_BATCH) {
         let n = FILL_BATCH.min(share.end - from);

@@ -475,6 +475,19 @@ impl<'a> Local<'a> {
         self.pop().ok_or(AllocError::Exhausted)
     }
 
+    /// Carves chunks (`grow` as for [`alloc`](Self::alloc)) until the pool has carved at least `buffers` buffers, free
+    /// or in use. An error keeps the chunks added so far: `Exhausted` if the cap is lower.
+    pub fn ensure_carved(&mut self, buffers: usize, mut grow: impl FnMut() -> Option<u64>) -> Result<(), AllocError> {
+        while self.carved() < buffers {
+            if self.chunks == self.bases.len() {
+                return Err(AllocError::Exhausted);
+            }
+            let base = grow().ok_or(AllocError::OutOfChunks)?;
+            self.add_chunk(base);
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     fn pop(&mut self) -> Option<Buf> {
         let top = self.len.checked_sub(1)?;

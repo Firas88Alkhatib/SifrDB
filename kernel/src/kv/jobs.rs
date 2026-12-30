@@ -26,12 +26,20 @@
 //! anything. An error answer holds nothing (the job is freed with it, also when an answer is turned into an error
 //! after the log failed).
 //!
+//! **MSETNX** over several cores takes its holds with a read: its check part (`Op::NoneExist`) holds its keys if none
+//! exists, and holds nothing if one does (that is an answer, not a success). Its writes then come as requests with
+//! [`APPLY_FLAG`] naming the hold, and run as the job that holds the keys ([`begin_apply`]): `Holding`, `Ready` (parked
+//! there while there is no room), `Done`, `Holding` again, the same id and epoch throughout. An apply takes no hold and
+//! passes no sequencer, so it waits only for room; one that fails ends its hold.
+//!
 //! # Who runs what again
 //!
 //! The retrier task (one per core, log on or off) runs the retry queue, the log's stalled remote requests and the
 //! remote answers that met a full ring, whenever a job comes free, a hold ends, a scan slot comes free or a ring was
-//! full ([`want_retry`]); the retry queue also runs after every log batch and every flush (`after_batch`, the
-//! flusher). A release runs the commands it lets go at once ([`handle_unhold`]).
+//! full ([`want_retry`]), and once the log or the engine failed (each parked job then ends with the error); the retry
+//! queue also runs when a log batch is sealed (the next one is empty then: the only moment a record near the largest
+//! is sure to fit while small writes keep coming), after every batch and every flush (`after_batch`, the flusher). A
+//! release runs the commands it lets go at once ([`handle_unhold`]).
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -47,7 +55,7 @@ use kvstore::{
     seq::{Admit, Keys, Sequencer, Ticket},
 };
 
-use super::{Fail, KeyRef, Outcome, lsm, reply_message, wal};
+use super::{Fail, KeyRef, Op, Outcome, lsm, reply_message, wal};
 use crate::{
     cpu::{cpu_count, get_cpu_id, smp::call::MAX_CPUS},
     mesh::Message,
@@ -61,6 +69,8 @@ pub const MAX_JOBS: usize = 64;
 /// The request flag of a multi-key write's part that keeps its keys until its release (module docs, "Holds"). Clear
 /// of the op code (bits 0..8), the inline key length (8..16) and the reactor's bits (28..32).
 pub(crate) const HOLD_FLAG: u32 = 1 << 16;
+/// The request flag of a write under a hold taken before (`payload[4]`: MSETNX's second pass; module docs, "Holds").
+pub(crate) const APPLY_FLAG: u32 = 1 << 17;
 /// Key positions a multi-key job tracks (the server's argument limit).
 const KEY_WORDS: usize = super::server::MAX_ARGS / 64;
 /// Holds one `KV_UNHOLD` message can carry (its payload after the count word): the handler's cap on the count. A walk
@@ -391,8 +401,12 @@ pub(crate) static APPLIED_AT: [core::sync::atomic::AtomicU64; MAX_CPUS] =
 #[cfg(test)]
 pub(crate) static APPLY_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Whether an outcome is a part's success (it then holds: Redis's replies of DEL, FLUSHALL, MSET).
-fn held(outcome: Outcome, hold: Hold) -> Option<Outcome> {
+/// The answer naming `hold` if `outcome` is a success of a part of `op` (it then holds). MSETNX's check succeeds only
+/// if no key exists; it changed nothing, so nothing has to become durable for it.
+fn held(op: Option<Op>, outcome: Outcome, hold: Hold) -> Option<Outcome> {
+    if op == Some(Op::NoneExist) {
+        return matches!(outcome, Outcome::Int(1)).then_some(Outcome::Held { n: 1, hold, lsn: 0 });
+    }
     #[cfg(test)]
     if matches!(outcome, Outcome::Ok | Outcome::Int(_)) {
         let at = APPLY_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
@@ -604,12 +618,12 @@ pub(crate) fn reserve_hold(keys: &SeqKeys<'_>) -> Option<(Pending, bool)> {
     .flatten()
 }
 
-/// A part that ran at once (`reserve_hold`'s `false`) ended with `outcome`: a success holds its keys and its answer
-/// names the hold; an error frees the hold (nothing to release).
-pub(crate) fn hold_ran(p: Pending, outcome: Outcome) -> Outcome {
+/// A part of `op` that ran at once (`reserve_hold`'s `false`) ended with `outcome`: a success holds its keys and its
+/// answer names the hold; anything else frees the hold (nothing to release).
+pub(crate) fn hold_ran(p: Pending, op: Op, outcome: Outcome) -> Outcome {
     with(|j| {
         let Some(job) = j.job(p) else { return outcome };
-        match held(outcome, Hold { id: p.id, epoch: p.epoch }) {
+        match held(Some(op), outcome, Hold { id: p.id, epoch: p.epoch }) {
             Some(o) => {
                 job.state = JobState::Holding;
                 o
@@ -633,6 +647,20 @@ pub(crate) fn park(p: Pending) {
             j.stats.holds_parked += 1;
         }
     });
+}
+
+/// The job holding `h` takes a write to run under that hold (`msg`, answered to `target`; module docs, "Holds"): its
+/// `Pending` and id, or `None` if the hold ended (the log failed).
+pub(crate) fn begin_apply(h: Hold, msg: Message, target: Target) -> Option<(Pending, u16)> {
+    let p = Pending { id: h.id, epoch: h.epoch };
+    with(|j| {
+        let job = j.job(p).filter(|job| job.hold && job.state == JobState::Holding)?;
+        job.state = JobState::Ready;
+        job.msg = msg;
+        job.target = target;
+        Some((p, p.id))
+    })
+    .flatten()
 }
 
 /// A part that holds its keys (`reserve_hold`'s `false`) needs a table read: deferred, it goes to a reader once
@@ -739,7 +767,8 @@ pub(crate) fn complete(id: u16, outcome: Outcome) {
     let remote = with(|j| {
         let Jobs { jobs, seq, answers, .. } = &mut *j;
         let job = jobs.get_mut(usize::from(id))?;
-        let kept = if job.hold { held(outcome, Hold { id, epoch: job.epoch }) } else { None };
+        let op = super::op_from_flags(job.msg.flags);
+        let kept = if job.hold { held(op, outcome, Hold { id, epoch: job.epoch }) } else { None };
         if kept.is_none()
             && let Some(t) = job.ticket.take()
         {
@@ -823,7 +852,8 @@ pub(crate) fn bits(id: u16) -> Bits {
         .unwrap_or(Bits { known: [0; KEY_WORDS], exists: [0; KEY_WORDS] })
 }
 
-/// Runs the commands the sequencer released (their earlier commands finished), in order.
+/// Runs the commands the sequencer released (their earlier commands finished), in order. None of them ran before, so
+/// no table state is known.
 pub(crate) fn drain_ready() {
     loop {
         let next = with(|j| {
@@ -843,11 +873,17 @@ pub(crate) fn drain_ready() {
     }
 }
 
-/// Room may have been freed (a log batch completed, a flush ended, a job came free): parked jobs run again in order,
-/// until one finds no room again; then the released ones.
+/// Room may have been freed (a log batch was sealed or completed, a flush ended, a job came free): parked jobs run
+/// again in order, until one finds no room again; then the released ones.
+///
+/// A multi-key job runs with the table states a reader noted for it ([`bits`]), else it would go back to a reader and
+/// lose the room it was woken for to smaller writes, again and again. They are still true: a state is noted only for a
+/// key no memtable has, the job has held its keys since before the read, so nobody wrote them (a FLUSHALL waits for
+/// every held key), and flushes and compactions change where a key's state lies, not the state. A one-key job has no
+/// noted state (its reader hands it the value, which is gone by now): it reads again.
 pub(crate) fn kick() {
     while let Some(id) = with(|j| j.retry_q.pop()).flatten() {
-        match super::run_job(id, &NoTables) {
+        match super::run_job(id, &bits(id)) {
             super::JobRun::Busy => {
                 with(|j| j.retry_q.push_front(id));
                 break;
@@ -957,24 +993,19 @@ pub(crate) fn handle_unhold(_src: usize, m: &Message) -> Reply {
 }
 
 /// This core's log failed: every hold ends (nothing is acknowledged any more, so no reader can see a part of a write
-/// that a release would have covered; module docs, "Holds"). Releases that come later are stale.
+/// that a release would have covered; module docs, "Holds"). Releases that come later are stale. The retrier always
+/// runs then: no batch will complete any more, so nothing else would run the parked jobs (each ends with the error).
 pub(crate) fn fail_holds() {
-    let any = with(|j| {
-        let mut any = false;
+    with(|j| {
         for id in 0..j.jobs.len() {
             if j.jobs[id].state == JobState::Holding {
                 j.release(id as u16);
                 j.stats.holds_failed += 1;
-                any = true;
             }
         }
-        any
-    })
-    .unwrap_or(false);
-    if any {
-        // Outside the committer's borrow of the log: the retrier runs what they let go.
-        want_retry();
-    }
+        // Outside the committer's borrow of the log: the retrier runs what they let go, and the parked jobs.
+        j.want_retry();
+    });
 }
 
 /// The retrier task of one core (module docs, "Who runs what again"): runs the retry queue, the log's stalled
@@ -1012,6 +1043,8 @@ pub(crate) struct JobsInfo {
     pub jobs: usize,
     pub holds: usize,
     pub holding: usize,
+    /// Jobs in the retry queue.
+    pub parked: usize,
     pub answers: usize,
     pub registered: usize,
     pub stats: JobStats,
@@ -1023,6 +1056,7 @@ pub(crate) fn inspect() -> JobsInfo {
         jobs: MAX_JOBS - j.free.len(),
         holds: hold_budget() - j.free_holds.len(),
         holding: j.jobs.iter().filter(|job| job.state == JobState::Holding).count(),
+        parked: j.retry_q.len,
         answers: j.answers.len(),
         registered: j.seq.len(),
         stats: j.stats,
