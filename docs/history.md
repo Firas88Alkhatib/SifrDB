@@ -2112,3 +2112,28 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     The worst round's p99 is 10 ms (old: 48). GET p50 (2.9 ms), MGET/s and GETs alone are unchanged. With 1000 B
     values nothing changes: slirp's throughput limits the MGETs, not the readers.
   - Follow-up: a reserve of jobs for one-key commands, and the order of stalled remote requests.
+
+### 8.1e Resumable request parsing
+
+- [x] **8.1e Resumable request parsing.**
+  - Problem: a request too large for the receive ring was parsed from its start after every take, and a take was one
+    argument body, or one byte of a header line: 5000-7000 parses for 1000 arguments.
+  - Design (`crates/resp/src/parse.rs`): `Resume` (position of the first argument not yet whole, arguments left) and
+    `parse_resumed`, with the results, errors and `min_len` of `parse` for every way a request is cut. `argv` is shared
+    by all connections, so a request finished by a later call is walked once more, whole, to fill it.
+  - `Resume::take` says how much may be taken without passing the request's end: what the arguments left need at least
+    (6 bytes each), or an unfinished header line through its `\r`. It is no number to wait for: an error may show
+    earlier, so `min_len` stays as it was.
+  - Found by the implementer and the review (older than this task): a header line without end was taken byte by byte and
+    rescanned each time. 66 KB from one client held the core for about 0.4 s, and could be repeated.
+  - Numbers (WAL off, old and new alternating, a second copy of the old one as control): EXISTS of 1000 keys of 100 B
+    12.4 -> 0.47 ms, and the p99 of a PING beside it 8 -> 0.46 ms; MSET of 500 x 200 B 9.8 -> 0.58 ms, of 500 x 900 B
+    9.9 -> 0.76 ms; an endless header line 430-460 -> 0.6 ms. SET of 100 and 450 KB unchanged. GET P16: no difference
+    seen, but the runs scatter too much to exclude one below about 30 %; `parse` alone is within 0.2 ns in its bench.
+  - Benchmark trap: the key hash has a random seed per boot, so one fixed key is local in one VM and remote in the next
+    (0.1 ms). Spread timings over many keys.
+  - Tests: `parse` against `parse_resumed` for random cuts (proptest and the fuzz target), a receiver that must never
+    take a byte of the next request, linear work for 1000 arguments and for a header line without end; in the kernel
+    `kernel/src/kv/tests/resume.rs`, and a resumed MSET that meets a busy WAL.
+  - Follow-up: the server has no listen backlog, so a connect is reset while none of its 16 sockets listens. Seen again
+    in a benchmark script (about 1 fill in 10 with 8 connects at once; the cause is inferred, not traced).

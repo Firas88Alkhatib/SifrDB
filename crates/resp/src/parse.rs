@@ -229,16 +229,121 @@ fn fast_head(input: &[u8], pos: usize, max: usize) -> Option<(u64, usize)> {
     (canonical && 1 + i < max && digits.get(i..i + 2) == Some(b"\r\n")).then_some((v, pos + 1 + i + 2))
 }
 
-/// `*N\r\n` followed by N × `$len\r\n<len bytes>\r\n` (Redis `processMultibulkBuffer`).
-#[inline]
-fn multibulk(input: &[u8], limits: &Limits, argv: &mut [Arg]) -> Result<Parsed, ProtoError> {
-    let (count, mut pos) = match fast_head(input, 0, limits.max_inline) {
+/// How far a request of which only a prefix has arrived is parsed, for [`parse_resumed`]. The default: nothing yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Resume {
+    /// Start of the first argument that was not whole yet.
+    pos: usize,
+    /// Arguments from `pos` on; 0 while the `*N` line has not been read.
+    left: usize,
+}
+
+impl Resume {
+    /// Bytes of the shortest argument, `$0\r\n\r\n`.
+    const MIN_ARG: usize = 6;
+
+    /// After `Incomplete { min_len }` for `input`: how many more bytes (at least 1) a receiver that must not go past
+    /// the end of this request may take from the stream; `front` is what of the stream it can look at (it may hold more
+    /// behind that). Not a number to wait for: whatever has arrived, up to this many, is worth parsing.
+    ///
+    /// The larger of two bounds: what the announced arguments need at least, within [`Limits::max_frame`]; and, while
+    /// a header line has no `\r` yet, `front` through its first one, within [`Limits::max_inline`] bytes of line. An
+    /// inline request: `front` through its first `\n`. Of a request that is malformed further on it may go past the
+    /// error (the connection is closed then anyway).
+    pub fn take(&self, input: &[u8], front: &[u8], min_len: usize, limits: &Limits) -> usize {
+        let through = |front: &[u8], end: u8| front.iter().position(|&b| b == end).map_or(front.len(), |i| i + 1);
+        if input.first().or(front.first()).is_some_and(|&b| b != b'*') {
+            return through(front, b'\n').max(1);
+        }
+        let announced = self.least_len(min_len).min(limits.max_frame).max(min_len).saturating_sub(input.len()).max(1);
+        // The header line of the argument at `pos` (of the request at 0). With its `\r` there it is the body, or only
+        // the line's `\n`, that is missing.
+        let line = input.get(self.pos..).unwrap_or(&[]);
+        if line.contains(&b'\r') {
+            return announced;
+        }
+        let room = limits.max_inline.saturating_sub(line.len());
+        announced.max(through(&front[..front.len().min(room)], b'\r'))
+    }
+
+    /// The least length of the whole request (at least `min_len`), as far as its arguments are announced.
+    #[inline]
+    fn least_len(&self, min_len: usize) -> usize {
+        match self.left.checked_sub(1) {
+            Some(after) => {
+                min_len.max(self.pos.saturating_add(Self::MIN_ARG)).saturating_add(after.saturating_mul(Self::MIN_ARG))
+            }
+            None => min_len,
+        }
+    }
+}
+
+/// [`parse`] for a request that arrives in pieces: the same result for the same `input`, but the arguments that were
+/// whole in the previous call are not parsed again. `resume` is the request's state: default for a new request, then
+/// left alone between calls; it is default again after anything but `Incomplete`. `input` must start with the bytes of
+/// the previous call (it only grew), with the same `limits` and `argv.len()`; anything else gives a wrong result or
+/// error, never a panic.
+///
+/// `argv` need not survive between calls: a request finished by a later call than its first is parsed once more, whole,
+/// to fill it. Inline requests (one short line) always start over.
+pub fn parse_resumed(
+    input: &[u8],
+    limits: &Limits,
+    scratch: &mut [u8],
+    argv: &mut [Arg],
+    resume: &mut Resume,
+) -> Result<Parsed, ProtoError> {
+    // Default again on every return but the `Incomplete` below.
+    let Resume { mut pos, mut left } = core::mem::take(resume);
+    if input.first() != Some(&b'*') {
+        return parse(input, limits, scratch, argv);
+    }
+    let resumed = left > 0;
+    if !resumed {
+        (left, pos) = match multibulk_head(input, limits, argv.len())? {
+            Head::Args(count, next) => (count, next),
+            Head::Done(parsed) => return Ok(parsed),
+        };
+    }
+    let mut argc = 0;
+    while left > 0 {
+        match argument(input, pos, limits)? {
+            Step::Whole(arg, next) => {
+                // Always there: `multibulk_head` checked the count.
+                if !resumed && let Some(slot) = argv.get_mut(argc) {
+                    *slot = arg;
+                }
+                argc += 1;
+                left -= 1;
+                pos = next;
+            }
+            Step::Incomplete(min_len) => {
+                *resume = Resume { pos, left };
+                return Ok(Parsed::Incomplete { min_len });
+            }
+        }
+    }
+    if resumed { multibulk(input, limits, argv) } else { Ok(Parsed::Command { argc, consumed: pos }) }
+}
+
+/// What the `*N` line says.
+enum Head {
+    /// This many arguments (at least one, within the limits), the first at this index.
+    Args(usize, usize),
+    /// Not whole yet, or no arguments: the outcome.
+    Done(Parsed),
+}
+
+/// Reads the `*N\r\n` line at the front of `input`, for an argument array of `slots`.
+#[inline(always)]
+fn multibulk_head(input: &[u8], limits: &Limits, slots: usize) -> Result<Head, ProtoError> {
+    let (count, pos) = match fast_head(input, 0, limits.max_inline) {
         // At most 18 digits: fits an i64.
         Some((n, next)) => (n as i64, next),
         None => {
             let cr = match line_end(input, 0, limits.max_inline)? {
                 Line::End(cr) => cr,
-                Line::Incomplete(min_len) => return Ok(Parsed::Incomplete { min_len }),
+                Line::Incomplete(min_len) => return Ok(Head::Done(Parsed::Incomplete { min_len })),
                 Line::TooBig => return Err(ProtoError::TooBigMbulkCount),
             };
             (input.get(1..cr).and_then(parse_i64).ok_or(ProtoError::InvalidMultibulkLength)?, cr + 2)
@@ -251,53 +356,84 @@ fn multibulk(input: &[u8], limits: &Limits, argv: &mut [Arg]) -> Result<Parsed, 
         return Err(ProtoError::FrameTooBig);
     }
     if count <= 0 {
-        return Ok(Parsed::Empty { consumed: pos });
+        return Ok(Head::Done(Parsed::Empty { consumed: pos }));
     }
     // 1..=i32::MAX fits a usize on every target this crate builds for.
     let count = count as usize;
-    if count > limits.max_args.min(argv.len()) {
+    if count > limits.max_args.min(slots) {
         return Err(ProtoError::TooManyArgs);
     }
+    Ok(Head::Args(count, pos))
+}
+
+/// One argument of a multibulk request.
+enum Step {
+    /// The argument, and the index after its CRLF.
+    Whole(Arg, usize),
+    /// Not whole yet; the input must grow to at least this many bytes.
+    Incomplete(usize),
+}
+
+/// Reads the argument (`$len\r\n<len bytes>\r\n`) at `pos`.
+#[inline(always)]
+fn argument(input: &[u8], pos: usize, limits: &Limits) -> Result<Step, ProtoError> {
+    #[cfg(test)]
+    tests::STEPS.with(|s| s.set(s.get() + 1));
+    let fast = if input.get(pos) == Some(&b'$') { fast_head(input, pos, limits.max_inline) } else { None };
+    let (len, data) = match fast {
+        Some(head) => head,
+        None => {
+            let cr = match line_end(input, pos, limits.max_inline)? {
+                Line::End(cr) => cr,
+                Line::Incomplete(min_len) => return Ok(Step::Incomplete(min_len)),
+                Line::TooBig => return Err(ProtoError::TooBigBulkCount),
+            };
+            // `cr >= pos`, so the line has at least its `\r`.
+            let head = input[pos];
+            if head != b'$' {
+                return Err(ProtoError::ExpectedDollar(head));
+            }
+            match input.get(pos + 1..cr).and_then(parse_i64) {
+                Some(n) if n >= 0 => (n as u64, cr + 2),
+                _ => return Err(ProtoError::InvalidBulkLength),
+            }
+        }
+    };
+    if len > limits.max_bulk_len as u64 {
+        return Err(ProtoError::InvalidBulkLength);
+    }
+    // At most `max_bulk_len`, a usize.
+    let len = len as usize;
+    let end = data
+        .checked_add(len)
+        .and_then(|e| e.checked_add(2))
+        .filter(|&e| e <= limits.max_frame)
+        .ok_or(ProtoError::FrameTooBig)?;
+    let Some(crlf) = input.get(end - 2..end) else {
+        return Ok(Step::Incomplete(end));
+    };
+    if crlf != b"\r\n" {
+        return Err(ProtoError::ExpectedCrlf);
+    }
+    Ok(Step::Whole(Arg::input(data, len), end))
+}
+
+/// `*N\r\n` followed by N × `$len\r\n<len bytes>\r\n` (Redis `processMultibulkBuffer`).
+#[inline]
+fn multibulk(input: &[u8], limits: &Limits, argv: &mut [Arg]) -> Result<Parsed, ProtoError> {
+    let (count, mut pos) = match multibulk_head(input, limits, argv.len())? {
+        Head::Args(count, next) => (count, next),
+        Head::Done(parsed) => return Ok(parsed),
+    };
     let Some(slots) = argv.get_mut(..count) else { return Err(ProtoError::TooManyArgs) };
     for slot in slots {
-        let fast = if input.get(pos) == Some(&b'$') { fast_head(input, pos, limits.max_inline) } else { None };
-        let (len, data) = match fast {
-            Some(head) => head,
-            None => {
-                let cr = match line_end(input, pos, limits.max_inline)? {
-                    Line::End(cr) => cr,
-                    Line::Incomplete(min_len) => return Ok(Parsed::Incomplete { min_len }),
-                    Line::TooBig => return Err(ProtoError::TooBigBulkCount),
-                };
-                // `cr >= pos`, so the line has at least its `\r`.
-                let head = input[pos];
-                if head != b'$' {
-                    return Err(ProtoError::ExpectedDollar(head));
-                }
-                match input.get(pos + 1..cr).and_then(parse_i64) {
-                    Some(n) if n >= 0 => (n as u64, cr + 2),
-                    _ => return Err(ProtoError::InvalidBulkLength),
-                }
+        match argument(input, pos, limits)? {
+            Step::Whole(arg, next) => {
+                *slot = arg;
+                pos = next;
             }
-        };
-        if len > limits.max_bulk_len as u64 {
-            return Err(ProtoError::InvalidBulkLength);
+            Step::Incomplete(min_len) => return Ok(Parsed::Incomplete { min_len }),
         }
-        // At most `max_bulk_len`, a usize.
-        let len = len as usize;
-        let end = data
-            .checked_add(len)
-            .and_then(|e| e.checked_add(2))
-            .filter(|&e| e <= limits.max_frame)
-            .ok_or(ProtoError::FrameTooBig)?;
-        let Some(crlf) = input.get(end - 2..end) else {
-            return Ok(Parsed::Incomplete { min_len: end });
-        };
-        if crlf != b"\r\n" {
-            return Err(ProtoError::ExpectedCrlf);
-        }
-        *slot = Arg::input(data, len);
-        pos = end;
     }
     Ok(Parsed::Command { argc: count, consumed: pos })
 }
@@ -489,11 +625,173 @@ fn split_args(line: &[u8], scratch: &mut [u8], argv: &mut [Arg]) -> Result<usize
 mod tests {
     extern crate std;
 
-    use std::vec::Vec;
+    use std::{cell::Cell, format, println, vec, vec::Vec};
 
     use proptest::prelude::*;
 
     use super::*;
+
+    std::thread_local! {
+        /// Calls of `argument` on this thread.
+        pub(super) static STEPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The kernel's linearization of one request that is already queued whole: takes as many bytes in total as `parse`
+    /// (given `min_len`) says, parses, until it is a command. Returns the parse calls and argument steps.
+    fn receive(
+        request: &[u8],
+        argv: &mut [Arg],
+        mut parse: impl FnMut(&[u8], &mut [Arg]) -> (Parsed, usize),
+    ) -> (usize, usize) {
+        let (mut have, mut calls) = (1, 0);
+        let before = STEPS.get();
+        loop {
+            calls += 1;
+            match parse(&request[..have], argv) {
+                (Parsed::Incomplete { min_len }, hint) => {
+                    assert!(have < min_len && min_len <= hint && hint <= request.len(), "{have} {min_len} {hint}");
+                    have = hint;
+                }
+                (parsed, _) => {
+                    let argc = argv.len();
+                    assert_eq!(parsed, Parsed::Command { argc, consumed: request.len() });
+                    return (calls, STEPS.get() - before);
+                }
+            }
+        }
+    }
+
+    /// The work for a request of 1000 arguments is linear: each argument is walked at most twice, plus one step per
+    /// call for the argument that is not whole; and a call is needed at most twice per argument.
+    #[test]
+    fn a_resumed_request_of_many_arguments_costs_linear_work() {
+        const ARGS: usize = 1000;
+        for len in [0, 1, 8, 13, 100, 300, 5000] {
+            let mut request = format!("*{ARGS}\r\n").into_bytes();
+            for _ in 0..ARGS {
+                request.extend_from_slice(format!("${len}\r\n").as_bytes());
+                request.resize(request.len() + len, b'x');
+                request.extend_from_slice(b"\r\n");
+            }
+            let limits = Limits::DEFAULT;
+            let mut argv = vec![Arg::default(); ARGS];
+            let mut resume = Resume::default();
+            let (calls, steps) = receive(&request, &mut argv, |input, argv| {
+                let parsed = parse_resumed(input, &limits, &mut [], argv, &mut resume).unwrap();
+                let hint = if let Parsed::Incomplete { min_len } = parsed {
+                    input.len() + resume.take(input, &request[input.len()..], min_len, &limits)
+                } else {
+                    0
+                };
+                (parsed, hint)
+            });
+            assert!(argv.iter().all(|a| a.range().len() == len && request[a.range()].iter().all(|&b| b == b'x')));
+            let (old_calls, old_steps) = receive(&request, &mut argv, |input, argv| {
+                let parsed = parse(input, &limits, &mut [], argv).unwrap();
+                (parsed, if let Parsed::Incomplete { min_len } = parsed { min_len } else { 0 })
+            });
+            println!("{ARGS} x {len} bytes: {calls} calls, {steps} steps; from the start {old_calls}, {old_steps}");
+            assert!(calls <= 2 * ARGS + 16, "{len}: {calls} calls");
+            assert!(steps <= 2 * ARGS + calls, "{len}: {steps} steps in {calls} calls");
+            assert!(old_steps > 100 * steps, "{len}: the counter counts nothing: {old_steps} against {steps}");
+        }
+    }
+
+    #[test]
+    fn the_least_length_adds_the_shortest_arguments_and_saturates() {
+        let hint = |pos, left, min_len| Resume { pos, left }.least_len(min_len);
+        assert_eq!(Resume::default().least_len(3), 3);
+        assert_eq!(hint(10, 1, 11), 16);
+        assert_eq!(hint(10, 1, 40), 40);
+        assert_eq!(hint(10, 3, 11), 28);
+        assert_eq!(hint(10, 3, 40), 52);
+        assert_eq!(hint(usize::MAX - 1, 1, 5), usize::MAX);
+        assert_eq!(hint(10, usize::MAX, 5), usize::MAX);
+        assert_eq!(hint(10, 2, usize::MAX), usize::MAX);
+    }
+
+    /// What may be taken in each state of a header line and a body, `front` holding more requests.
+    #[test]
+    fn take_ends_at_the_line_the_body_or_the_limits() {
+        let limits = Limits { max_inline: 10, max_frame: 60, ..Limits::DEFAULT };
+        let take = |input: &[u8], front: &[u8]| {
+            let mut resume = Resume::default();
+            match parse_resumed(input, &limits, &mut [0; 16], &mut [Arg::default(); 99], &mut resume) {
+                Ok(Parsed::Incomplete { min_len }) => resume.take(input, front, min_len, &limits),
+                other => panic!("{other:?}"),
+            }
+        };
+        // The `*N` line: through the `\r`, all there is, the `\n` alone, within `max_inline`.
+        assert_eq!(take(b"", b"*1\r\n$1\r\n"), 3);
+        assert_eq!(take(b"*", b"1\r\n$1\r\n"), 2);
+        assert_eq!(take(b"*", b"000"), 3);
+        assert_eq!(take(b"*1\r", b"\n$4\r\nPING\r\n"), 1);
+        assert_eq!(take(b"*00", b"0000000000000000\r"), 7);
+        // A `$len` line of the last argument: at least the shortest argument, or through a later `\r`.
+        assert_eq!(take(b"*1\r\n", b"$4\r\nPING\r\n*1\r\n"), 6);
+        assert_eq!(take(b"*1\r\n$", b"000000000000000"), 9);
+        assert_eq!(take(b"*1\r\n$0000000", b"0\r\r"), 2);
+        // Its CR is there: the LF, then the body, whatever `front` holds.
+        assert_eq!(take(b"*1\r\n$000020\r", b"\nxxxxxxxxxxxxxxxxxxxxxx"), 1);
+        assert_eq!(take(b"*1\r\n$4\r\nPING\r", b"\n*1\r\n"), 1);
+        assert_eq!(take(b"*1\r\n$4\r\nPI", b"NG\r\n*1\r\n"), 4);
+        // Arguments behind it, up to `max_frame`.
+        assert_eq!(take(b"*3\r\n$4\r\nPI", b"NG"), 4 + 12);
+        assert_eq!(take(b"*99\r\n$4\r\nPI", b"NG"), 60 - 11);
+        // Inline: through the `\n`.
+        assert_eq!(take(b"", b"GET\r\nGET\r\n"), 5);
+        assert_eq!(take(b"GE", b"T k"), 3);
+    }
+
+    /// A header line of `max_inline` bytes without a `\r` costs a few calls, plus one per arriving segment, and
+    /// nothing is taken past the byte at which it is refused.
+    #[test]
+    fn a_header_line_that_never_ends_costs_a_call_per_segment() {
+        let limits = Limits::DEFAULT;
+        for (start, want) in [(&b"*"[..], ProtoError::TooBigMbulkCount), (b"*1\r\n$", ProtoError::TooBigBulkCount)] {
+            let mut stream = start.to_vec();
+            stream.resize(limits.max_inline + 5000, b'1');
+            for segment in [stream.len(), 1460] {
+                let mut resume = Resume::default();
+                let (mut have, mut arrived, mut segments, mut calls, mut scanned) = (0, 0, 0, 0, 0);
+                let err = loop {
+                    calls += 1;
+                    scanned += have;
+                    match parse_resumed(&stream[..have], &limits, &mut [], &mut [Arg::default(); 4], &mut resume) {
+                        Ok(Parsed::Incomplete { min_len }) => {
+                            if have == arrived {
+                                arrived = (arrived + segment).min(stream.len());
+                                segments += 1;
+                            }
+                            let front = &stream[have..arrived];
+                            have += resume.take(&stream[..have], front, min_len, &limits).min(front.len());
+                        }
+                        Ok(other) => panic!("{other:?}"),
+                        Err(e) => break e,
+                    }
+                };
+                println!("{} + {segment}: {calls} calls over {scanned} bytes", start.escape_ascii());
+                assert_eq!((err, have), (want, start.len() - 1 + limits.max_inline));
+                assert!(calls <= segments + 4, "{calls} calls for {segments} segments");
+                assert!(scanned <= (segments + 1) * limits.max_inline, "{scanned} bytes scanned");
+            }
+        }
+    }
+
+    /// A state that does not belong to the input (a caller bug) gives some result, never a panic.
+    #[test]
+    fn a_foreign_resume_state_does_not_panic() {
+        let limits = Limits { max_inline: 8, ..Limits::DEFAULT };
+        for input in [&b""[..], b"*", b"*1\r\n$1\r\na\r\n", b"PING\r\n", b"*0\r\n"] {
+            for pos in [0, 1, 4, 11, 12, 500, usize::MAX - 9, usize::MAX] {
+                for left in [1, 2, usize::MAX] {
+                    let mut resume = Resume { pos, left };
+                    assert!(resume.take(input, b"a\r", 1, &limits) > 0);
+                    let _ = parse_resumed(input, &limits, &mut [0; 8], &mut [Arg::default(); 2], &mut resume);
+                }
+            }
+        }
+    }
 
     /// The general path for a header line at 0: `line_end` + `parse_i64`, as `multibulk` runs it without the fast path.
     fn model(input: &[u8], max: usize) -> Option<(i64, usize)> {

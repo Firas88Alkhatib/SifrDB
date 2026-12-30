@@ -23,6 +23,7 @@ mod lsm;
 mod mget;
 mod mset;
 mod readers;
+mod resume;
 mod wal;
 
 use super::{

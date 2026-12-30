@@ -807,6 +807,56 @@ fn wal_local_backpressure_leaves_the_request_for_a_later_pass() {
     assert_eq!(get(&k[2]), bulk(b"after"));
 }
 
+/// The same with an MSET of many arguments that arrived over several takes (its parse was resumed): whole in its
+/// buffer, it is parsed again on each pass while the log is busy, runs once, and the next large request of the
+/// connection starts from nothing.
+#[test_case]
+fn wal_local_backpressure_retries_a_resumed_request_of_many_arguments() {
+    const PAIRS: usize = 200;
+    let _s = Session::start();
+    let me = get_cpu_id();
+    let k = keys_of(me, 1 + 2 * PAIRS, "wal-lbpm");
+    let (first, second) = k[1..].split_at(PAIRS);
+    let mset = |keys: &[Vec<u8>], len: usize, tag: u8| -> (Vec<u8>, Vec<Vec<u8>>) {
+        let values: Vec<Vec<u8>> =
+            (0..keys.len()).map(|p| (0..len).map(|i| pattern(tag, i * 7 + p * 13)).collect()).collect();
+        let mut args: Vec<&[u8]> = vec![b"MSET"];
+        keys.iter().zip(&values).for_each(|(k, v)| args.extend([k.as_slice(), v]));
+        (cmd(&args), values)
+    };
+    let (mut input, v1) = mset(first, half_batch() / PAIRS, 5);
+    let (next, v2) = mset(second, 500, 6);
+    assert!(next.len() > 1 << 16, "the second is linearized too");
+    input.extend(next);
+    HOLD[me].store(true, Ordering::SeqCst);
+    let mut sh = Shared::new();
+    let mut cl = vec![Client::new(big_set(&k[0], 3))];
+    drive_until(&mut cl, &mut sh, "A's write to be appended", |cl| cl[0].all_fed() && info(me).pending_records == 1);
+    let before = sh.stats;
+    cl.push(Client::new(input));
+    drive_until(&mut cl, &mut sh, "the MSET to be busy", |_| info(me).stats.local_busy > 0);
+    let parses = sh.stats.lin_parses;
+    assert!(parses - before.lin_parses > 3, "it did not arrive over several takes");
+    drive(&mut cl, &mut sh, 200);
+    assert!(sh.stats.lin_parses > parses, "it was not retried");
+    assert_eq!(sh.stats.linearized, before.linearized + 1);
+    assert_eq!(info(me).pending_records, 1, "the MSET ran (or A was lost)");
+    assert!(cl.iter().all(|c| c.out.is_empty()), "answered before durable");
+    HOLD[me].store(false, Ordering::SeqCst);
+    wal::kick_here();
+    drive_until(&mut cl, &mut sh, "every reply", |cl| cl[0].out.len() >= 5 && cl[1].out.len() >= 10);
+    assert_eq!(cl[0].out, b"+OK\r\n");
+    assert_eq!(cl[1].out, b"+OK\r\n+OK\r\n");
+    assert_eq!(sh.stats.linearized, before.linearized + 2);
+    drop(cl);
+    recover(me);
+    for (keys, values) in [(first, &v1), (second, &v2)] {
+        for (k, v) in keys.iter().zip(values) {
+            assert!(get(k) == bulk(v), "a value after the restart");
+        }
+    }
+}
+
 /// One pipeline over keys of every core with every committer held: no reply comes out. The cores are then released
 /// one at a time out of pipeline order: the output is always exactly the replies up to the first one whose core (or,
 /// for the multi-key DEL, any core) is still held.

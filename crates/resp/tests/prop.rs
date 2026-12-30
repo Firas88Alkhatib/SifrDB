@@ -1,12 +1,12 @@
 //! Property tests: multibulk round trip, every split point, pipelining, arbitrary bytes (no panic, progress,
-//! prefix consistency, honest `min_len` hints), inline quoting round trip, and encoder output decoding back in both
-//! protocol versions (all or nothing under any buffer size).
+//! prefix consistency, honest `min_len` hints), resumed parsing against parsing from the start, inline quoting round
+//! trip, and encoder output decoding back in both protocol versions (all or nothing under any buffer size).
 
 mod common;
 
-use common::{CAP, Out, Value, decode_all, multibulk, run_with};
+use common::{CAP, Out, Value, decode_all, multibulk, run_resumed, run_with};
 use proptest::prelude::*;
-use resp::{DOUBLE_MAX_LEN, EncodeError, Encoder, Limits, Proto, ProtoError, format_double};
+use resp::{DOUBLE_MAX_LEN, EncodeError, Encoder, Limits, Proto, ProtoError, Resume, format_double};
 
 fn lim() -> Limits {
     Limits::DEFAULT
@@ -25,6 +25,24 @@ fn arg() -> impl Strategy<Value = Vec<u8>> {
 
 fn args() -> impl Strategy<Value = Vec<Vec<u8>>> {
     prop::collection::vec(arg(), 1..10)
+}
+
+/// A request, whole or with a few of its bytes replaced, removed or inserted (often still well-formed at the front).
+fn maybe_broken() -> impl Strategy<Value = Vec<u8>> {
+    let byte = prop::sample::select(b"\r\n$*0123-a\0".to_vec());
+    let edits = prop::collection::vec((any::<prop::sample::Index>(), 0u8..3, byte), 0..4);
+    (args(), edits).prop_map(|(args, edits)| {
+        let mut input = multibulk(&args);
+        for (at, kind, b) in edits {
+            let at = at.index(input.len());
+            match kind {
+                0 => input[at] = b,
+                1 => input.insert(at, b),
+                _ => drop(input.remove(at)),
+            }
+        }
+        input
+    })
 }
 
 /// The parse result of every prefix `input[..k]`, `k` in `0..=input.len()`.
@@ -107,6 +125,79 @@ proptest! {
         }
         let expected: Vec<_> = reqs.into_iter().map(|(_, a)| a).collect();
         prop_assert_eq!(seen, expected);
+    }
+
+    /// Growing prefixes parsed with one resume state give, call by call, what `parse` gives on that prefix (also after
+    /// an outcome: the state starts over), under default and tight limits; and a receiver may always take something.
+    #[test]
+    fn resumed_parsing_equals_parsing_from_the_start(
+        input in maybe_broken(),
+        steps in prop::collection::vec(prop_oneof![1usize..4, 1usize..60], 1..40),
+        tight in any::<bool>(),
+    ) {
+        let limits =
+            if tight { Limits { max_bulk_len: 30, max_args: 8, max_inline: 8, max_frame: 150 } } else { lim() };
+        let (mut s, mut resume) = (scratch(), Resume::default());
+        let (mut k, mut step) = (0, steps.iter().cycle());
+        loop {
+            let got = run_resumed(&input[..k], &limits, &mut s, &mut resume);
+            prop_assert_eq!(&got, &run_with::<CAP>(&input[..k], &limits, &mut s), "prefix {}", k);
+            if let Ok(Out::Incomplete(min_len)) = got {
+                prop_assert!(resume.take(&input[..k], &input[k..], min_len, &limits) > 0);
+            }
+            if k == input.len() {
+                break;
+            }
+            k = (k + step.next().unwrap()).min(input.len());
+        }
+    }
+
+    /// The receiver of the kernel's linearization: takes whatever has arrived, up to `Resume::take`, and parses at
+    /// once; it sees what has arrived only up to its ring's end. It never takes a byte past the request (more requests
+    /// are behind it), and sees the same requests.
+    #[test]
+    fn a_receiver_that_takes_what_it_may_never_passes_the_request(
+        reqs in prop::collection::vec(prop_oneof![
+            4 => args().prop_map(|a| (multibulk(&a), Some(a))),
+            1 => Just((b"*0\r\n".to_vec(), None)),
+            1 => Just((b"GET k\r\n".to_vec(), Some(vec![b"GET".to_vec(), b"k".to_vec()]))),
+        ], 1..8),
+        arrivals in prop::collection::vec(prop_oneof![1usize..4, 1usize..200], 1..64),
+        ring in 16usize..300,
+    ) {
+        let stream: Vec<u8> = reqs.iter().flat_map(|(bytes, _)| bytes.clone()).collect();
+        let (mut s, mut resume, mut arrival) = (scratch(), Resume::default(), arrivals.iter().cycle());
+        let (mut arrived, mut start) = (0, 0);
+        for (bytes, want) in &reqs {
+            let mut have = 0;
+            loop {
+                let lin = &stream[start..start + have];
+                match run_resumed(lin, &lim(), &mut s, &mut resume).unwrap() {
+                    Out::Incomplete(min_len) => {
+                        if arrived == start + have {
+                            prop_assert!(arrived < stream.len(), "waiting past the stream's end");
+                            arrived = (arrived + arrival.next().unwrap()).min(stream.len());
+                        }
+                        let at = start + have;
+                        let front = &stream[at..arrived.min((at / ring + 1) * ring)];
+                        let want = resume.take(lin, front, min_len, &lim());
+                        prop_assert!(want > 0);
+                        have += want.min(arrived - at);
+                        prop_assert!(have <= bytes.len(), "took {} of a {}-byte request", have, bytes.len());
+                    }
+                    Out::Command(args, n) => {
+                        prop_assert_eq!((Some(&args), n), (want.as_ref(), have));
+                        break;
+                    }
+                    Out::Empty(n) => {
+                        prop_assert_eq!((None, n), (want.as_ref(), have));
+                        break;
+                    }
+                }
+            }
+            prop_assert_eq!(have, bytes.len());
+            start += have;
+        }
     }
 
     /// (3) Concatenated requests parse in sequence with exact `consumed` counts.

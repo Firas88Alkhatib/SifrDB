@@ -83,8 +83,8 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
   that keep each key's value.
 - [x] **8.1d Fair table reads** ([notes](history.md#81d-fair-table-reads)): four more readers per core that take only
   one-key reads, so multi-key jobs (MGET, EXISTS, DEL, MSETNX) and scans on the eight general ones cannot hold them up.
-- [ ] **8.1e Resumable request parsing**: a request too large for the receive ring is parsed once, not again from its start
-  for each argument (1000 arguments hold a core about 10 ms today).
+- [x] **8.1e Resumable request parsing** ([notes](history.md#81e-resumable-request-parsing)): a request too large for the
+  receive ring is parsed on from where it stopped, not again from its start for each argument.
 - [ ] **8.2 Expiry data model**: an expiry time in the memtable, SSTable and WAL records, a wall-clock source,
   expired entries dropped at compaction (design check first: on-disk formats).
 - [ ] **8.3 Expiry commands**: SET EX/PX/EXAT/PXAT/KEEPTTL/NX/XX/GET, SETEX/PSETEX, EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT,

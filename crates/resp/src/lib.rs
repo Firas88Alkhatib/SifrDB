@@ -7,6 +7,9 @@
 //! nothing. Every decision depends only on bytes up to the point it is made, so feeding a prefix of a request gives
 //! [`Parsed::Incomplete`] or the same result as the whole request. Nothing allocates.
 //!
+//! A receiver that parses again after every few bytes of a request of many arguments uses [`parse_resumed`]: the same
+//! results, but it goes on after the arguments that were already whole ([`Resume`], a few words per request).
+//!
 //! After a [`ProtoError`] the connection is unusable (the parser cannot find the next request boundary): the caller
 //! replies `-ERR <error>` (the [`Display`](core::fmt::Display) text is Redis's) and closes the connection, as Redis
 //! does.
@@ -26,4 +29,4 @@ mod parse;
 
 pub use encode::{EncodeError, Encoder, Mark, Proto};
 pub use num::{DOUBLE_MAX_LEN, format_double, parse_i64};
-pub use parse::{Arg, Limits, Parsed, ProtoError, parse};
+pub use parse::{Arg, Limits, Parsed, ProtoError, Resume, parse, parse_resumed};

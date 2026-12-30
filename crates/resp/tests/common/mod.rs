@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use resp::{Arg, Limits, Parsed, ProtoError, parse};
+use resp::{Arg, Limits, Parsed, ProtoError, Resume, parse, parse_resumed};
 
 /// Argument capacity used by the tests.
 pub const CAP: usize = 64;
@@ -23,13 +23,28 @@ pub fn run(input: &[u8], limits: &Limits) -> Result<Out, ProtoError> {
 
 pub fn run_with<const N: usize>(input: &[u8], limits: &Limits, scratch: &mut [u8]) -> Result<Out, ProtoError> {
     let mut argv = [Arg::default(); N];
-    Ok(match parse(input, limits, scratch, &mut argv)? {
+    let parsed = parse(input, limits, scratch, &mut argv)?;
+    Ok(owned(parsed, input, limits, scratch, &argv))
+}
+
+/// [`run_with`] through `parse_resumed`, with an argument array that holds nothing of the earlier calls.
+pub fn run_resumed(input: &[u8], limits: &Limits, scratch: &mut [u8], resume: &mut Resume) -> Result<Out, ProtoError> {
+    let mut argv = [Arg::default(); CAP];
+    let parsed = parse_resumed(input, limits, scratch, &mut argv, resume);
+    if !matches!(parsed, Ok(Parsed::Incomplete { .. })) {
+        assert_eq!(*resume, Resume::default(), "not reset after {parsed:?}");
+    }
+    Ok(owned(parsed?, input, limits, scratch, &argv))
+}
+
+fn owned(parsed: Parsed, input: &[u8], limits: &Limits, scratch: &[u8], argv: &[Arg]) -> Out {
+    match parsed {
         Parsed::Incomplete { min_len } => {
             assert!(min_len > input.len(), "min_len {min_len} not above the input's {}", input.len());
             Out::Incomplete(min_len)
         }
         Parsed::Command { argc, consumed } => {
-            assert!(argc >= 1 && argc <= N.min(limits.max_args));
+            assert!(argc >= 1 && argc <= argv.len().min(limits.max_args));
             assert!(consumed > 0 && consumed <= input.len());
             Out::Command(argv[..argc].iter().map(|a| a.get(input, scratch).to_vec()).collect(), consumed)
         }
@@ -37,7 +52,7 @@ pub fn run_with<const N: usize>(input: &[u8], limits: &Limits, scratch: &mut [u8
             assert!(consumed > 0 && consumed <= input.len());
             Out::Empty(consumed)
         }
-    })
+    }
 }
 
 /// Default limits.

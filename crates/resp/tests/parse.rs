@@ -2,8 +2,8 @@
 
 mod common;
 
-use common::{CAP, Out, cmd, err, err_with, lim, run, run_with, v};
-use resp::{Arg, Limits, Parsed, ProtoError, parse};
+use common::{CAP, Out, cmd, err, err_with, lim, multibulk, run, run_resumed, run_with, v};
+use resp::{Arg, Limits, Parsed, ProtoError, Resume, parse};
 
 // ---- Multibulk ----
 
@@ -444,5 +444,80 @@ fn errors_display_redis_text() {
     for (e, text) in cases {
         assert_eq!(e.to_string(), text);
         assert!(!text.contains(['\r', '\n']));
+    }
+}
+
+/// Parses growing prefixes of `input` (one byte more each time, from `first` bytes) with one resume state: each gives
+/// what `parse` gives. Returns the last result.
+fn resumed_byte_by_byte(input: &[u8], first: usize, limits: &Limits) -> Result<Out, ProtoError> {
+    let mut scratch = vec![0; limits.max_inline];
+    let mut resume = Resume::default();
+    let mut last = Ok(Out::Incomplete(1));
+    for k in first..=input.len() {
+        last = run_resumed(&input[..k], limits, &mut scratch, &mut resume);
+        assert_eq!(last, run(&input[..k], limits), "{} of {}", k, input.escape_ascii());
+        if !matches!(last, Ok(Out::Incomplete(_))) {
+            break;
+        }
+    }
+    last
+}
+
+#[test]
+fn a_resumed_request_equals_a_whole_one_from_every_first_split() {
+    let args = v(&[b"MSET", b"", b"\r\n$1", b"0123456789", b"x"]);
+    let input = multibulk(&args);
+    for first in 0..=input.len() {
+        assert_eq!(resumed_byte_by_byte(&input, first, &lim()), Ok(Out::Command(args.clone(), input.len())));
+        // In two pieces.
+        let (mut s, mut resume) = (vec![0; 64], Resume::default());
+        let _ = run_resumed(&input[..first], &lim(), &mut s, &mut resume);
+        let whole = run_resumed(&input, &lim(), &mut s, &mut resume);
+        assert_eq!(whole, Ok(Out::Command(args.clone(), input.len())), "split at {first}");
+    }
+    assert_eq!(resumed_byte_by_byte(b"*0\r\n", 0, &lim()), Ok(Out::Empty(4)));
+    assert_eq!(resumed_byte_by_byte(b"*-1\r\n", 0, &lim()), Ok(Out::Empty(5)));
+    assert_eq!(resumed_byte_by_byte(b"GET \"a\\x41\"\r\n", 0, &lim()), Ok(Out::Command(v(&[b"GET", b"aA"]), 13)));
+}
+
+#[test]
+fn a_resumed_request_reports_errors_of_later_arguments() {
+    let small = Limits { max_bulk_len: 100, max_args: 3, max_inline: 16, max_frame: 40 };
+    for (tail, limits, want) in [
+        (&b"!1\r\na\r\n"[..], lim(), ProtoError::ExpectedDollar(b'!')),
+        (b"$-1\r\n", lim(), ProtoError::InvalidBulkLength),
+        (b"$01\r\n", lim(), ProtoError::InvalidBulkLength),
+        (b"$1\rx", lim(), ProtoError::ExpectedCrlf),
+        (b"$1\r\nabc", lim(), ProtoError::ExpectedCrlf),
+        (b"$101\r\n", small, ProtoError::InvalidBulkLength),
+        (b"$30\r\n", small, ProtoError::FrameTooBig),
+        (b"$000000000000000000", small, ProtoError::TooBigBulkCount),
+    ] {
+        let input = [b"*3\r\n$3\r\nSET\r\n", tail].concat();
+        for first in 0..=input.len() {
+            assert_eq!(resumed_byte_by_byte(&input, first, &limits), Err(want), "{}", input.escape_ascii());
+        }
+    }
+    assert_eq!(resumed_byte_by_byte(b"*4\r\n", 0, &small), Err(ProtoError::TooManyArgs));
+}
+
+/// The state is default again after a command, an empty request and an error, so the next request starts afresh.
+#[test]
+fn the_resume_state_is_reset_after_each_outcome() {
+    let mut s = vec![0; 64];
+    let mut resume = Resume::default();
+    let start = b"*2\r\n$1\r\na\r\n$";
+    let next = v(&[b"PING"]);
+    for (end, ok) in [(&b"1\r\nb\r\n"[..], true), (b"x\r\n", false)] {
+        assert_eq!(run_resumed(start, &lim(), &mut s, &mut resume), Ok(Out::Incomplete(13)));
+        assert_ne!(resume, Resume::default());
+        assert_eq!(run_resumed(&[&start[..], end].concat(), &lim(), &mut s, &mut resume).is_ok(), ok);
+        assert_eq!(resume, Resume::default());
+        for (input, want) in
+            [(&b"*0\r\n"[..], Out::Empty(4)), (b"*1\r\n$4\r\nPING\r\n", Out::Command(next.clone(), 14))]
+        {
+            assert_eq!(run_resumed(input, &lim(), &mut s, &mut resume), Ok(want));
+            assert_eq!(resume, Resume::default());
+        }
     }
 }

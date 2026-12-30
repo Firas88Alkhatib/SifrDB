@@ -181,3 +181,5 @@ these issues are fixed before review instead of after it. Add an item when a rev
   polled again in the same turn. Its test counts mesh or device polls, not other tasks' turns.
 - A woken task that may take other work than it was woken for passes the wake on while work is left (else that work waits
   beside a parked task that could do it).
+- Incremental parsing: the bytes scanned again per arrival are bounded as well as the items parsed again, also for a token
+  that never ends (tested with the longest one).

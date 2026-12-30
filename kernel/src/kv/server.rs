@@ -98,7 +98,7 @@ use core::{
 
 use kvstore::{Fifo, gather::Item};
 
-use resp::{Arg, EncodeError, Encoder, Limits, Parsed, Proto, ProtoError};
+use resp::{Arg, EncodeError, Encoder, Limits, Parsed, Proto, ProtoError, Resume};
 use shard::{Cmd, ErrText, KeyHasher, Route, command};
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
@@ -249,6 +249,9 @@ pub struct KvStats {
     pub forwarded: u64,
     /// Requests that needed linearizing.
     pub linearized: u64,
+    /// Parser calls for them.
+    #[cfg(test)]
+    pub lin_parses: u64,
     pub protocol_errors: u64,
     pub relistens: u64,
     pub stalled: u64,
@@ -1249,6 +1252,8 @@ pub(crate) struct Conn {
     /// The request being linearized (`lin_active`: still arriving), or an empty buffer kept for the next one.
     lin: Vec<u8>,
     lin_active: bool,
+    /// How far the bytes in `lin` are parsed; default whenever `lin` is empty or holds a whole request.
+    lin_resume: Resume,
     scratch: Option<Box<[u8]>>,
     arena: Option<Arena>,
     /// Queued slots that hold a block of their own or the fan-out.
@@ -1288,6 +1293,7 @@ impl Conn {
             len: 0,
             lin: Vec::new(),
             lin_active: false,
+            lin_resume: Resume::default(),
             scratch: None,
             arena: None,
             lent: 0,
@@ -1343,6 +1349,12 @@ impl Conn {
         self.fan.keys.iter().flatten().count()
     }
 
+    /// What the server does with a closed connection's slot before the next client takes it.
+    #[cfg(test)]
+    pub(crate) fn reuse(&mut self) {
+        self.reset();
+    }
+
     /// Back to a fresh connection (the socket listens again). Only when nothing is queued.
     fn reset(&mut self) {
         debug_assert_eq!(self.len, 0);
@@ -1352,6 +1364,7 @@ impl Conn {
             self.lin = Vec::new();
         }
         self.lin_active = false;
+        self.lin_resume = Resume::default();
         self.lent = 0;
         self.id = 0;
         self.wal_wait = false;
@@ -1949,15 +1962,22 @@ impl Conn {
         worked
     }
 
-    /// Moves the next bytes of the request being linearized into `lin` and parses it: `Some(true)` dispatched (or
-    /// an empty request), `Some(false)` waiting for bytes, `None` failed (an error reply is queued).
+    /// Moves the next bytes of the request being linearized into `lin` and parses on from where the last ones ended:
+    /// `Some(true)` dispatched (or an empty request), `Some(false)` waiting for bytes, `None` failed (an error reply is
+    /// queued).
     fn linearize(&mut self, pipe: &mut impl Pipe, sh: &mut Shared) -> Option<bool> {
         loop {
             let mut scratch = self.scratch.take();
             let result = if self.lin.is_empty() {
                 Ok(Parsed::Incomplete { min_len: 1 })
             } else {
-                resp::parse(&self.lin, &LIMITS, scratch.as_deref_mut().unwrap_or(&mut []), &mut sh.argv)
+                #[cfg(test)]
+                {
+                    sh.stats.lin_parses += 1;
+                }
+                let sc = scratch.as_deref_mut().unwrap_or(&mut []);
+                // Resets `lin_resume` on every outcome but `Incomplete`.
+                resp::parse_resumed(&self.lin, &LIMITS, sc, &mut sh.argv, &mut self.lin_resume)
             };
             match result {
                 Ok(Parsed::Command { argc, consumed }) => {
@@ -2001,22 +2021,14 @@ impl Conn {
                     let have = self.lin.len();
                     let queued = pipe.rx_queued();
                     let front = pipe.rx_front();
-                    let Some(&first) = self.lin.first().or(front.first()) else { return Some(false) };
-                    // Multibulk: exactly up to `min_len` (never past the request). Inline: up to its `\n`.
-                    let want = if first == b'*' {
-                        min_len - have
-                    } else {
-                        match front.iter().position(|&b| b == b'\n') {
-                            Some(i) => i + 1,
-                            None => front.len(),
-                        }
-                    };
-                    if want == 0 || queued == 0 {
+                    if queued == 0 {
                         return Some(false);
                     }
+                    // Never past the request; a header line that does not end is not taken byte by byte.
+                    let want = self.lin_resume.take(&self.lin, front, min_len, &LIMITS);
                     let want = want.min(queued);
                     // `LIN_SLACK` more: the request's records fit after it if the buffer is handed over. It at least
-                    // doubles (within the largest request's): a request of many arguments grows it one at a time.
+                    // doubles (within the largest request's): a large request arrives a ring's fill or less at a time.
                     let need = have + want + LIN_SLACK;
                     if self.lin.capacity() < need {
                         let room = need.max((2 * self.lin.capacity()).min(MAX_FRAME + LIN_SLACK));
@@ -2063,8 +2075,7 @@ impl Conn {
         let slot = &mut self.slots[idx];
         slot.error(text.as_bytes());
         slot.close_after = true;
-        self.closing = true;
-        self.lin_active = false;
+        self.stop_parsing();
     }
 
     /// Out of memory for a request's own buffers: `-OOM ...` and close (the request cannot be skipped).
@@ -2078,8 +2089,14 @@ impl Conn {
         let slot = &mut self.slots[idx];
         slot.error(command::ERR_OOM);
         slot.close_after = true;
+        self.stop_parsing();
+    }
+
+    /// Takes no more requests: the connection closes after the replies queued.
+    fn stop_parsing(&mut self) {
         self.closing = true;
         self.lin_active = false;
+        self.lin_resume = Resume::default();
     }
 
     /// Takes the next slot (the caller checked there is one).
