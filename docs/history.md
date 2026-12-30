@@ -1956,3 +1956,39 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     split): its pool still had a partly carved chunk, and LLFree refused a huge frame once while it still had some. The
     probe now carves the pool's chunks to the end first and takes frames until 8 refusals in a row. `ci --full` (end of
     M7): 15 of 15, loom and miri over every crate; debug lib shards 38/57 s.
+
+## M8 Completing the string commands
+
+### 8.1a Holds across cores
+
+- [x] **8.1a Holds across cores** ([ADR 0012](decisions/0012-multi-key-writes-isolated-per-key.md)).
+  - Design. The jobs, the sequencer and the holds move from `kv/lsm.rs` to `kv/jobs.rs` and exist with the log on or
+    off (the log's remote queue too); the log-off fast path stays one load (`jobs::idle`) while nothing waits. A part
+    (`HOLD_FLAG`) reserves a job of the hold budget (`KV_SOCKETS` x cores, apart from the 64 of reads) before it runs
+    (none free: `Fail::Busy`, resent by the walk); its success becomes `Outcome::Held { n, hold, lsn }` and the job
+    `Holding`, keeping its ticket until a `KV_UNHOLD` naming (id, epoch) arrives, or until the owner's log fails
+    (`fail_holds`). The walk (`server::Fan`) runs parts in ascending core order; a part's answer comes at once, and
+    after the last part one `KV_SYNC` per remote owner (all at once) answers when that part's LSN is durable, then the
+    releases go out (retried on a full ring; also for a dead connection). The sequencer (`crates/kv/src/seq.rs`) now
+    tracks every key of a command exactly (a sorted list per slot, grown fallibly, a barrier only when that fails).
+  - Deviation: the brief said nothing of how the walk learns that a remote part is durable; `KV_SYNC` (a new request
+    kind, answered from its own list, never queued behind a stalled request, which may wait for the very holds the
+    walk releases) does it with one shared flush rather than one per core. Syncs have credits of their own
+    (`SYNC_CREDITS`, from the PENDING reserve): review found that requests waiting on a hold keep their credits until
+    the release, so a sync on the ordinary credits could hang (`holds_a_sync_goes_out_while_every_credit_waits_on_its_hold`
+    hangs without it). A part refused for want of a hold is retried after a backoff (20 us doubling to 1 ms);
+    `Sequencer::next_ready` only rechecks waiters that share a key released since its last `None`.
+  - Tests: host unit tests and a proptest of the sequencer against its rule (`decisions_equal_the_rule`); QEMU
+    `holds_*` (order from core 0 and core 2, a GET on a held key with and without the log, readers on another core
+    never see a new then b old, six keys not a barrier, a part behind a table read, a stalled remote request and a
+    parked local write, FLUSHALL racing a DEL with both orders forced, holds at their budget, a dead connection
+    mid-walk, the owner's and the requester's log failing, walks from every core at once).
+  - Numbers (`bench --repeat 3`, medians, log off, `--net user`, 23e528b against this task): c12 P16 SET 184k, GET 188k,
+    PING 480k rps on both; c12 P1 SET 26.6k / 25.7k (-3.6 %), GET 26.6k on both. PING, which runs no changed code,
+    moves by up to 7 %: no slowdown shows above the noise (a cost of about 2 % or less would not show).
+  - Two LSM bugs from 7.4b-i, found by a `ci` failure of `lsm_disk_full_only_beyond_the_area_*` (not caused by the
+    holds, only exposed by their timing): a flush stalled behind a compaction that finds no room, with no cleanup
+    worth it (its deletes wait in the stalled store), restarted that compaction forever; the stall is now waived
+    for that one flush (`stall_waivers`). A compaction abandoned as stale by a FLUSHALL did not
+    reclaim the removed tables only its inputs held, so with nothing else running the core stayed full; it reclaims
+    at its end now.

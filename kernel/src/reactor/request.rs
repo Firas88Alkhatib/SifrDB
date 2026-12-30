@@ -78,6 +78,12 @@ pub mod kinds {
     pub const NET_FRAME: u32 = 4;
     /// One-way: print this core's storage counters (`kv::handle_report`, the quiet-period report).
     pub const KV_REPORT: u32 = 5;
+    /// One-way: holds of a multi-key write's parts that their walk is done with, released on their owner
+    /// (`kv::jobs::handle_unhold`, ADR 0012).
+    pub const KV_UNHOLD: u32 = 6;
+    /// Request: answered once a multi-key write's part (its log tag in `payload[0]`) is durable on this core
+    /// (`kv::wal::handle_sync`, ADR 0012).
+    pub const KV_SYNC: u32 = 7;
     /// Test builds: never replies.
     #[cfg(test)]
     pub const TEST_SILENT: u32 = 13;
@@ -118,6 +124,8 @@ static HANDLERS: [Option<Handler>; kinds::COUNT] = {
     table[kinds::KV_RELEASE as usize] = Some(crate::kv::handle_release);
     table[kinds::NET_FRAME as usize] = Some(crate::net::forward::handle_frame);
     table[kinds::KV_REPORT as usize] = Some(crate::kv::handle_report);
+    table[kinds::KV_UNHOLD as usize] = Some(crate::kv::jobs::handle_unhold);
+    table[kinds::KV_SYNC as usize] = Some(crate::kv::wal::handle_sync);
     #[cfg(test)]
     {
         table[kinds::TEST_SILENT as usize] = Some(super::tests::silent);

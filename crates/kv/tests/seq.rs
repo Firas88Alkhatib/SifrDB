@@ -14,7 +14,7 @@ use kv::{
     KvError, Memtables,
     exec::{self, Args, Exec, Op, Outcome, TableState},
     logged::NoLog,
-    seq::{Admit, Full, INLINE_KEYS, Keys, Sequencer, Ticket},
+    seq::{Admit, Full, INLINE_KEYS, KEEP_KEYS, Keys, Sequencer, Ticket},
 };
 use proptest::prelude::*;
 
@@ -81,16 +81,16 @@ fn barriers_wait_for_everything_and_hold_everything() {
     let Ok(Admit::Wait(all)) = s.admit(Keys::All, 1) else { panic!("a barrier waits for any held key") };
     let Ok(Admit::Wait(other)) = s.admit(Keys::One(2), 2) else { panic!("everything waits behind a barrier") };
     let many: Vec<u64> = (10..10 + INLINE_KEYS as u64 + 1).collect();
-    let Ok(Admit::Wait(big)) = s.admit(Keys::Many(&many), 3) else { panic!("more than INLINE_KEYS: a barrier") };
+    let Ok(Admit::Wait(big)) = s.admit(Keys::Many(&many), 3) else { panic!("a wide command waits behind a barrier") };
     assert_eq!(s.next_ready(), None);
     s.finish(a);
     assert_eq!(s.next_ready(), Some((all, 1)));
     assert_eq!(s.next_ready(), None);
     s.finish(all);
+    // The wide command shares no key with the one on key 2: both run.
     assert_eq!(s.next_ready(), Some((other, 2)));
-    assert_eq!(s.next_ready(), None, "the wide command waits for the earlier one on key 2");
+    assert_eq!(s.next_ready(), Some((big, 3)), "more than INLINE_KEYS keys is no barrier");
     s.finish(other);
-    assert_eq!(s.next_ready(), Some((big, 3)));
     s.finish(big);
     assert!(s.is_idle());
     // INLINE_KEYS keys are tracked one by one.
@@ -98,6 +98,77 @@ fn barriers_wait_for_everything_and_hold_everything() {
     let t = s.hold(Keys::Many(&few), 4).unwrap();
     assert!(s.conflicts(Keys::One(20 + INLINE_KEYS as u64 - 1)) && !s.conflicts(Keys::One(99)));
     s.finish(t);
+}
+
+/// More keys released before `next_ready` than it keeps (`4 * KEEP_KEYS`): it rechecks every waiting command, so the
+/// ones behind the released commands still come out, earliest first; a waiting command behind a released one with no
+/// keys at all (a barrier waits for those too) comes out as well.
+#[test]
+fn many_released_keys_and_keyless_releases_still_wake_their_waiters() {
+    let mut s: Sequencer<u32> = Sequencer::new(8).unwrap();
+    let wide: Vec<u64> = (0..5 * KEEP_KEYS as u64).collect();
+    let a = s.hold(Keys::Many(&wide), 0).unwrap();
+    let b = s.hold(Keys::Many(&[10_000]), 1).unwrap();
+    assert!(matches!(s.admit(Keys::One(7), 2), Ok(Admit::Wait(_))));
+    assert!(matches!(s.admit(Keys::Many(&[10_000, 3]), 3), Ok(Admit::Wait(_))));
+    s.finish(a);
+    // 7 is free now; [10000, 3] still waits for b.
+    assert!(matches!(s.next_ready(), Some((_, 2))));
+    assert_eq!(s.next_ready(), None);
+    s.finish(b);
+    assert!(matches!(s.next_ready(), Some((_, 3))));
+    assert_eq!(s.next_ready(), None);
+    // A keyless command held, a barrier behind it.
+    let mut s: Sequencer<u32> = Sequencer::new(4).unwrap();
+    let k = s.hold(Keys::Many(&[]), 0).unwrap();
+    assert!(matches!(s.admit(Keys::All, 1), Ok(Admit::Wait(_))));
+    assert_eq!(s.next_ready(), None);
+    s.finish(k);
+    assert!(matches!(s.next_ready(), Some((_, 1))));
+    assert_eq!(s.next_ready(), None);
+}
+
+/// A command over many keys (in any order, with repeats) holds exactly those keys: commands on others run, commands
+/// on any of them wait, a wide command overlapping it in one key waits, one beside it does not; past `KEEP_KEYS` keys
+/// too, and slots reused after a wide command track small ones exactly again.
+#[test]
+fn wide_commands_hold_exactly_their_keys() {
+    let mut s: Sequencer<u32> = Sequencer::new(4).unwrap();
+    for n in [INLINE_KEYS + 1, 40, KEEP_KEYS + 7, 1024] {
+        // Odd keys from 1, reversed, every one twice.
+        let keys: Vec<u64> = (0..n as u64).rev().flat_map(|i| [2 * i + 1, 2 * i + 1]).collect();
+        let t = s.hold(Keys::Many(&keys), 0).unwrap();
+        for k in 0..2 * n as u64 + 4 {
+            let held = k % 2 == 1 && k < 2 * n as u64;
+            assert_eq!(s.conflicts(Keys::One(k)), held, "{n} keys: key {k}");
+        }
+        let evens: Vec<u64> = (0..n as u64 + 3).map(|i| 2 * i).collect();
+        assert!(!s.conflicts(Keys::Many(&evens)), "{n} keys: a wide command beside it");
+        let mut one_shared = evens.clone();
+        one_shared.push(2 * (n as u64 / 2) + 1);
+        assert!(s.conflicts(Keys::Many(&one_shared)), "{n} keys: a wide command sharing one key");
+        assert_eq!(s.admit(Keys::Many(&evens), 1), Ok(Admit::Run));
+        let Ok(Admit::Wait(w)) = s.admit(Keys::Many(&one_shared), 2) else { panic!("{n} keys") };
+        // A single-key command behind the waiting wide one, on a key only it has: waits for it (arrival order).
+        let Ok(Admit::Wait(after)) = s.admit(Keys::One(0), 3) else { panic!("{n} keys") };
+        assert_eq!(s.next_ready(), None);
+        s.finish(t);
+        assert_eq!(s.next_ready(), Some((w, 2)));
+        assert_eq!(s.next_ready(), None);
+        s.finish(w);
+        assert_eq!(s.next_ready(), Some((after, 3)));
+        s.finish(after);
+        assert!(s.is_idle());
+        // The slots that held wide commands hold one key exactly again.
+        let t = s.hold(Keys::One(5), 4).unwrap();
+        assert!(s.conflicts(Keys::One(5)) && !s.conflicts(Keys::One(3)));
+        s.finish(t);
+    }
+    // An empty key list holds nothing.
+    let t = s.hold(Keys::Many(&[]), 5).unwrap();
+    assert!(!s.conflicts(Keys::One(1)) && s.conflicts(Keys::All));
+    s.finish(t);
+    assert!(s.is_idle());
 }
 
 /// `cancel` withdraws a waiting or an active command as if it never arrived: its slot is free, later commands on its
@@ -130,6 +201,157 @@ fn cancel_withdraws_a_waiting_or_active_command() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// The sequencer against a model of its rule
+
+/// One step of the rule check.
+#[derive(Clone, Debug)]
+enum Step {
+    /// A command arrives over these keys (`None`: every key); `hold`: if told to run, it holds its keys (a read, or a
+    /// part kept until its release), else it is done at once.
+    Arrive(Option<Vec<u64>>, bool),
+    /// The `n`th active command (of those registered) finishes.
+    Finish(usize),
+    /// The `n`th registered command is withdrawn.
+    Cancel(usize),
+}
+
+/// A registered command of the model: arrival number, keys (`None`: every key), active.
+struct Reg {
+    seq: u64,
+    keys: Option<Vec<u64>>,
+    active: bool,
+    ticket: Ticket,
+}
+
+fn model_overlap(a: &Option<Vec<u64>>, b: &Option<Vec<u64>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.iter().any(|k| b.contains(k)),
+        _ => true,
+    }
+}
+
+/// Runs `steps` on a sequencer of `slots` and on the model (the rule of the module docs, over plain key lists),
+/// comparing every decision; after each step every released command comes out, earliest first.
+fn rule_check(slots: usize, steps: &[Step]) {
+    let mut s: Sequencer<u64> = Sequencer::new(slots).unwrap();
+    let mut regs: Vec<Reg> = Vec::new();
+    let mut next = 0u64;
+    for step in steps {
+        match step {
+            Step::Arrive(keys, hold) => {
+                let seq = next;
+                next += 1;
+                let k = match keys {
+                    None => Keys::All,
+                    Some(ks) if ks.len() == 1 => Keys::One(ks[0]),
+                    Some(ks) => Keys::Many(ks),
+                };
+                let conflict = regs.iter().any(|r| model_overlap(&r.keys, keys));
+                assert_eq!(s.conflicts(k), conflict, "conflicts of {keys:?}");
+                match s.admit(k, seq) {
+                    Ok(Admit::Run) => {
+                        assert!(!conflict, "{keys:?} ran past a registered command");
+                        if *hold {
+                            match s.hold(k, seq) {
+                                Ok(t) => regs.push(Reg { seq, keys: keys.clone(), active: true, ticket: t }),
+                                Err(Full) => assert_eq!(regs.len(), slots, "Full with a free slot"),
+                            }
+                        }
+                    }
+                    Ok(Admit::Wait(t)) => {
+                        assert!(conflict, "{keys:?} waited for nothing");
+                        regs.push(Reg { seq, keys: keys.clone(), active: false, ticket: t });
+                    }
+                    Err(Full) => assert!(conflict && regs.len() == slots, "Full with a free slot"),
+                }
+            }
+            Step::Finish(n) => {
+                let active: Vec<usize> = (0..regs.len()).filter(|&i| regs[i].active).collect();
+                if active.is_empty() {
+                    continue;
+                }
+                let r = regs.remove(active[n % active.len()]);
+                s.finish(r.ticket);
+                // Twice: stale.
+                s.finish(r.ticket);
+            }
+            Step::Cancel(n) => {
+                if regs.is_empty() {
+                    continue;
+                }
+                let r = regs.remove(n % regs.len());
+                s.cancel(r.ticket);
+                s.cancel(r.ticket);
+            }
+        }
+        // Released: the earliest waiting one no earlier registered one overlaps, again and again.
+        loop {
+            let want = (0..regs.len())
+                .filter(|&i| !regs[i].active)
+                .find(|&i| !regs.iter().any(|u| u.seq < regs[i].seq && model_overlap(&u.keys, &regs[i].keys)));
+            let got = s.next_ready();
+            match want {
+                None => {
+                    assert_eq!(got, None, "released with an earlier overlapping command registered");
+                    break;
+                }
+                Some(i) => {
+                    assert_eq!(got, Some((regs[i].ticket, regs[i].seq)), "the wrong command came out");
+                    regs[i].active = true;
+                }
+            }
+        }
+        assert_eq!(s.len(), regs.len());
+        assert_eq!(s.is_idle(), regs.is_empty());
+    }
+}
+
+#[cfg(not(miri))]
+fn step() -> impl Strategy<Value = Step> {
+    // 24 keys: wide commands (up to 12, past INLINE_KEYS) share some keys and miss others.
+    let keys = proptest::collection::vec(0u64..24, 0..13);
+    prop_oneof![
+        6 => (keys, any::<bool>()).prop_map(|(k, h)| Step::Arrive(Some(k), h)),
+        1 => any::<bool>().prop_map(|h| Step::Arrive(None, h)),
+        4 => any::<usize>().prop_map(Step::Finish),
+        1 => any::<usize>().prop_map(Step::Cancel),
+    ]
+}
+
+#[cfg(not(miri))]
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// Every decision (run, wait, full, the order of releases) equals the model's, for commands over many keys and
+    /// holds that end in any order.
+    #[test]
+    fn decisions_equal_the_rule(slots in 1usize..12, steps in proptest::collection::vec(step(), 1..120)) {
+        rule_check(slots, &steps);
+    }
+}
+
+/// A fixed pseudo-random run of the rule check (the one miri runs).
+#[test]
+fn rule_fixed_runs() {
+    let (runs, len) = if cfg!(miri) { (4, 40) } else { (200, 150) };
+    let mut rng = Rng(7);
+    for _ in 0..runs {
+        let steps: Vec<Step> = (0..len)
+            .map(|_| match rng.below(12) {
+                0..=6 => {
+                    let n = rng.below(13) as usize;
+                    Step::Arrive(Some((0..n).map(|_| rng.below(24)).collect()), rng.below(2) == 0)
+                }
+                7 => Step::Arrive(None, rng.below(2) == 0),
+                8..=10 => Step::Finish(rng.next() as usize),
+                _ => Step::Cancel(rng.next() as usize),
+            })
+            .collect();
+        rule_check(1 + rng.below(10) as usize, &steps);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // The ordering check
 
 const KEYS: usize = 4;
@@ -150,7 +372,7 @@ enum Cmd {
     Incr(usize, i64),
     Append(usize, Vec<u8>),
     Strlen(usize),
-    /// Up to 6 keys: more than `INLINE_KEYS` is a barrier.
+    /// Up to 6 keys (more than `INLINE_KEYS`: still tracked one by one).
     DelMany(Vec<usize>),
     ExistsMany(Vec<usize>),
     FlushAll,

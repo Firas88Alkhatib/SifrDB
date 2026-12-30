@@ -369,7 +369,7 @@ fn requests_to_a_missing_core_or_an_unknown_kind_fail() {
     let n = cores();
     assert_eq!(block_on(request(0, echo_message(1, 2))), Err(RequestError::NoSuchCore), "a request to itself");
     assert_eq!(block_on(request(n, echo_message(1, 2))), Err(RequestError::NoSuchCore));
-    assert_eq!(block_on(request(1, Message::new(7, 0))), Err(RequestError::NoHandler));
+    assert_eq!(block_on(request(1, Message::new(kinds::COUNT as u32 - 1, 0))), Err(RequestError::NoHandler));
     assert_eq!(block_on(request(1, Message::new(u32::MAX, 0))), Err(RequestError::NoHandler));
     assert_eq!(requests_in_flight(), 0, "a failed request kept its entry");
 }
@@ -1424,7 +1424,7 @@ fn a_one_way_message_of_an_unknown_kind_is_counted() {
     let before = super::unknown_kinds(1);
     let messages_before = messages(1);
     assert!(mesh::send(1, Message::new(kinds::COUNT as u32 + 3, 0)).is_ok());
-    assert!(mesh::send(1, Message::new(7, 0)).is_ok());
+    assert!(mesh::send(1, Message::new(kinds::COUNT as u32 - 1, 0)).is_ok());
     assert!(mesh::send(1, note_message()).is_ok());
     assert!(spin_until(Duration::from_secs(1), || messages(1) >= messages_before + 3), "CPU 1 never took them");
     assert_eq!(super::unknown_kinds(1), before + 2);

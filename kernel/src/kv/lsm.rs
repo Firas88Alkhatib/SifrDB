@@ -24,7 +24,7 @@
 //! A write that finds no room (the log, the hard cap, the budget, or `MAX_FROZEN` stores waiting) is parked through
 //! the log's existing `Busy` path (a local request stays in its socket, a remote one is queued unexecuted) until a
 //! flush frees room; nothing changed. A command that waits for a job or a scan slot (none free), and a remote job's
-//! answer that met a full ring, are run again by the retrier task when a job or a slot comes free or the ring has
+//! answer that met a full ring, are run again by the retrier task (`kv::jobs`) when a job or a slot comes free or the ring has
 //! room (`want_retry`); `retry_q` is also run after every log batch and every flush. Flushes stall while L0 holds
 //! `l0_stop` tables or a level below it holds twice its target ([`STALL_SCORE`]; one above the base level holding
 //! anything too): the flusher waits for the compactor (woken by each compaction commit), writes park as above.
@@ -76,10 +76,11 @@
 //! # Reads that miss memory, and the per-key order
 //!
 //! A command that needs a key no memtable has (`kvstore::exec::Exec::Read`) or a scan (DBSIZE, KEYS with tables) is
-//! *deferred*: it becomes a job of the core (at most [`MAX_JOBS`], allocated once) and its arguments stay lent by the
-//! requester (a remote request's own lent memory, or a local request's connection arena) until it is answered. A
+//! *deferred*: it becomes a job of the core (`kv::jobs`, which owns the jobs, the sequencer and the holds of
+//! multi-key writes, log on or off) and its arguments stay lent by the requester until it is answered. A
 //! `kvstore::seq::Sequencer` holds later commands on the job's keys (from any connection and any core) until it is
-//! done; commands on other keys run on. Reader tasks ([`READERS`] per core) run the table reads (`lsm::Get`, one
+//! done; commands on other keys run on. This module only keeps the queue of jobs that wait for a reader and the scan
+//! slots. Reader tasks ([`READERS`] per core) run the table reads (`lsm::Get`, one
 //! data block at a time into the core's DMA pages) and run the command again with what they found; a scan task steps
 //! the merge scan. Replies still wait for durability: a local job's reply carries its log tag; a remote one waits
 //! here until the tag is durable.
@@ -127,13 +128,16 @@ use ::lsm::{
 use ::wal::superblock::Superblock;
 use kvstore::{
     Memtables,
-    exec::{Known, NoTables, TableState},
+    exec::{Known, TableState},
     mem::MAX_FROZEN,
     scan::{Scan, ScanStep},
-    seq::{Admit, Keys, Sequencer, Ticket},
 };
 
-use super::{Fail, MEMORY_CAP, Outcome, reply_message, wal};
+use super::{
+    Fail, MEMORY_CAP, Outcome,
+    jobs::{self, JobState, Ring},
+    wal,
+};
 use crate::{
     cpu::{get_cpu_id, smp::call::MAX_CPUS},
     dma::{self, DmaBuf, SizeClass},
@@ -145,7 +149,6 @@ use crate::{
             storage,
         },
     },
-    mesh::Message,
     reactor::{self, block_on},
     time,
 };
@@ -169,8 +172,6 @@ pub const COMPACT_STEP: usize = 512;
 pub const STALL_SCORE: u64 = 2000;
 /// Bytes the active and the frozen stores may charge together (module docs).
 pub const BUDGET: usize = 2 * MEMORY_CAP;
-/// Deferred commands per core at once (module docs); also the sequencer's capacity.
-pub const MAX_JOBS: usize = 64;
 /// Bytes a reader keeps of its block and value copies between jobs ([`ReadBuf::trim`]).
 const READ_KEEP: usize = 64 << 10;
 /// Log sectors a DEL accepted while the core is full must leave free: a FLUSHALL's record (header, padding, the
@@ -190,12 +191,8 @@ pub const IO_PAGES: usize = 64;
 const COMPACT_READ_PAGES: usize = 32;
 /// Bytes of a page.
 const PAGE: usize = ::lsm::PAGE;
-/// Key positions a multi-key job tracks (the server's argument limit).
-const KEY_WORDS: usize = super::server::MAX_ARGS / 64;
 
 const _: () = assert!(PAGE == SizeClass::Block.size(), "a table page is one DMA block page");
-const _: () = assert!(MAX_JOBS <= u16::MAX as usize);
-const _: () = assert!(super::server::MAX_ARGS % 64 == 0, "a multi-key job tracks whole words of keys");
 
 /// The freeze size from fw_cfg (bytes; 0: the default), read once by `kv::init`.
 static FREEZE_AT: AtomicUsize = AtomicUsize::new(0);
@@ -253,182 +250,6 @@ fn freeze_size(log_bytes: u64) -> usize {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Jobs
-
-/// Who gets a deferred command's answer.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Target {
-    /// Core `src`'s request `tag` (answered once its tag is durable).
-    Remote { src: usize, tag: u64 },
-    /// This core's server: it polls [`take`].
-    Local,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum JobState {
-    Free,
-    /// Waiting in the sequencer behind an earlier command.
-    Waiting,
-    /// Holds its keys and waits for (or is in) a table read.
-    Reading,
-    /// A scan (its `Scan` in `scans`) waiting for (or in) a reader.
-    Scanning,
-    /// Runnable again after back-pressure (`retry`), or about to run.
-    Ready,
-    /// Answered, for a local job: [`take`] collects it.
-    Done,
-}
-
-struct Job {
-    /// Bumped at each reuse: a stale `Pending` names no job.
-    epoch: u32,
-    state: JobState,
-    msg: Message,
-    target: Target,
-    ticket: Option<Ticket>,
-    done: Option<(Outcome, u64)>,
-    /// Multi-key commands: positions whose table state is known, and of those the ones that exist.
-    known: [u64; KEY_WORDS],
-    exists: [u64; KEY_WORDS],
-}
-
-impl Job {
-    fn new() -> Job {
-        Job {
-            epoch: 0,
-            state: JobState::Free,
-            msg: Message::new(0, 0),
-            target: Target::Local,
-            ticket: None,
-            done: None,
-            known: [0; KEY_WORDS],
-            exists: [0; KEY_WORDS],
-        }
-    }
-}
-
-/// A job reserved by `kv::execute` (the command deferred): give it its request with [`submit`], or [`cancel`] it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Pending {
-    id: u16,
-    epoch: u32,
-}
-
-/// Why a command was deferred.
-pub(crate) enum Need {
-    /// An earlier command holds one of its keys.
-    Wait,
-    /// A key must be read from the tables first.
-    Read,
-    /// A merge scan (begun: the barrier is over).
-    Scan(Scan),
-}
-
-/// A command's keys as the sequencer takes them: up to `kvstore::seq::INLINE_KEYS` hashes, else every key.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SeqKeys {
-    n: usize,
-    h: [u64; kvstore::seq::INLINE_KEYS],
-    all: bool,
-}
-
-impl SeqKeys {
-    pub(crate) const ALL: SeqKeys = SeqKeys { n: 0, h: [0; kvstore::seq::INLINE_KEYS], all: true };
-    pub(crate) const NONE: SeqKeys = SeqKeys { n: 0, h: [0; kvstore::seq::INLINE_KEYS], all: false };
-
-    pub(crate) fn one(hash: u64) -> SeqKeys {
-        let mut k = SeqKeys::NONE;
-        k.h[0] = hash;
-        k.n = 1;
-        k
-    }
-
-    /// Adds a key (a full list becomes every key).
-    pub(crate) fn push(&mut self, hash: u64) {
-        if self.all || self.h[..self.n].contains(&hash) {
-            return;
-        }
-        if self.n == self.h.len() {
-            self.all = true;
-        } else {
-            self.h[self.n] = hash;
-            self.n += 1;
-        }
-    }
-
-    fn keys(&self) -> Keys<'_> {
-        if self.all { Keys::All } else { Keys::Many(&self.h[..self.n]) }
-    }
-}
-
-/// Bits of a multi-key job as the store's [`Known`].
-struct Bits {
-    known: [u64; KEY_WORDS],
-    exists: [u64; KEY_WORDS],
-}
-
-impl Known for Bits {
-    fn state(&self, i: usize) -> Option<TableState<'_>> {
-        let (w, b) = (i / 64, i % 64);
-        if self.known.get(w)? >> b & 1 == 0 {
-            return None;
-        }
-        Some(if self.exists[w] >> b & 1 == 1 { TableState::Value(&[]) } else { TableState::Absent })
-    }
-}
-
-/// A fixed ring of job ids.
-struct Ring {
-    buf: [u16; MAX_JOBS],
-    head: usize,
-    len: usize,
-}
-
-impl Ring {
-    const fn new() -> Ring {
-        Ring { buf: [0; MAX_JOBS], head: 0, len: 0 }
-    }
-
-    fn push(&mut self, id: u16) {
-        // A job is in at most one ring at a time, so `MAX_JOBS` entries always fit.
-        debug_assert!(self.len < MAX_JOBS, "kv: a job ring overflowed");
-        if self.len < MAX_JOBS {
-            self.buf[(self.head + self.len) % MAX_JOBS] = id;
-            self.len += 1;
-        }
-    }
-
-    fn push_front(&mut self, id: u16) {
-        if self.len < MAX_JOBS {
-            self.head = (self.head + MAX_JOBS - 1) % MAX_JOBS;
-            self.buf[self.head] = id;
-            self.len += 1;
-        }
-    }
-
-    fn pop(&mut self) -> Option<u16> {
-        if self.len == 0 {
-            return None;
-        }
-        let id = self.buf[self.head];
-        self.head = (self.head + 1) % MAX_JOBS;
-        self.len -= 1;
-        Some(id)
-    }
-}
-
-/// A remote job's answer waiting for durability.
-#[derive(Clone, Copy)]
-struct Held {
-    /// The job, freed once the answer went out (so `held` never outgrows `MAX_JOBS`).
-    id: u16,
-    lsn: u64,
-    src: usize,
-    tag: u64,
-    outcome: Outcome,
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
 // Per-core state
 
 /// Counters of one core's LSM engine (owner core only).
@@ -475,6 +296,9 @@ pub struct LsmStats {
     pub compactions_refused: u64,
     /// Times the flusher began to wait on a stall (`l0_stop`, or a level at [`STALL_SCORE`]).
     pub flush_stalls: u64,
+    /// Flush stalls waived because the compaction they waited for found no room and no cleanup could make it
+    /// (`stall_waived`).
+    pub stall_waivers: u64,
     /// Flushes refused for room (each forced a compaction or waited for a change), flushes that went into the
     /// headroom while the core was full, and times the core became full (module docs, "Disk full").
     pub flushes_refused: u64,
@@ -530,6 +354,13 @@ struct LsmCore {
     /// No compaction of a pick fitted while one was needed (refused or out of room mid-way, forced or with a flush
     /// waiting): the next attempt is a cleanup (`begin_cleanup`).
     compact_cleanup: bool,
+    /// A compaction ran out of room again on the retry `compact_cleanup` gave it, or with no cleanup worth trying:
+    /// the stall on flushes is waived (`flush_stalled`) for one flush. A stalled flush waits for a compaction; that
+    /// compaction may need what the flush carries (the deletes a cleanup would drop): without the waiver both wait
+    /// for ever, the compactor retrying the same pick on every wake of the stalled flusher. Cleared when that flush
+    /// commits (all its tables), a compaction commits, or a removal (FLUSHALL) ends: the stall holds again, so the
+    /// next store waits and the compactor (woken by the commit) may try the cleanup the landed deletes are worth.
+    stall_waived: bool,
     /// The tombstones above the bottom level a shadow-mode cleanup last ran to its end against (they stay there):
     /// the next cleanup waits for enough new ones (`Engine::cleanup_worth`). Lowered as compactions move them down.
     cleaned: u64,
@@ -539,30 +370,19 @@ struct LsmCore {
     compactor: Option<Waker>,
     /// A table or manifest write failed: no more flushes until a restart.
     broken: bool,
-    seq: Sequencer<u16>,
-    jobs: Box<[Job]>,
-    free: Vec<u16>,
-    /// Jobs for a reader (woken by `wake_reader` when one is pushed).
+    /// Jobs for a reader (`jobs`; woken by `wake_reader` when one is pushed).
     read_q: Ring,
-    /// Jobs that found no room (log, memory, a scan slot): run again by `kick`, which runs after every log batch
-    /// (`after_batch`), after every flush (the flusher) and when a job or a scan slot comes free (the retrier).
-    retry_q: Ring,
     scans: [Option<(u16, Scan)>; SCANS],
-    /// Remote answers waiting for their tag to be durable (released after every log batch) or for room in a full
-    /// ring (the retrier, woken by `release_held` itself). At most `MAX_JOBS`: each keeps its job until it is out.
-    held: Vec<Held>,
     readers: [Option<Waker>; READERS],
     flusher: Option<Waker>,
-    /// Something a parked command may wait for came free (a job, a scan slot) or an answer found a full ring: the
-    /// retrier task runs `retry_q`, the log's stalled requests and the held answers again.
-    retry: bool,
-    retrier: Option<Waker>,
     /// What writes may add before `admit` must look again (module docs, "Freezing"): active-store bytes and log
     /// sectors. Zeroed whenever the limits change (a freeze, a FLUSHALL, a test hook).
     fast_mem: usize,
     fast_sectors: u64,
     stop: bool,
     stats: LsmStats,
+    /// The jobs' counters when this engine was installed (`stats` counts from there).
+    jobs_base: jobs::JobStats,
 }
 
 impl LsmCore {
@@ -650,6 +470,13 @@ impl LsmCore {
     /// Whether flushes stall until a compaction catches up (module docs, "Back-pressure"): L0 holds `l0_stop`
     /// tables, or a level below it holds [`STALL_SCORE`] per mille of its target (or must drain).
     fn flush_stalled(&self) -> bool {
+        if self.stall_waived {
+            return false;
+        }
+        #[cfg(test)]
+        if STALL_FORCE[get_cpu_id()].load(Ordering::Relaxed) {
+            return true;
+        }
         let cfg = self.engine.level_config();
         if self.engine.version().level(0).len() >= cfg.l0_stop {
             return true;
@@ -658,10 +485,14 @@ impl LsmCore {
         (1..::lsm::LEVELS - 1).any(|level| sizes.score(cfg, level) >= STALL_SCORE)
     }
 
-    /// The counters, with the block cache's.
-    fn stats(&self) -> LsmStats {
+    /// The counters, with the block cache's and the jobs' (`js`).
+    fn stats(&self, js: &jobs::JobStats) -> LsmStats {
         let c = self.engine.cache().stats();
+        let base = &self.jobs_base;
         LsmStats {
+            waited: js.waited - base.waited,
+            reads: js.reads - base.reads,
+            answer_retries: js.answer_retries - base.answer_retries,
             cache_hits: c.hits,
             cache_misses: c.misses,
             cache_inserts: c.inserts,
@@ -676,45 +507,10 @@ impl LsmCore {
         self.fast_sectors = 0;
     }
 
-    /// Wakes the retrier (a job or a scan slot came free, or an answer must be sent again).
-    fn want_retry(&mut self) {
-        self.retry = true;
-        if let Some(w) = self.retrier.take() {
-            w.wake();
-        }
-    }
-
     fn wake_reader(&mut self) {
         if let Some(w) = self.readers.iter_mut().find_map(Option::take) {
             w.wake();
         }
-    }
-
-    fn alloc(&mut self) -> Option<u16> {
-        let id = self.free.pop()?;
-        let j = &mut self.jobs[usize::from(id)];
-        j.epoch = j.epoch.wrapping_add(1);
-        j.ticket = None;
-        j.done = None;
-        j.known = [0; KEY_WORDS];
-        j.exists = [0; KEY_WORDS];
-        j.target = Target::Local;
-        Some(id)
-    }
-
-    fn release(&mut self, id: u16) {
-        let j = &mut self.jobs[usize::from(id)];
-        if j.state != JobState::Free {
-            j.state = JobState::Free;
-            j.ticket = None;
-            // `free` has room for every job (allocated with `MAX_JOBS`).
-            self.free.push(id);
-            self.want_retry();
-        }
-    }
-
-    fn job(&mut self, p: Pending) -> Option<&mut Job> {
-        self.jobs.get_mut(usize::from(p.id)).filter(|j| j.epoch == p.epoch && j.state != JobState::Free)
     }
 
     /// Whether a flush may start now (test hook: held).
@@ -785,7 +581,8 @@ fn with_core<R>(f: impl FnOnce(&mut LsmCore) -> R) -> Option<R> {
 
 /// This core's counters.
 pub fn stats() -> LsmStats {
-    with_core(|l| l.stats()).unwrap_or_default()
+    let js = jobs::stats();
+    with_core(|l| l.stats(&js)).unwrap_or_default()
 }
 
 /// The prefix of a core's LSM report line ([`print_report`]; `cargo xtask bench --wal on` parses it, `LSM_REPORT` in
@@ -796,7 +593,8 @@ pub const LSM_REPORT: &str = "lsm: core ";
 /// [`LSM_REPORT`] (the quiet-period report, `kv::report_storage`). Nothing without an engine.
 #[cold]
 pub fn print_report() {
-    let Some(s) = with_core(|l| l.stats()) else { return };
+    let js = jobs::stats();
+    let Some(s) = with_core(|l| l.stats(&js)) else { return };
     s_println!(
         "{LSM_REPORT}{}: reads={} blocks_read={} read_ns={} read_max_ns={} scans={} waited={} cache_hits={} \
          cache_misses={} cache_inserts={} cache_evictions={} freezes={} flushes={} flushed_entries={} flush_ns={} \
@@ -853,6 +651,12 @@ pub(crate) static COMPACT_FAIL: [AtomicBool; MAX_CPUS] = [const { AtomicBool::ne
 /// while `READ_PAUSE` is set (its block asked for), saying so in `READ_PAUSED`.
 #[cfg(test)]
 pub(crate) static COMPACT_NOSPACE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Test hooks: every compaction run stops for want of room (`Stop::NoRoom`) while `COMPACT_NOROOM` is set; flushes
+/// stall (as at `l0_stop`) while `STALL_FORCE` is set, unless the stall is waived.
+#[cfg(test)]
+pub(crate) static COMPACT_NOROOM: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+#[cfg(test)]
+pub(crate) static STALL_FORCE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 #[cfg(test)]
 pub(crate) static COMPACT_FAULT: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(FAULT_NONE) }; MAX_CPUS];
 #[cfg(test)]
@@ -1064,313 +868,41 @@ pub(crate) fn after_flush_all() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Deferred commands
+// Deferred commands (the jobs themselves are `jobs`')
 
-/// Whether no command is deferred: every command may run at once (one load on the hot path).
-#[inline]
-pub(crate) fn idle() -> bool {
-    with_core(|l| l.seq.is_idle()).unwrap_or(true)
-}
-
-/// Whether a command on `keys` must wait for an earlier deferred one.
-pub(crate) fn conflicts(keys: &SeqKeys) -> bool {
-    with_core(|l| l.seq.conflicts(keys.keys())).unwrap_or(false)
-}
-
-/// Whether a job can be reserved now (a caller that must not find `execute` busy after it placed arguments).
-pub(crate) fn job_free() -> bool {
-    with_core(|l| !l.free.is_empty()).unwrap_or(true)
-}
-
-/// Reserves a job for a command deferred for `need` (its keys `keys`): `None` if no job (or sequencer slot) is free
-/// (back-pressure: retry later). A `Read` holds its keys from here; a `Wait` is queued behind the earlier command.
-pub(crate) fn reserve(keys: &SeqKeys, need: Need) -> Option<Pending> {
+/// Job `id` (`jobs`) needs a table read or holds a scan: to a reader.
+pub(crate) fn to_reader(id: u16) {
     with_core(|l| {
-        let id = l.alloc()?;
-        let state = match need {
-            Need::Wait => match l.seq.admit(keys.keys(), id) {
-                Ok(Admit::Wait(t)) => {
-                    l.jobs[usize::from(id)].ticket = Some(t);
-                    l.stats.waited += 1;
-                    JobState::Waiting
-                }
-                // Nothing holds its keys any more (cannot happen within one step) or no slot: retry it later.
-                Ok(Admit::Run) | Err(_) => {
-                    l.free.push(id);
-                    return None;
-                }
-            },
-            Need::Read => match l.seq.hold(keys.keys(), id) {
-                Ok(t) => {
-                    l.jobs[usize::from(id)].ticket = Some(t);
-                    l.stats.reads += 1;
-                    JobState::Reading
-                }
-                Err(_) => {
-                    l.free.push(id);
-                    return None;
-                }
-            },
-            Need::Scan(scan) => match l.scans.iter_mut().find(|s| s.is_none()) {
-                Some(slot) => {
-                    *slot = Some((id, scan));
-                    JobState::Scanning
-                }
-                None => {
-                    l.free.push(id);
-                    return None;
-                }
-            },
-        };
-        let j = &mut l.jobs[usize::from(id)];
-        j.state = state;
-        Some(Pending { id, epoch: j.epoch })
-    })
-    .flatten()
-}
-
-/// Gives a reserved job its request (`msg`: the arguments it lends stay valid until the job is answered) and who
-/// gets the answer; a read or a scan goes to a reader now.
-pub(crate) fn submit(p: Pending, msg: Message, target: Target) {
-    with_core(|l| {
-        let Some(j) = l.job(p) else { return };
-        j.msg = msg;
-        j.target = target;
-        if matches!(j.state, JobState::Reading | JobState::Scanning) {
-            l.read_q.push(p.id);
-            l.wake_reader();
-        }
+        l.read_q.push(id);
+        l.wake_reader();
     });
 }
 
-/// Gives back a reserved job that was never submitted (its command did not happen).
-pub(crate) fn cancel(p: Pending) {
-    with_core(|l| {
-        let Some(j) = l.job(p) else { return };
-        if let Some(t) = j.ticket.take() {
-            l.seq.cancel(t);
-        }
-        for s in l.scans.iter_mut() {
-            if s.as_ref().is_some_and(|(id, _)| *id == p.id) {
-                *s = None;
-            }
-        }
-        // A dropped scan may have held the last reference to removed tables.
-        l.reclaim();
-        // `release` wakes the retrier (a job and maybe a scan slot came free).
-        l.release(p.id);
-    });
-}
-
-/// Queues a command that found no room after its arguments were placed (a fan-out's local part): it runs again
-/// when room frees, like the log's stalled requests (`retry_q`: woken by a log batch, a flush, or a job or scan slot
-/// coming free). Its keys `keys` are held in the sequencer from now on, so a later command on them (from the same
-/// connection or any other) waits for it. `None` if no job or sequencer slot is free (the caller checked
-/// [`job_free`]; every sequencer slot belongs to a job).
-pub(crate) fn submit_retry(keys: &SeqKeys, msg: Message, target: Target) -> Option<Pending> {
-    with_core(|l| {
-        let id = l.alloc()?;
-        let Ok(t) = l.seq.hold(keys.keys(), id) else {
-            l.free.push(id);
-            return None;
-        };
-        let j = &mut l.jobs[usize::from(id)];
-        j.ticket = Some(t);
-        j.state = JobState::Ready;
-        j.msg = msg;
-        j.target = target;
-        let p = Pending { id, epoch: j.epoch };
-        l.retry_q.push(id);
-        Some(p)
-    })
-    .flatten()
-}
-
-/// A local job's answer once it is done (its outcome and log tag); the job is freed.
-pub(crate) fn take(p: Pending) -> Option<(Outcome, u64)> {
-    with_core(|l| {
-        let j = l.job(p)?;
-        if j.state != JobState::Done {
-            return None;
-        }
-        let done = j.done.take();
-        l.release(p.id);
-        done
-    })
-    .flatten()
-}
-
-/// The request of job `id` (for running it).
-pub(crate) fn job_msg(id: u16) -> Option<Message> {
-    with_core(|l| l.jobs.get(usize::from(id)).filter(|j| j.state != JobState::Free).map(|j| j.msg)).flatten()
-}
-
-/// Job `id` ran to its outcome: its keys are released and its answer goes out (local: kept for [`take`]; remote:
-/// once its tag is durable).
-pub(crate) fn complete(id: u16, outcome: Outcome) {
-    let lsn = wal::tag();
-    let remote = with_core(|l| {
-        let j = l.jobs.get_mut(usize::from(id))?;
-        if let Some(t) = j.ticket.take() {
-            l.seq.finish(t);
-        }
-        let j = &mut l.jobs[usize::from(id)];
-        match j.target {
-            Target::Local => {
-                j.done = Some((outcome, lsn));
-                j.state = JobState::Done;
-                None
-            }
-            Target::Remote { src, tag } => {
-                // The job stays taken until its answer is out (`release_held`), so `held` never holds more than
-                // `MAX_JOBS` answers: it was allocated with that room and never grows.
-                j.state = JobState::Done;
-                debug_assert!(l.held.len() < MAX_JOBS, "kv: more held answers than jobs");
-                l.held.push(Held { id, lsn, src, tag, outcome });
-                Some(())
-            }
-        }
-    })
-    .flatten();
-    if remote.is_some() {
-        release_held();
-    }
-}
-
-/// Job `id` must run again later (back-pressure): to the retry queue.
-pub(crate) fn retry(id: u16) {
-    with_core(|l| {
-        if let Some(j) = l.jobs.get_mut(usize::from(id)) {
-            j.state = JobState::Ready;
-            l.retry_q.push(id);
-        }
-    });
-}
-
-/// Job `id` (holding its keys) needs a table read: to a reader.
-pub(crate) fn to_read(id: u16) {
-    with_core(|l| {
-        if let Some(j) = l.jobs.get_mut(usize::from(id)) {
-            j.state = JobState::Reading;
-            l.read_q.push(id);
-            l.wake_reader();
-        }
-    });
-}
-
-/// Job `id` began its scan: its barrier is over (its keys released), the scan goes to a reader. `false` if no scan
-/// slot is free (the scan is dropped: run the job again later).
-pub(crate) fn to_scan(id: u16, scan: Scan) -> bool {
+/// Keeps job `id`'s begun scan in a scan slot: `false` if none is free (the scan is dropped: it may have held the
+/// last reference to removed tables).
+pub(crate) fn put_scan(id: u16, scan: Scan) -> bool {
     with_core(|l| {
         let Some(slot) = l.scans.iter_mut().find(|s| s.is_none()) else {
-            // The scan goes: it may have held the last reference to removed tables.
             drop(scan);
             l.reclaim();
             return false;
         };
         *slot = Some((id, scan));
-        let j = &mut l.jobs[usize::from(id)];
-        if let Some(t) = j.ticket.take() {
-            l.seq.finish(t);
-        }
-        j.state = JobState::Scanning;
-        l.read_q.push(id);
-        l.wake_reader();
         true
     })
     .unwrap_or(false)
 }
 
-/// Records table states of a multi-key job (position `i` exists or not).
-fn note_known(id: u16, i: usize, exists: bool) {
+/// Job `id` was withdrawn: its scan, if it has one, goes (and the pages only it held come free).
+pub(crate) fn drop_scan(id: u16) {
     with_core(|l| {
-        if let Some(j) = l.jobs.get_mut(usize::from(id))
-            && i / 64 < KEY_WORDS
-        {
-            j.known[i / 64] |= 1 << (i % 64);
-            if exists {
-                j.exists[i / 64] |= 1 << (i % 64);
+        for s in l.scans.iter_mut() {
+            if s.as_ref().is_some_and(|(j, _)| *j == id) {
+                *s = None;
             }
         }
+        l.reclaim();
     });
-}
-
-fn bits(id: u16) -> Bits {
-    with_core(|l| l.jobs.get(usize::from(id)).map(|j| Bits { known: j.known, exists: j.exists }))
-        .flatten()
-        .unwrap_or(Bits { known: [0; KEY_WORDS], exists: [0; KEY_WORDS] })
-}
-
-/// Runs the commands the sequencer released (their earlier commands finished), in order.
-pub(crate) fn drain_ready() {
-    loop {
-        let next = with_core(|l| {
-            let (t, id) = l.seq.next_ready()?;
-            let j = &mut l.jobs[usize::from(id)];
-            j.ticket = Some(t);
-            j.state = JobState::Ready;
-            Some(id)
-        })
-        .flatten();
-        let Some(id) = next else { return };
-        match super::run_job(id, &NoTables) {
-            super::JobRun::Busy => retry(id),
-            super::JobRun::Read => to_read(id),
-            super::JobRun::Done => {}
-        }
-    }
-}
-
-/// Room may have been freed (a log batch completed, a flush ended): parked jobs run again in order, until one
-/// finds no room again; then the released ones.
-pub(crate) fn kick() {
-    while let Some(id) = with_core(|l| l.retry_q.pop()).flatten() {
-        match super::run_job(id, &NoTables) {
-            super::JobRun::Busy => {
-                with_core(|l| l.retry_q.push_front(id));
-                break;
-            }
-            super::JobRun::Read => to_read(id),
-            super::JobRun::Done => {}
-        }
-    }
-    drain_ready();
-}
-
-/// Answers the remote jobs whose tags are durable now (all of them, as errors, if the log failed).
-pub(crate) fn release_held() {
-    let (durable, failed) = (wal::durable(), wal::failed());
-    with_core(|l| {
-        let mut i = 0;
-        while i < l.held.len() {
-            let h = l.held[i];
-            if h.lsn > durable && !failed {
-                i += 1;
-                continue;
-            }
-            let outcome = if h.lsn <= durable { h.outcome } else { super::wal::without_loan(h.outcome, Fail::WalIo) };
-            if reactor::answer(h.src, h.tag, reply_message(outcome)).is_err() {
-                // The ring is full: kept (a loan already given back, as its error) for the retrier's next pass.
-                l.held[i].outcome = outcome;
-                l.held[i].lsn = 0;
-                l.stats.answer_retries += 1;
-                l.want_retry();
-                i += 1;
-                continue;
-            }
-            l.held.remove(i);
-            l.release(h.id);
-        }
-    });
-}
-
-/// After a log batch completed (the committer): held answers, parked jobs.
-pub(crate) fn after_batch() {
-    if here().is_none() {
-        return;
-    }
-    release_held();
-    kick();
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1757,42 +1289,6 @@ enum Work {
 }
 
 /// The flusher task of one core (module docs, "Flushing").
-/// The retrier task of one core: runs again what waits for a resource other than log room or a flush (module docs,
-/// "Back-pressure"): `retry_q`, the log's stalled requests (a remote request refused for want of a job) and the held
-/// answers (a full ring), whenever `want_retry` flagged that a job or a scan slot came free or a ring was full.
-async fn retrier(cell: &'static LsmCell) {
-    loop {
-        let go = poll_fn(|cx| {
-            let r = cell.with(|l| {
-                if l.stop {
-                    Some(false)
-                } else if core::mem::take(&mut l.retry) {
-                    Some(true)
-                } else {
-                    l.retrier = Some(cx.waker().clone());
-                    None
-                }
-            });
-            match r {
-                None => Poll::Ready(false),
-                Some(Some(go)) => Poll::Ready(go),
-                Some(None) => Poll::Pending,
-            }
-        })
-        .await;
-        if !go {
-            break;
-        }
-        release_held();
-        wal::run_stalled_here();
-        kick();
-        // A round that freed jobs (or met a full ring again) flagged another: the rest of this pass runs first
-        // (the ring's reader among it).
-        yield_once().await;
-    }
-    cell.tasks.set(cell.tasks.get() - 1);
-}
-
 async fn flusher(cell: &'static LsmCell) {
     let mut pages = Pages::new(IO_PAGES);
     loop {
@@ -1833,7 +1329,7 @@ async fn flusher(cell: &'static LsmCell) {
             Work::Flush => flush_one(cell, &mut pages).await,
         }
         wal::run_stalled_here();
-        kick();
+        jobs::kick();
     }
     cell.tasks.set(cell.tasks.get() - 1);
 }
@@ -1868,6 +1364,7 @@ async fn drop_tables(cell: &LsmCell, pages: &mut Pages) {
                     l.drop_tables = false;
                     l.disk_full = false;
                     l.flush_blocked = None;
+                    l.stall_waived = false;
                     l.changed();
                 });
                 return;
@@ -1902,6 +1399,7 @@ async fn drop_tables(cell: &LsmCell, pages: &mut Pages) {
         l.drop_tables = false;
         l.disk_full = false;
         l.flush_blocked = None;
+        l.stall_waived = false;
         l.stats.removals += 1;
         l.reclaim();
         l.changed();
@@ -2065,6 +1563,8 @@ async fn flush_one(cell: &LsmCell, pages: &mut Pages) {
         l.end_full_if_room();
         l.full_if_low();
         l.flush_blocked = None;
+        // The waiver covered this flush only (`stall_waived`).
+        l.stall_waived = false;
         l.compact_want = true;
         l.changed();
     });
@@ -2225,7 +1725,9 @@ async fn compact_one(cell: &LsmCell, buf: &mut ReadBuf, pages: &mut Pages) {
         let hooked = false;
         // While full a cleanup goes first: picks rewrite tables without dropping what the deletes free in the bottom
         // level, and in a nearly full area their outputs fragment (`lsm` compaction docs, "Cleanup").
-        let first = !hooked && (core::mem::take(&mut l.compact_cleanup) || l.disk_full);
+        // The retry of a pick that ran out of room (`compact_cleanup`): a second refusal waives the flush stall.
+        let retried = !hooked && core::mem::take(&mut l.compact_cleanup);
+        let first = retried || (!hooked && l.disk_full);
         let r = match first.then(|| begin_cleanup(l)) {
             Some(Ok(Some(c))) => Ok(Some(c)),
             _ if hooked => Err(CompactError::NoSpace { needed: 0, free: 0 }),
@@ -2257,9 +1759,9 @@ async fn compact_one(cell: &LsmCell, buf: &mut ReadBuf, pages: &mut Pages) {
             }
             Err(_) => l.compact_stuck = Some((l.changes, false)),
         }
-        (r, force, l.generation, freeze_deletes)
+        (r, force, l.generation, freeze_deletes, retried)
     });
-    let Some((r, force, generation, freeze_deletes)) = begun else { return };
+    let Some((r, force, generation, freeze_deletes, retried)) = begun else { return };
     if freeze_deletes && freeze(cell) {
         info!(
             "kv: CPU {}: the table area is full: the active store froze so its deletes reach the tables",
@@ -2343,10 +1845,19 @@ async fn compact_one(cell: &LsmCell, buf: &mut ReadBuf, pages: &mut Pages) {
                 Stop::NoRoom(why) => {
                     cell.with(|l| {
                         l.stats.compactions_refused += 1;
-                        if cleanup.is_none() && (force || flush_waits_now(l)) {
+                        let needed = force || flush_waits_now(l);
+                        if cleanup.is_none() && needed && !retried && deletes_worth(l, 0) {
                             l.compact_cleanup = true;
                             l.compact_want = true;
                         } else {
+                            // No cleanup can make the room (none worth one, or it was just tried): a flush stalled
+                            // behind this compaction goes ahead (its deletes may be what a cleanup needs), and the
+                            // compactor waits for a change instead of retrying the same pick.
+                            if needed && l.flush_blocked.is_none() && l.ncps > 0 && l.flush_stalled() {
+                                l.stall_waived = true;
+                                l.stats.stall_waivers += 1;
+                                l.wake_flusher();
+                            }
                             stuck(l, format_args!("{why}"));
                         }
                     });
@@ -2371,6 +1882,9 @@ async fn compact_one(cell: &LsmCell, buf: &mut ReadBuf, pages: &mut Pages) {
                     why
                 }
             };
+            // Tables removed while it ran (a FLUSHALL) that only its inputs held come free now: nothing else may
+            // reclaim them (no read runs), and the core would stay full over pages no table uses.
+            cell.with(LsmCore::reclaim);
             info!("kv: CPU {}: compaction of L{level} into L{out_level} abandoned ({why})", get_cpu_id());
             return;
         }
@@ -2409,6 +1923,7 @@ fn committed(cell: &LsmCell, done: &::lsm::CompactDone, took: u64, step: bool) {
         // compactions move data down a level each, so they end with nothing left to compact).
         l.compact_want = true;
         l.compact_stuck = None;
+        l.stall_waived = false;
         l.end_full_if_room();
         l.full_if_low();
         l.changed();
@@ -2569,6 +2084,10 @@ async fn run_compaction(
         match step {
             Ok(CompactStep::Read { lba, blocks }) => {
                 #[cfg(test)]
+                if COMPACT_NOROOM[get_cpu_id()].load(Ordering::Relaxed) {
+                    break Err(Stop::of(CompactError::NoSpace { needed: 1, free: 0 }));
+                }
+                #[cfg(test)]
                 match COMPACT_FAULT[get_cpu_id()].swap(FAULT_NONE, Ordering::Relaxed) {
                     FAULT_READ => break Err(Stop::Broken("a compaction's table read failed (test hook)".into())),
                     FAULT_NOSPACE => break Err(Stop::of(CompactError::NoSpace { needed: 1, free: 0 })),
@@ -2652,7 +2171,7 @@ async fn reader(cell: &'static LsmCell, slot: usize) {
                     return None;
                 }
                 if let Some(id) = l.read_q.pop() {
-                    return Some(Some((id, l.jobs[usize::from(id)].state)));
+                    return Some(Some(id));
                 }
                 l.readers[slot] = Some(cx.waker().clone());
                 None
@@ -2664,8 +2183,8 @@ async fn reader(cell: &'static LsmCell, slot: usize) {
             }
         })
         .await;
-        let Some((id, state)) = next else { break };
-        match state {
+        let Some(id) = next else { break };
+        match jobs::state(id) {
             JobState::Scanning => scan_job(cell, id, &mut buf).await,
             JobState::Reading => read_job(cell, id, &mut buf).await,
             _ => {}
@@ -2674,7 +2193,7 @@ async fn reader(cell: &'static LsmCell, slot: usize) {
         // pages back now (a change a refused flush or compaction waits for).
         cell.with(LsmCore::reclaim);
         buf.trim();
-        drain_ready();
+        jobs::drain_ready();
     }
     cell.tasks.set(cell.tasks.get() - 1);
 }
@@ -2767,16 +2286,16 @@ async fn table_state<R>(
 
 /// Reads what job `id` needs from the tables and runs it again.
 async fn read_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
-    let Some(msg) = job_msg(id) else { return };
+    let Some(msg) = jobs::job_msg(id) else { return };
     match super::request_keys(&msg) {
         super::ReqKeys::One { key } => {
             let key = key.as_slice();
             let r = table_state(cell, key, buf, |state| super::run_job(id, &state)).await;
             match r {
-                Ok(super::JobRun::Busy) => retry(id),
-                Ok(super::JobRun::Read) => to_read(id),
+                Ok(super::JobRun::Busy) => jobs::retry(id),
+                Ok(super::JobRun::Read) => jobs::to_read(id),
                 Ok(super::JobRun::Done) => {}
-                Err(()) => complete(id, Outcome::Err(Fail::TableIo)),
+                Err(()) => jobs::complete(id, Outcome::Err(Fail::TableIo)),
             }
         }
         super::ReqKeys::Many { keys, n, cores } => {
@@ -2785,7 +2304,7 @@ async fn read_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
             let me = get_cpu_id();
             loop {
                 // Every key of this core that no memtable has and whose state is not known yet.
-                let known = bits(id);
+                let known = jobs::bits(id);
                 for (i, k) in keys.iter().enumerate() {
                     if shard::owner(k.hash, cores) != me || known.state(i).is_some() {
                         continue;
@@ -2797,16 +2316,16 @@ async fn read_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
                         continue;
                     }
                     match table_state(cell, key, buf, |s| matches!(s, TableState::Value(_))).await {
-                        Ok(exists) => note_known(id, i, exists),
+                        Ok(exists) => jobs::note_known(id, i, exists),
                         Err(()) => {
-                            complete(id, Outcome::Err(Fail::TableIo));
+                            jobs::complete(id, Outcome::Err(Fail::TableIo));
                             return;
                         }
                     }
                 }
-                match super::run_job(id, &bits(id)) {
+                match super::run_job(id, &jobs::bits(id)) {
                     super::JobRun::Busy => {
-                        retry(id);
+                        jobs::retry(id);
                         return;
                     }
                     super::JobRun::Read => continue,
@@ -2814,7 +2333,7 @@ async fn read_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
                 }
             }
         }
-        super::ReqKeys::None => complete(id, Outcome::Err(Fail::Internal)),
+        super::ReqKeys::None => jobs::complete(id, Outcome::Err(Fail::Internal)),
     }
 }
 
@@ -2827,18 +2346,15 @@ fn memtables_miss(m: &Memtables, hash: u64, key: &[u8]) -> bool {
 /// Steps job `id`'s scan through the tables and answers it.
 async fn scan_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
     let Some(mut scan) = cell
-        .with(|l| {
-            let scan = l.scans.iter_mut().find(|s| s.as_ref().is_some_and(|(j, _)| *j == id)).and_then(Option::take);
-            // A scan slot came free: a scan refused for want of one may begin.
-            l.want_retry();
-            scan
-        })
+        .with(|l| l.scans.iter_mut().find(|s| s.as_ref().is_some_and(|(j, _)| *j == id)).and_then(Option::take))
         .flatten()
         .map(|(_, s)| s)
     else {
-        complete(id, Outcome::Err(Fail::Internal));
+        jobs::complete(id, Outcome::Err(Fail::Internal));
         return;
     };
+    // A scan slot came free: a scan refused for want of one may begin.
+    jobs::want_retry();
     let hasher = super::hasher();
     let outcome = loop {
         match scan.step(|k| hasher.hash(k), SCAN_STEP) {
@@ -2857,7 +2373,7 @@ async fn scan_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
             Ok(ScanStep::Yield) => yield_once().await,
             Ok(ScanStep::Done) => {
                 let result = scan.finish();
-                let keys = job_msg(id).is_some_and(|m| super::op_from_flags(m.flags) == Some(super::Op::Keys));
+                let keys = jobs::job_msg(id).is_some_and(|m| super::op_from_flags(m.flags) == Some(super::Op::Keys));
                 break if keys {
                     super::keys_outcome(result.count, result.keys())
                 } else {
@@ -2867,7 +2383,7 @@ async fn scan_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
             Err(_) => break Outcome::Err(Fail::TableIo),
         }
     };
-    complete(id, outcome);
+    jobs::complete(id, outcome);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2978,12 +2494,6 @@ pub(crate) fn install(mut engine: Engine, sb: Superblock) -> Result<(), &'static
         }
     }
     let log_bytes = sb.wal_sectors() * u64::from(wal::SECTOR_BYTES);
-    let mut free = Vec::new();
-    free.try_reserve_exact(MAX_JOBS).map_err(|_| "kv: no memory for jobs")?;
-    free.extend((0..MAX_JOBS as u16).rev());
-    let mut held = Vec::new();
-    held.try_reserve_exact(MAX_JOBS).map_err(|_| "kv: no memory for jobs")?;
-    let seq = Sequencer::new(MAX_JOBS).ok_or("kv: no memory for the sequencer")?;
     let active_seq = wal::freeze_point().map_or(0, |(p, _)| p.seq);
     cell.set(Some(LsmCore {
         engine,
@@ -3003,25 +2513,20 @@ pub(crate) fn install(mut engine: Engine, sb: Superblock) -> Result<(), &'static
         compact_want: true,
         compact_force: false,
         compact_cleanup: false,
+        stall_waived: false,
         cleaned: 0,
         cleanup_resume: None,
         compactor: None,
         broken: false,
-        seq,
-        jobs: (0..MAX_JOBS).map(|_| Job::new()).collect(),
-        free,
-        read_q: Ring::new(),
-        retry_q: Ring::new(),
+        read_q: Ring::new(jobs::total()),
         scans: [const { None }; SCANS],
-        held,
         readers: [const { None }; READERS],
         flusher: None,
-        retry: false,
-        retrier: None,
         fast_mem: 0,
         fast_sectors: 0,
         stop: false,
         stats: LsmStats::default(),
+        jobs_base: jobs::stats(),
     }));
     // Boxed once each: their state (I/O futures included) is larger than a task slot.
     cell.tasks.set(1);
@@ -3035,11 +2540,6 @@ pub(crate) fn install(mut engine: Engine, sb: Superblock) -> Result<(), &'static
             cell.tasks.set(cell.tasks.get() - 1);
             return Err("kv: could not spawn a reader");
         }
-    }
-    cell.tasks.set(cell.tasks.get() + 1);
-    if reactor::spawn(Box::pin(retrier(cell))).is_err() {
-        cell.tasks.set(cell.tasks.get() - 1);
-        return Err("kv: could not spawn the retrier");
     }
     cell.tasks.set(cell.tasks.get() + 1);
     if reactor::spawn(Box::pin(compactor(cell))).is_err() {
@@ -3065,9 +2565,6 @@ pub(crate) fn stop_here() {
         l.stop = true;
         l.wake_flusher();
         for w in l.readers.iter_mut().filter_map(Option::take) {
-            w.wake();
-        }
-        if let Some(w) = l.retrier.take() {
             w.wake();
         }
         l.wake_compactor();
@@ -3179,15 +2676,16 @@ pub(crate) struct LsmInfo {
 #[cfg(test)]
 pub(crate) fn inspect() -> Option<LsmInfo> {
     let frozen = super::with_store(|m| m.frozen().len()).unwrap_or(0);
+    let j = jobs::inspect();
     with_core(|l| LsmInfo {
         tables: l.engine.version().tables().len(),
         frozen,
-        jobs: MAX_JOBS - l.free.len(),
-        held: l.held.len(),
+        jobs: j.jobs,
+        held: j.answers,
         disk_full: l.disk_full,
         drop_tables: l.drop_tables,
         broken: l.broken,
-        stats: l.stats(),
+        stats: l.stats(&j.stats),
         checkpoint: l.engine.checkpoint(),
         generation: l.engine.manifest().commits().0,
         flushing: l.engine.is_busy(),

@@ -42,13 +42,21 @@
 //! core waits for a credit or ring room), so commands on one key run in order; local keys run at parse time, and no
 //! other core touches them.
 //!
+//! # Commands over several cores
+//!
+//! A multi-key EXISTS, DBSIZE and KEYS send their parts to every core at once (`Fan`). A multi-key DEL and FLUSHALL
+//! *walk* their cores instead (ADR 0012): one part at a time, in ascending core order (this core's in its place),
+//! each part holding its keys on its owner (`super::jobs`) until every part is applied and durable, then a one-way
+//! release to each owner. Single-key commands thus see such a write whole or not at all; a multi-key read may
+//! straddle it, and a crash may keep the parts of any subset of its cores.
+//!
 //! # Durability
 //!
 //! With the write-ahead log on (`super::wal`), a reply run on this core waits in its slot until what it may have seen
 //! is durable: each slot keeps the tag `wal::tag` gave when it ran, and `retire` writes a reply only once
 //! `wal::durable` reaches it (one comparison per reply; a tag of 0, the log off or nothing written yet, never waits).
 //! The connection keeps being polled meanwhile (it has requests queued). A remote reply arrives only once its owner
-//! made it durable. A local write that finds no room in the log's batch (`kv::Busy`) is left in the socket and parsed
+//! made it durable (a walk's part excepted: its walk waits for that itself, `KV_SYNC`). A local write that finds no room in the log's batch (`kv::Busy`) is left in the socket and parsed
 //! again on a later pass, as a request that finds the arena full; a linearized one stays in its buffer.
 //!
 //! # Ending a connection
@@ -56,7 +64,8 @@
 //! QUIT and a protocol error (`-ERR Protocol error: ...`) end parsing; the socket is closed once that reply is
 //! queued. A peer that half-closes is answered, then closed. A connection that dies (reset, timeout) sends nothing
 //! more, but its requests already sent finish before the connection's state (arena, blocks) is reused: their owners
-//! may still read what they lend. Then the socket listens again, in the same pass as the drain that retired the last
+//! may still read what they lend; a walk sends no more parts, but waits for its syncs and sends every release
+//! (retried while the ring is full) before its state is reset. Then the socket listens again, in the same pass as the drain that retired the last
 //! request (a closed socket has no smoltcp deadline: a later pass may come only with the next frame, after the core
 //! slept). An owner that never answers keeps the socket out of service for good (counted, and logged after [`STALL`]),
 //! and keeps its core awake: every pass of a draining connection counts as work, so the core polls (ADR 0009's idle
@@ -91,8 +100,9 @@ use smoltcp::{
 };
 
 use super::{
-    Args, Fail, INLINE_KEY, KeyArg, KeyRef, Lent, Op, Outcome, RELEASE_BATCH, Ran, bare_message, execute, key_message,
-    keys_message, lsm, release_local,
+    Args, Fail, INLINE_KEY, KeyArg, KeyRef, Lent, Op, Outcome, RELEASE_BATCH, Ran, bare_message, execute,
+    jobs::{self, HOLD_FLAG, Hold},
+    key_message, keys_message, release_local, run_request,
 };
 use crate::{
     cpu::{cpu_count, get_cpu_id, smp::call::MAX_CPUS},
@@ -131,6 +141,15 @@ pub const LIMITS: Limits = Limits { max_bulk_len: MAX_VALUE, max_frame: MAX_FRAM
 /// Requests in flight per destination core, at most: the reactor's `PENDING` table minus this reserve, shared by the
 /// other cores.
 const CREDIT_RESERVE: usize = 8;
+/// `KV_SYNC`s in flight from this core at most, apart from the credits (taken from [`CREDIT_RESERVE`]'s entries):
+/// requests on a held key wait at its owner with their credits until the walk's release, and the walk's syncs must
+/// still go out. A sync never waits on a hold, so these always come back.
+const SYNC_CREDITS: u16 = 4;
+const _: () = assert!(SYNC_CREDITS as usize <= CREDIT_RESERVE, "syncs take entries of the reserve");
+/// A walk's part refused for want of a hold (`Fail::Busy`) is tried again after this long, doubled on each refusal up
+/// to `BUSY_MAX_NS` (ns).
+const BUSY_MIN_NS: u64 = 20_000;
+const BUSY_MAX_NS: u64 = 1_000_000;
 /// A linearization buffer larger than this is freed once its request is answered.
 const LIN_KEEP: usize = SOCKET_BUFFER;
 /// A connection with replies queued that the peer does not take for this long is reset (a vanished peer can leave the
@@ -227,6 +246,9 @@ pub(crate) struct Shared {
     /// Requests in flight per destination core.
     credits: Box<[u16]>,
     credit_max: u16,
+    /// `KV_SYNC`s in flight (to any core) and their bound ([`SYNC_CREDITS`]; tests lower it).
+    syncs: u16,
+    sync_max: u16,
     /// Loans (core, raw) waiting to go back to their owners (`KV_RELEASE`, batched). Never grows past its initial
     /// capacity: a reply whose loan finds it full is not retired until a flush makes room.
     releases: Vec<(usize, usize)>,
@@ -248,6 +270,8 @@ impl Shared {
             argv: vec![Arg::default(); MAX_ARGS].into_boxed_slice(),
             credits: vec![0; cores].into_boxed_slice(),
             credit_max: per_core.clamp(1, u16::MAX as usize) as u16,
+            syncs: 0,
+            sync_max: SYNC_CREDITS,
             releases: Vec::with_capacity(KV_SOCKETS * DEPTH),
             next_id: 0,
             moved: false,
@@ -274,6 +298,27 @@ impl Shared {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Takes a credit for a walk's request to `dst`: a `KV_SYNC` from the syncs' own ([`SYNC_CREDITS`]), anything else
+    /// as [`take_credit`](Self::take_credit).
+    fn take_part_credit(&mut self, mine: &mut [u16], dst: usize, sync: bool) -> bool {
+        if !sync {
+            return self.take_credit(mine, dst);
+        }
+        if self.syncs >= self.sync_max {
+            return false;
+        }
+        self.syncs += 1;
+        true
+    }
+
+    fn return_part_credit(&mut self, mine: &mut [u16], dst: usize, sync: bool) {
+        if sync {
+            self.syncs = self.syncs.saturating_sub(1);
+        } else {
+            self.return_credit(mine, dst);
         }
     }
 
@@ -341,10 +386,25 @@ impl Shared {
 }
 
 /// Test hooks: the per-core credit limit and the credits in use.
+/// Test hook: a walk of core `r` neither runs nor sends a part to a core at or above `WALK_GATE[r]` (its parts
+/// already applied stay held) until the gate is raised (`usize::MAX`: no gate).
+#[cfg(test)]
+pub(crate) static WALK_GATE: [core::sync::atomic::AtomicUsize; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(usize::MAX) }; MAX_CPUS];
+
+/// Test hook: the next this many `KV_UNHOLD`s act as if the ring were full (the walk sends them again later).
+#[cfg(test)]
+pub(crate) static UNHOLD_FAIL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(test)]
 impl Shared {
     pub(crate) fn credit_max(&self) -> u16 {
         self.credit_max
+    }
+
+    /// Syncs in flight allowed from now on (0: none goes out).
+    pub(crate) fn set_sync_max(&mut self, max: u16) {
+        self.sync_max = max;
     }
 
     pub(crate) fn set_credit_max(&mut self, max: u16) {
@@ -402,7 +462,7 @@ enum SlotState {
     /// The connection's fan-out (`Fan`) answers it.
     Fan,
     /// Deferred on this core (`lsm`: a table read, a scan, an earlier command on its key): the job answers it.
-    Job(lsm::Pending),
+    Job(jobs::Pending),
 }
 
 /// One request in flight on a connection.
@@ -490,8 +550,8 @@ impl Slot {
                 self.reply = Reply::Bulk { ptr, len, loan: Some((core, raw)) };
                 self.state = SlotState::Ready;
             }
-            // Only a fan-out collects KEYS's parts (`Fan::take`).
-            Outcome::Keys { .. } => self.error(b"ERR internal error"),
+            // Only a fan-out collects KEYS's parts and a walk the holds (`Fan::take`).
+            Outcome::Keys { .. } | Outcome::Held { .. } => self.error(b"ERR internal error"),
         }
     }
 
@@ -677,14 +737,16 @@ enum Part {
         msg: Message,
         req: Request,
     },
-    /// This core's part, deferred (`lsm`).
-    Local(lsm::Pending),
+    /// This core's part, deferred (`jobs`).
+    Local(jobs::Pending),
+    /// A walk's part on this core, not run yet: it runs in its turn (again while it finds no hold free).
+    Here(Message),
 }
 
 /// A fan-out's local part as it ran.
 enum LocalPart {
     Done(Outcome),
-    Job(lsm::Pending),
+    Job(jobs::Pending),
 }
 
 /// A KEYS part: a lent value (`ptr`, `len`) of `core`, its loan `raw`.
@@ -696,8 +758,20 @@ struct KeysPart {
     core: usize,
 }
 
-/// A command run on several cores at once (multi-key DEL/EXISTS, DBSIZE, FLUSHALL, KEYS), at most one per
-/// connection.
+/// A command run on several cores (multi-key EXISTS, DBSIZE and KEYS at once; multi-key DEL and FLUSHALL as a
+/// *walk*), at most one per connection.
+///
+/// A walk (ADR 0012) visits its owner cores one after another in ascending core order, this core in its place: each
+/// part (a request with `jobs::HOLD_FLAG`) is admitted on its owner after the earlier commands on its keys, applied
+/// and logged there, and keeps its keys held; its answer (with the owner's log tag) comes at once and the next part
+/// goes out without waiting for it to be durable. A part refused (an error) holds nothing and ends the walk: the
+/// parts already applied stay, the rest is not sent, and the client gets the error. A part that found no hold free
+/// (`Fail::Busy`) changed nothing and goes again on a later pass. Once every part is answered, one `KV_SYNC` to each
+/// remote owner (all at once, so one shared flush) answers when its part is durable; once those are in and this
+/// core's part is durable (or a log failed), every hold is released (a one-way `KV_UNHOLD` to each owner, sent again
+/// on later passes while the ring is full); only then is the reply ready. So every single-key command sees the write
+/// whole or not at all, and no reader sees a part a crash could take back. A dead connection's walk sends no more
+/// parts but waits for the ones sent and their syncs, and releases every hold taken before its state is reset.
 struct Fan {
     parts: Box<[Part]>,
     /// Parts not answered yet.
@@ -711,6 +785,30 @@ struct Fan {
     /// KEYS: keys counted, and each core's part (kept until the reply is written).
     count: u64,
     keys: Box<[Option<KeysPart>]>,
+    /// A walk (above), and each core's hold not released yet.
+    walk: bool,
+    holds: Box<[Option<Hold>]>,
+    /// A walk's remote parts' log tags on their owners (0: none to wait for), and whether the walk is past its
+    /// parts, waiting for those tags (`KV_SYNC`).
+    lsns: Box<[u64]>,
+    syncing: bool,
+    /// A part was refused for want of a hold (`Fail::Busy`): not tried again before `busy_until` (`time::now`, ns);
+    /// `busy_ns` is the current backoff (0: none).
+    busy_until: u64,
+    busy_ns: u64,
+}
+
+impl Fan {
+    /// A part was refused for want of a hold: back off (doubled each time).
+    fn refused(&mut self) {
+        self.busy_ns = (self.busy_ns * 2).clamp(BUSY_MIN_NS, BUSY_MAX_NS);
+        self.busy_until = crate::time::now().as_nanos() + self.busy_ns;
+    }
+
+    /// Whether a refused part must still wait before it is tried again.
+    fn backing_off(&self) -> bool {
+        self.busy_until != 0 && crate::time::now().as_nanos() < self.busy_until
+    }
 }
 
 impl Fan {
@@ -726,6 +824,16 @@ impl Fan {
                     && let Some(k) = self.keys.get_mut(core)
                 {
                     *k = Some(KeysPart { ptr, len, raw, core: owner });
+                }
+            }
+            Outcome::Held { n, hold, lsn } => {
+                self.sum += n;
+                match (self.holds.get_mut(core), self.lsns.get_mut(core)) {
+                    (Some(h), Some(l)) => {
+                        *h = Some(hold);
+                        *l = lsn;
+                    }
+                    _ => self.fail = Some(Fail::Internal),
                 }
             }
             _ => self.fail = Some(Fail::Internal),
@@ -869,6 +977,12 @@ impl Conn {
                 lsn: 0,
                 count: 0,
                 keys: (0..cores).map(|_| None).collect(),
+                walk: false,
+                holds: (0..cores).map(|_| None).collect(),
+                lsns: (0..cores).map(|_| 0).collect(),
+                syncing: false,
+                busy_until: 0,
+                busy_ns: 0,
             },
             inflight: vec![0; cores].into_boxed_slice(),
             id: 0,
@@ -961,6 +1075,8 @@ impl Conn {
                     sh.return_credit(&mut self.inflight, *dst);
                     slot.nothing();
                 }
+                // A walk drops its unsent parts itself and releases its holds first (`walk_progress`).
+                SlotState::Fan if self.fan.walk => {}
                 SlotState::Fan => {
                     let fan = &mut self.fan;
                     for (dst, part) in fan.parts.iter_mut().enumerate() {
@@ -987,7 +1103,12 @@ impl Conn {
         for i in 0..self.len {
             let idx = self.slot_index(i);
             if matches!(self.slots[idx].state, SlotState::Fan) {
-                if self.fan_progress(sh, &mut blocked) {
+                let done = if self.fan.walk {
+                    self.walk_progress(sh, &mut blocked)
+                } else {
+                    self.fan_progress(sh, &mut blocked)
+                };
+                if done {
                     if self.fan.fail.is_some() && !self.fan.release_keys(sh) {
                         // KEYS's other parts go back first (next pass if the release queue is full).
                         continue;
@@ -997,7 +1118,7 @@ impl Conn {
                     slot.tag(fan.lsn);
                     match (fan.fail, fan.op) {
                         // A core refused its part (e.g. its disk is full): the client gets that error, though the
-                        // other cores applied theirs (atomic per core only: `wal`'s module docs, "Writes").
+                        // cores the walk visited before applied theirs (`Fan`: isolated, not crash-atomic).
                         (Some(f), _) => slot.outcome(Outcome::Err(f)),
                         (None, Op::FlushAll) => slot.outcome(Outcome::Ok),
                         (None, Op::Keys) => {
@@ -1011,7 +1132,7 @@ impl Conn {
             }
             let slot = &mut self.slots[idx];
             if let SlotState::Job(p) = slot.state {
-                if let Some((o, lsn)) = lsm::take(p) {
+                if let Some((o, lsn)) = jobs::take(p) {
                     slot.outcome(o);
                     slot.tag(lsn);
                 }
@@ -1061,7 +1182,7 @@ impl Conn {
         let (fan, inflight, dead) = (&mut self.fan, &mut self.inflight, self.dead);
         for dst in 0..fan.parts.len() {
             if let Part::Local(p) = fan.parts[dst] {
-                if let Some((o, lsn)) = lsm::take(p) {
+                if let Some((o, lsn)) = jobs::take(p) {
                     fan.lsn = fan.lsn.max(lsn);
                     fan.take(dst, o);
                     fan.parts[dst] = Part::Idle;
@@ -1112,6 +1233,191 @@ impl Conn {
             }
         }
         fan.open == 0
+    }
+
+    /// Advances the walk (`Fan`): its parts one at a time in ascending core order, then the waits for the remote
+    /// parts' durability (`KV_SYNC`, all at once), then the releases; whether it is complete.
+    fn walk_progress(&mut self, sh: &mut Shared, blocked: &mut Blocked) -> bool {
+        let (fan, inflight, dead) = (&mut self.fan, &mut self.inflight, self.dead);
+        loop {
+            // Syncs go out together and are never dropped (a dead connection still waits for them before its
+            // releases); parts go one at a time.
+            let syncing = fan.syncing;
+            for dst in 0..fan.parts.len() {
+                // Not sent yet and never to be: a dead connection, or the walk ended at a refused part.
+                let drop = !syncing && (dead || fan.fail.is_some());
+                #[cfg(test)]
+                if !syncing
+                    && !drop
+                    && matches!(fan.parts[dst], Part::Here(_) | Part::Waiting(_))
+                    && dst >= WALK_GATE[sh.me].load(core::sync::atomic::Ordering::Relaxed)
+                {
+                    return false;
+                }
+                match fan.parts[dst] {
+                    Part::Idle => continue,
+                    Part::Here(_) | Part::Waiting(_) if drop => {
+                        fan.parts[dst] = Part::Idle;
+                        fan.open -= 1;
+                        continue;
+                    }
+                    Part::Here(_) | Part::Waiting(_) if !syncing && fan.backing_off() => return false,
+                    Part::Here(msg) => match run_request(&msg) {
+                        // No hold free here: nothing changed; again after a backoff.
+                        Ran::Done(Outcome::Err(Fail::Busy)) => {
+                            fan.refused();
+                            return false;
+                        }
+                        // No room in the log: again on a later pass, as any local write.
+                        Ran::Busy => return false,
+                        Ran::Done(o) => {
+                            fan.busy_ns = 0;
+                            fan.busy_until = 0;
+                            fan.lsn = fan.lsn.max(super::wal::tag());
+                            fan.take(dst, o);
+                            fan.parts[dst] = Part::Idle;
+                            fan.open -= 1;
+                            continue;
+                        }
+                        Ran::Defer(p) => {
+                            jobs::submit(p, msg, jobs::Target::Local);
+                            fan.parts[dst] = Part::Local(p);
+                            return false;
+                        }
+                    },
+                    Part::Local(p) => match jobs::take(p) {
+                        Some((o, lsn)) => {
+                            fan.lsn = fan.lsn.max(lsn);
+                            fan.take(dst, o);
+                            fan.parts[dst] = Part::Idle;
+                            fan.open -= 1;
+                            continue;
+                        }
+                        None => return false,
+                    },
+                    Part::Waiting(msg) => {
+                        // A part after this connection's earlier requests to `dst`; a sync from its own credits,
+                        // which requests waiting on this walk's holds cannot take.
+                        let sync = msg.kind == reactor::kinds::KV_SYNC;
+                        if (!sync && blocked.has(dst)) || !sh.take_part_credit(inflight, dst, sync) {
+                            if !sync {
+                                blocked.set(dst);
+                            }
+                            if syncing {
+                                continue;
+                            }
+                            return false;
+                        }
+                        sh.stats.forwarded += 1;
+                        fan.parts[dst] = Part::Sent { msg, req: reactor::request(dst, msg) };
+                    }
+                    Part::Sent { .. } => {}
+                }
+                let Part::Sent { msg, req } = &mut fan.parts[dst] else { continue };
+                let msg = *msg;
+                let sync = msg.kind == reactor::kinds::KV_SYNC;
+                if dead && !syncing && !req.is_sent() {
+                    sh.return_part_credit(inflight, dst, sync);
+                    fan.parts[dst] = Part::Idle;
+                    fan.open -= 1;
+                    continue;
+                }
+                let polled = poll_request(req);
+                let sent = req.is_sent();
+                match polled {
+                    Poll::Ready(Ok(reply)) => {
+                        sh.return_part_credit(inflight, dst, sync);
+                        match Outcome::from_reply(dst, &reply) {
+                            // No hold free there: sent again after a backoff.
+                            Outcome::Err(Fail::Busy) => {
+                                fan.parts[dst] = Part::Waiting(msg);
+                                fan.refused();
+                                return false;
+                            }
+                            o => {
+                                fan.busy_ns = 0;
+                                fan.busy_until = 0;
+                                fan.parts[dst] = Part::Idle;
+                                fan.open -= 1;
+                                fan.take(dst, o);
+                            }
+                        }
+                    }
+                    Poll::Ready(Err(RequestError::Busy)) => {
+                        sh.return_part_credit(inflight, dst, sync);
+                        fan.parts[dst] = Part::Waiting(msg);
+                        if !sync {
+                            blocked.set(dst);
+                        }
+                        if !syncing {
+                            return false;
+                        }
+                    }
+                    Poll::Ready(Err(_)) => {
+                        sh.return_part_credit(inflight, dst, sync);
+                        fan.fail = Some(Fail::Internal);
+                        fan.parts[dst] = Part::Idle;
+                        fan.open -= 1;
+                    }
+                    Poll::Pending => {
+                        if !sent && !sync {
+                            blocked.set(dst);
+                        }
+                        if !syncing {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if fan.open > 0 {
+                return false;
+            }
+            if syncing {
+                break;
+            }
+            // Every part answered: ask each remote owner whose part is not known durable to answer once it is.
+            fan.syncing = true;
+            let me = sh.me;
+            for (c, lsn) in fan.lsns.iter_mut().enumerate() {
+                if c != me && *lsn != 0 && fan.holds[c].is_some() {
+                    let mut m = Message::new(reactor::kinds::KV_SYNC, 0);
+                    m.payload[0] = *lsn;
+                    fan.parts[c] = Part::Waiting(m);
+                    fan.open += 1;
+                }
+                *lsn = 0;
+            }
+        }
+        // Every part answered and durable: the releases, once this core's part is durable too.
+        if fan.lsn > super::wal::durable() && !super::wal::failed() {
+            return false;
+        }
+        let me = sh.me;
+        for (c, h) in fan.holds.iter_mut().enumerate() {
+            let Some(hold) = *h else { continue };
+            if c == me {
+                jobs::unhold(hold);
+            } else {
+                let mut m = Message::new(reactor::kinds::KV_UNHOLD, 0);
+                m.payload[0] = 1;
+                m.payload[1] = hold.pack();
+                #[cfg(test)]
+                if UNHOLD_FAIL
+                    .try_update(core::sync::atomic::Ordering::SeqCst, core::sync::atomic::Ordering::SeqCst, |n| {
+                        n.checked_sub(1)
+                    })
+                    .is_ok()
+                {
+                    return false;
+                }
+                if reactor::notify(c, m).is_err() {
+                    // The ring is full: the owner drains it; the next pass sends it again.
+                    return false;
+                }
+            }
+            *h = None;
+        }
+        true
     }
 
     /// Writes the ready replies at the head of the queue, in order, and retires them (their homes freed). Whether any
@@ -1618,12 +1924,12 @@ impl Conn {
                     // Deferred: its arguments must outlive the request's bytes in the socket, as a remote one's.
                     return match self.key_request(sh, idx, op, hash, key, value, n, lin, scratch_used) {
                         Ok((msg, took)) => {
-                            lsm::submit(p, msg, lsm::Target::Local);
+                            jobs::submit(p, msg, jobs::Target::Local);
                             self.slots[idx].state = SlotState::Job(p);
                             if took { Dispatch::TookLin } else { Dispatch::Done }
                         }
                         Err(d) => {
-                            lsm::cancel(p);
+                            jobs::cancel(p);
                             d
                         }
                     };
@@ -1723,7 +2029,8 @@ impl Conn {
         }
     }
 
-    /// Multi-key DEL/EXISTS: the local keys at once, the others in one request per owner core.
+    /// Multi-key DEL/EXISTS over keys of this core only: run here and now. Else EXISTS runs the local keys at once
+    /// and sends the others in one request per owner core; DEL walks its owners (`Fan`).
     #[allow(clippy::too_many_arguments)]
     fn fan_keys(
         &mut self,
@@ -1739,6 +2046,7 @@ impl Conn {
         let n = argc - 1;
         let mut remote = Blocked([0; 4]);
         let mut any_remote = false;
+        let mut any_local = false;
         let mut bytes = 0;
         for (k, arg) in self.keys[..n].iter_mut().zip(&sh.argv[1..argc]) {
             let key = arg.get(input, scratch);
@@ -1749,6 +2057,8 @@ impl Conn {
             if owner != sh.me {
                 remote.set(owner);
                 any_remote = true;
+            } else {
+                any_local = true;
             }
         }
         if !any_remote {
@@ -1761,25 +2071,15 @@ impl Conn {
                 }
                 Ran::Busy => return self.wal_busy(sh),
                 // Deferred: it runs again below on keys placed in its home (nothing changed so far).
-                Ran::Defer(p) => lsm::cancel(p),
+                Ran::Defer(p) => jobs::cancel(p),
             }
         }
-        // The local part runs below, after its home is taken: room in the WAL first, and a job for it should it be
-        // deferred or find no room, so nothing placed has to be taken back.
-        if super::wal::on() {
-            if !lsm::job_free() {
-                return self.wal_busy(sh);
-            }
-            if op == Op::DelMany {
-                // 0: no key here, nothing to log (and nothing to refuse).
-                let bound = super::del_many_bound(&self.keys[..n], sh.cores, sh.me);
-                match if bound == 0 { Ok(()) } else { super::wal::reserve(bound) } {
-                    Ok(()) => {}
-                    Err(super::wal::Room::Busy) => return self.wal_busy(sh),
-                    // `execute` refuses it again below, with this error.
-                    Err(super::wal::Room::Fail(_)) => {}
-                }
-            }
+        let walk = op == Op::DelMany;
+        // EXISTS's local part runs below, after its home is taken: a job for it first (log on or off) should it be
+        // deferred or find no room, so nothing placed has to be taken back. (A walk's local part runs in its turn,
+        // `walk_progress`.)
+        if !walk && !jobs::job_free() {
+            return self.wal_busy(sh);
         }
         let records = n * size_of::<KeyRef>() + 8;
         let (mut w, home, took) = match self.place(records + bytes, records, lin, scratch_used) {
@@ -1803,34 +2103,41 @@ impl Conn {
         // SAFETY: the `n` entries were just written; from here they are only read (here and by the owners) until the
         // slot retires.
         let keys = unsafe { slice::from_raw_parts(list.cast_const(), n) };
-        let msg = keys_message(op, list.cast_const(), n, sh.cores);
-        let args = Args::Keys { keys, cores: sh.cores };
-        let seq = super::seq_keys(op, &args, sh.me);
-        let local = self.local_part(execute(op, args), msg, &seq);
-        self.slots[idx].tag(super::wal::tag());
+        let mut msg = keys_message(op, list.cast_const(), n, sh.cores);
         self.set_home(idx, home);
-        self.start_fan(idx, op, local, |c| remote.has(c), msg);
+        if walk {
+            msg.flags |= HOLD_FLAG;
+            let me = sh.me;
+            self.start_walk(idx, op, |c| remote.has(c) || (c == me && any_local), msg);
+        } else {
+            let args = Args::Keys { keys, cores: sh.cores };
+            let seq = super::seq_keys(op, &args, sh.me);
+            let local = self.local_part(execute(op, args), msg, &seq);
+            self.slots[idx].tag(super::wal::tag());
+            self.start_fan(idx, op, local, |c| remote.has(c), msg);
+        }
         if took { Dispatch::TookLin } else { Dispatch::Done }
     }
 
     /// A fan-out's local part as `execute` ran it (`msg`: its request with owned arguments, `keys` the keys it holds
-    /// in the sequencer): a job if deferred, or queued to run again when room frees (`lsm::submit_retry`, which holds
+    /// in the sequencer): a job if deferred, or queued to run again when room frees (`jobs::submit_retry`, which holds
     /// its keys so that no later command on them overtakes it; the caller made sure a job is free).
-    fn local_part(&mut self, ran: Ran, msg: Message, keys: &lsm::SeqKeys) -> LocalPart {
+    fn local_part(&mut self, ran: Ran, msg: Message, keys: &jobs::SeqKeys<'_>) -> LocalPart {
         match ran {
             Ran::Done(o) => LocalPart::Done(o),
             Ran::Defer(p) => {
-                lsm::submit(p, msg, lsm::Target::Local);
+                jobs::submit(p, msg, jobs::Target::Local);
                 LocalPart::Job(p)
             }
-            Ran::Busy => match lsm::submit_retry(keys, msg, lsm::Target::Local) {
+            Ran::Busy => match jobs::submit_retry(keys, msg, jobs::Target::Local) {
                 Some(p) => LocalPart::Job(p),
                 None => LocalPart::Done(Outcome::Err(Fail::Internal)),
             },
         }
     }
 
-    /// DBSIZE / FLUSHALL / KEYS of `pattern`: this core's part at once (or deferred), every other core's by request.
+    /// DBSIZE / KEYS of `pattern`: this core's part at once (or deferred), every other core's by request. FLUSHALL:
+    /// a walk over every core (`Fan`).
     fn fan_all(
         &mut self,
         sh: &mut Shared,
@@ -1840,6 +2147,12 @@ impl Conn {
         lin: Option<LinBuf>,
         scratch_used: bool,
     ) -> Dispatch {
+        if op == Op::FlushAll {
+            let mut msg = bare_message(op);
+            msg.flags |= HOLD_FLAG;
+            self.start_walk(idx, op, |_| true, msg);
+            return Dispatch::Done;
+        }
         let args = match pattern {
             Some(p) => Args::Key { hash: 0, key: p, value: &[], n: 0 },
             None => Args::None,
@@ -1850,7 +2163,7 @@ impl Conn {
         }
         let cancel = |ran: &Ran| {
             if let Ran::Defer(p) = *ran {
-                lsm::cancel(p);
+                jobs::cancel(p);
             }
         };
         // KEYS's pattern travels inline or is lent from the request's home.
@@ -1878,7 +2191,7 @@ impl Conn {
             },
         };
         self.slots[idx].tag(super::wal::tag());
-        let local = self.local_part(ran, msg, &lsm::SeqKeys::ALL);
+        let local = self.local_part(ran, msg, &jobs::SeqKeys::All);
         let me = sh.me;
         self.start_fan(idx, op, local, |c| c != me, msg);
         if took { Dispatch::TookLin } else { Dispatch::Done }
@@ -1895,10 +2208,30 @@ impl Conn {
         Dispatch::Retry
     }
 
+    /// Starts slot `idx`'s walk of `op` over the cores `to` names (`msg`: each part's request, with `HOLD_FLAG`).
+    fn start_walk(&mut self, idx: usize, op: Op, to: impl Fn(usize) -> bool, msg: Message) {
+        let me = get_cpu_id();
+        self.start_fan(idx, op, LocalPart::Done(Outcome::Int(0)), |c| c != me && to(c), msg);
+        let fan = &mut self.fan;
+        fan.walk = true;
+        if to(me)
+            && let Some(part) = fan.parts.get_mut(me)
+        {
+            *part = Part::Here(msg);
+            fan.open += 1;
+        }
+    }
+
     fn start_fan(&mut self, idx: usize, op: Op, local: LocalPart, to: impl Fn(usize) -> bool, msg: Message) {
         let me = get_cpu_id();
         let fan = &mut self.fan;
         fan.op = op;
+        fan.walk = false;
+        fan.syncing = false;
+        fan.busy_until = 0;
+        fan.busy_ns = 0;
+        fan.holds.iter_mut().for_each(|h| *h = None);
+        fan.lsns.iter_mut().for_each(|l| *l = 0);
         fan.fail = None;
         fan.sum = 0;
         fan.open = 0;

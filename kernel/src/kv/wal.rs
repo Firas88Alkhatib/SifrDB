@@ -34,10 +34,13 @@
 //! [`with_log`], and only then applies it (`kvstore::logged`). A log with no room left (no reuse before M7's
 //! checkpoints) refuses the write with `-ERR WAL full`, changing nothing; reads keep working.
 //!
-//! A write over keys of several cores (FLUSHALL, a multi-key DEL) is atomic per core, not across cores: each core
-//! logs and applies its own part. If one core refuses its part (`-ERR WAL full`, `-ERR WAL I/O error`), that core
-//! is unchanged, the other cores' parts are applied (and durable), and the client gets the error. There is no
-//! two-phase admit across cores.
+//! A write over keys of several cores (FLUSHALL, a multi-key DEL) walks its cores in ascending order (ADR 0012,
+//! `kv::jobs`, `server::Fan`): each core logs and applies its own part and holds its keys until every part is applied
+//! and durable, so single-key commands see it whole or not at all. A part's answer goes out at once (not after
+//! durability); the walk then asks each owner for its part's durability ([`handle_sync`]). A crash may still keep the
+//! parts of any subset of its cores. If one core refuses its part (`-ERR WAL full`, `-ERR WAL I/O error`), that core
+//! is unchanged, the parts before it stay applied (and durable), the cores after it are not visited, and the client
+//! gets the error. There is no two-phase admit across cores.
 //!
 //! # Group commit
 //!
@@ -243,6 +246,14 @@ struct Entry {
     since: u64,
 }
 
+/// A walk's `KV_SYNC` request (core `src`, `tag`) waiting for `lsn` to be durable.
+#[derive(Clone, Copy)]
+struct Sync {
+    lsn: u64,
+    src: usize,
+    tag: u64,
+}
+
 /// The core's unanswered requests in arrival order (module docs): a ring of `Done` entries followed by `Stalled` ones.
 struct Queue {
     items: Box<[Option<Entry>]>,
@@ -253,9 +264,13 @@ struct Queue {
 }
 
 impl Queue {
-    fn new() -> Queue {
+    /// `None`: no memory.
+    fn new() -> Option<Queue> {
         let cap = (cpu_count().saturating_sub(1) * PENDING).max(1);
-        Queue { items: (0..cap).map(|_| None).collect(), head: 0, len: 0, done: 0 }
+        let mut items = Vec::new();
+        items.try_reserve_exact(cap).ok()?;
+        items.resize(cap, None);
+        Some(Queue { items: items.into_boxed_slice(), head: 0, len: 0, done: 0 })
     }
 
     fn at(&self, i: usize) -> usize {
@@ -315,12 +330,15 @@ impl Queue {
 }
 
 /// An outcome turned into an error: its loan (made on this core) goes back.
+/// An outcome turned into an error: its loan (made on this core) goes back, and a part's hold ends (`jobs`: the
+/// error names no hold, so no release will come).
 pub(crate) fn without_loan(outcome: Outcome, fail: Fail) -> Outcome {
     match outcome {
         Outcome::Loan { raw, .. } | Outcome::Keys { raw, .. } if raw != 0 => {
             // SAFETY: a loan made on this core by `execute` whose reply was never sent: no other core ever read it.
             unsafe { super::release_local(raw) };
         }
+        Outcome::Held { hold, .. } => super::jobs::end_hold(hold),
         _ => {}
     }
     Outcome::Err(fail)
@@ -389,16 +407,27 @@ struct CoreWal {
     /// The first batch must pad over a torn batch's leftovers (`Recovered::pad_through`).
     pad_pending: bool,
     in_flight: bool,
-    /// Answers that found a full ring: the committer retries them.
-    retry_answers: bool,
-    queue: Queue,
     /// A multi-key DEL's record is built here (reused).
     scratch: Vec<u8>,
     /// Tell the committer to end (tests).
     stop: bool,
 }
 
-/// A core's log and the words read on every reply (module docs). Allocated by its core, used only there.
+/// The requests of other cores this core has not answered yet (module docs, "Remote"), with the log on or off.
+struct Remote {
+    queue: Queue,
+    /// Walks waiting for a part's log tag to be durable (`KV_SYNC`, [`handle_sync`]), answered by [`release`]; at
+    /// most one per request another core can have in flight here, so it never grows.
+    syncs: Vec<Sync>,
+    /// Answers that found a full ring: the committer (or, with the log off, the retrier) retries them.
+    retry_answers: bool,
+    /// The remote counters of `WalStats` (`held`, `stalled`, `answer_retries`, `queue_overflows`, `remote_waits`,
+    /// `remote_wait_ns`; the rest stays 0).
+    stats: WalStats,
+}
+
+/// A core's log and the words read on every reply (module docs). Allocated by its core (at `kv::init`, log on or
+/// off), used only there.
 #[repr(align(64))]
 struct WalCell {
     /// `state` is borrowed (a nested borrow would be a bug: the device poll, mesh poll and tasks never nest).
@@ -411,6 +440,12 @@ struct WalCell {
     /// The committer task is alive.
     running: Cell<bool>,
     state: UnsafeCell<Option<CoreWal>>,
+    /// `remote` is borrowed (apart from `state`).
+    remote_lent: Cell<bool>,
+    /// A remote request waits unexecuted (`Queue::stalled`, kept in step after every borrow of `remote`): later ones
+    /// queue behind it. Read on every remote request.
+    stalled: Cell<bool>,
+    remote: UnsafeCell<Remote>,
 }
 
 impl WalCell {
@@ -421,6 +456,17 @@ impl WalCell {
         let r = unsafe { &mut *self.state.get() }.as_mut().map(f);
         self.lent.set(false);
         r
+    }
+
+    fn with_remote<R>(&self, f: impl FnOnce(&mut Remote) -> R) -> R {
+        assert!(!self.remote_lent.replace(true), "kv: WAL queue re-entered on CPU {}", get_cpu_id());
+        // SAFETY: `remote_lent` was false, so this is the only reference to the queue; it ends before the flag is
+        // cleared. The cell is only used on its own core.
+        let r = unsafe { &mut *self.remote.get() };
+        let out = f(r);
+        self.stalled.set(r.queue.stalled());
+        self.remote_lent.set(false);
+        out
     }
 
     /// Replaces the state (none borrowed: `lent` is checked).
@@ -434,9 +480,15 @@ impl WalCell {
 /// This core's log, if it has one.
 #[inline]
 fn here() -> Option<&'static WalCell> {
-    let p = WALS.get(get_cpu_id())?.load(Ordering::Acquire);
+    // `gs:[0]` (one load): every reply reads this, and the service runs only after `per_cpu_init`.
+    let p = WALS.get(crate::cpu::current_cpu_index())?.load(Ordering::Acquire);
     // SAFETY: a non-null pointer is this core's leaked `WalCell`, never freed; only this core uses it.
     unsafe { p.as_ref() }
+}
+
+/// Makes this core's cell (`kv::init`, on every core, log on or off: remote requests queue in it). `false`: no core.
+pub(crate) fn setup_here() -> bool {
+    cell_here().is_some()
 }
 
 /// This core's cell, made on first use (never freed).
@@ -445,6 +497,9 @@ fn cell_here() -> Option<&'static WalCell> {
         return Some(c);
     }
     let slot = WALS.get(get_cpu_id())?;
+    let mut syncs = Vec::new();
+    syncs.try_reserve_exact((cpu_count().saturating_sub(1) * PENDING).max(1)).ok()?;
+    let queue = Queue::new()?;
     let cell = Box::new(WalCell {
         lent: Cell::new(false),
         appended: Cell::new(0),
@@ -452,6 +507,9 @@ fn cell_here() -> Option<&'static WalCell> {
         failed: Cell::new(false),
         running: Cell::new(false),
         state: UnsafeCell::new(None),
+        remote_lent: Cell::new(false),
+        stalled: Cell::new(false),
+        remote: UnsafeCell::new(Remote { queue, syncs, retry_answers: false, stats: WalStats::default() }),
     });
     slot.store(Box::into_raw(cell), Ordering::Release);
     here()
@@ -488,6 +546,7 @@ pub fn print_report() {
             w.log.stats.flush_max_ns = 0;
             s
         })
+        .map(|s| with_remote_stats(c, s))
     }) else {
         return;
     };
@@ -533,7 +592,21 @@ pub fn failed() -> bool {
 
 /// This core's counters.
 pub fn stats() -> WalStats {
-    here().and_then(|c| c.with(|w| w.log.stats)).unwrap_or_default()
+    here().and_then(|c| c.with(|w| w.log.stats).map(|s| with_remote_stats(c, s))).unwrap_or_default()
+}
+
+/// `s` with the remote counters (kept apart from the log's).
+fn with_remote_stats(c: &WalCell, s: WalStats) -> WalStats {
+    let r = c.with_remote(|r| r.stats);
+    WalStats {
+        held: r.held,
+        stalled: r.stalled,
+        answer_retries: r.answer_retries,
+        queue_overflows: r.queue_overflows,
+        remote_waits: r.remote_waits,
+        remote_wait_ns: r.remote_wait_ns,
+        ..s
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -654,55 +727,76 @@ pub(crate) fn count_local_busy() {
 // ---------------------------------------------------------------------------------------------------------------------
 // Remote requests
 
-/// The owner's side of a `KV` request with durability on (`kv::handle_request`; module docs, "Remote").
+/// The owner's side of a `KV` request (`kv::handle_request`; module docs, "Remote"), with the log on or off (off,
+/// nothing waits for durability, but a request can still wait for a job: `jobs`).
 pub(crate) fn on_request(src: usize, m: &Message) -> Reply {
     let Some(cell) = here() else { return Reply::Now(reply_message(Outcome::Err(Fail::Internal))) };
-    let stalled = cell.with(|w| w.queue.stalled()).unwrap_or(false);
-    if !stalled {
+    if !cell.stalled.get() {
         match run_request(m) {
             Ran::Done(outcome) => return finish(cell, src, m.tag, outcome),
             Ran::Defer(p) => {
-                super::lsm::submit(p, *m, super::lsm::Target::Remote { src, tag: m.tag });
+                super::jobs::submit(p, *m, super::jobs::Target::Remote { src, tag: m.tag });
                 return Reply::Later;
             }
             Ran::Busy => {}
         }
     }
-    // Behind a stalled request, or busy itself: queued unexecuted; the committer runs it later.
-    let queued = cell.with(|w| {
-        w.log.stats.stalled += 1;
+    // Behind a stalled request, or busy itself: queued unexecuted; the committer (or the retrier) runs it later.
+    let queued = cell.with_remote(|r| {
+        r.stats.stalled += 1;
         let e = Entry { lsn: 0, tag: m.tag, src, item: Item::Stalled(*m), since: time::now().as_nanos() };
-        let ok = w.queue.push(e);
+        let ok = r.queue.push(e);
         if !ok {
-            w.log.stats.queue_overflows += 1;
+            r.stats.queue_overflows += 1;
         }
         ok
     });
-    if queued == Some(true) { Reply::Later } else { Reply::Now(reply_message(Outcome::Err(Fail::Internal))) }
+    if queued { Reply::Later } else { Reply::Now(reply_message(Outcome::Err(Fail::Internal))) }
+}
+
+/// The handler of `KV_SYNC` (ADR 0012): a walk of core `src` asks for its part's log tag `payload[0]` on this core to
+/// be durable. Answered `Ok` once it is (at once if it is already, or the log is off), `Err(WalIo)` if the log failed
+/// first. Never queued behind a stalled request: a stalled request may wait for the very holds this walk releases.
+pub(crate) fn handle_sync(src: usize, m: &Message) -> Reply {
+    let lsn = m.payload[0];
+    let Some(cell) = here() else { return Reply::Now(reply_message(Outcome::Err(Fail::Internal))) };
+    if lsn <= cell.durable.get() {
+        return Reply::Now(reply_message(Outcome::Ok));
+    }
+    if cell.failed.get() || !on() {
+        return Reply::Now(reply_message(Outcome::Err(Fail::WalIo)));
+    }
+    let queued = cell.with_remote(|r| {
+        if r.syncs.len() == r.syncs.capacity() {
+            r.stats.queue_overflows += 1;
+            return false;
+        }
+        r.syncs.push(Sync { lsn, src, tag: m.tag });
+        true
+    });
+    if queued { Reply::Later } else { Reply::Now(reply_message(Outcome::Err(Fail::Internal))) }
 }
 
 /// A request of core `src` (`tag`) ran with `outcome`: answered now if everything it may have seen is durable, else
 /// held (module docs).
 fn finish(cell: &WalCell, src: usize, tag: u64, outcome: Outcome) -> Reply {
     let lsn = cell.appended.get();
-    if lsn <= cell.durable.get() {
-        return Reply::Now(reply_message(outcome));
-    }
-    if cell.failed.get() {
+    if cell.failed.get() && lsn > cell.durable.get() {
         return Reply::Now(reply_message(without_loan(outcome, Fail::WalIo)));
     }
-    let held = cell.with(|w| {
-        w.log.stats.held += 1;
-        let ok = w.queue.push(Entry { lsn, tag, src, item: Item::Done(outcome), since: time::now().as_nanos() });
+    // A part that holds answers at once: its walk waits for its tag itself (`handle_sync`).
+    if lsn <= cell.durable.get() || matches!(outcome, Outcome::Held { .. }) {
+        return Reply::Now(reply_message(outcome));
+    }
+    let held = cell.with_remote(|r| {
+        r.stats.held += 1;
+        let ok = r.queue.push(Entry { lsn, tag, src, item: Item::Done(outcome), since: time::now().as_nanos() });
         if !ok {
-            w.log.stats.queue_overflows += 1;
+            r.stats.queue_overflows += 1;
         }
         ok
     });
-    match held {
-        Some(true) => Reply::Later,
-        _ => Reply::Now(reply_message(without_loan(outcome, Fail::Internal))),
-    }
+    if held { Reply::Later } else { Reply::Now(reply_message(without_loan(outcome, Fail::Internal))) }
 }
 
 /// Answers the held replies that are durable now (all of them, as errors, if the log failed). Whether a full ring
@@ -711,11 +805,11 @@ fn release(cell: &WalCell) -> bool {
     let (durable, failed) = (cell.durable.get(), cell.failed.get());
     // Read once, when the first waiting answer goes out.
     let mut now = 0;
-    cell.with(|w| {
-        while w.queue.done > 0 {
-            let Some(mut e) = w.queue.front() else { break };
+    cell.with_remote(|r| {
+        while r.queue.done > 0 {
+            let Some(mut e) = r.queue.front() else { break };
             if matches!(e.item, Item::Deferred) {
-                w.queue.pop();
+                r.queue.pop();
                 continue;
             }
             let Item::Done(outcome) = e.item else { break };
@@ -727,65 +821,99 @@ fn release(cell: &WalCell) -> bool {
                 break;
             };
             if reactor::answer(e.src, e.tag, reply_message(outcome)).is_err() {
-                // Keep it (with a loan already given back, as its error).
+                // Keep it (with a loan or a hold already given back, as its error).
                 e.item = Item::Done(outcome);
-                let i = w.queue.head;
-                w.queue.items[i] = Some(e);
-                w.log.stats.answer_retries += 1;
-                w.retry_answers = true;
+                let i = r.queue.head;
+                r.queue.items[i] = Some(e);
+                r.stats.answer_retries += 1;
+                r.retry_answers = true;
                 return true;
             }
             if e.since != 0 {
                 if now == 0 {
                     now = time::now().as_nanos();
                 }
-                w.log.stats.remote_waits += 1;
-                w.log.stats.remote_wait_ns += now.saturating_sub(e.since);
+                r.stats.remote_waits += 1;
+                r.stats.remote_wait_ns += now.saturating_sub(e.since);
             }
-            w.queue.pop();
+            r.queue.pop();
+        }
+        // The walks waiting for durability.
+        let mut i = 0;
+        while i < r.syncs.len() {
+            let w = r.syncs[i];
+            if w.lsn > durable && !failed {
+                i += 1;
+                continue;
+            }
+            let outcome = if w.lsn <= durable { Outcome::Ok } else { Outcome::Err(Fail::WalIo) };
+            if reactor::answer(w.src, w.tag, reply_message(outcome)).is_err() {
+                r.stats.answer_retries += 1;
+                r.retry_answers = true;
+                return true;
+            }
+            r.syncs.swap_remove(i);
         }
         if failed {
             // Stalled requests never run: an error each.
-            while let Some(e) = w.queue.front() {
+            while let Some(e) = r.queue.front() {
                 let reply = reply_message(Outcome::Err(Fail::WalIo));
                 if reactor::answer(e.src, e.tag, reply).is_err() {
-                    w.retry_answers = true;
+                    r.retry_answers = true;
                     return true;
                 }
-                w.queue.pop();
+                r.queue.pop();
             }
         }
-        w.retry_answers = false;
+        r.retry_answers = false;
         false
     })
-    .unwrap_or(false)
 }
 
 /// Runs the stalled requests in order until one is busy again. Woken by: a completed batch (the committer), a flush
-/// (the flusher, `run_stalled_here`) and a job or scan slot coming free (`lsm`'s retrier, `run_stalled_here`).
+/// (the flusher, `run_stalled_here`) and a job, a hold or a scan slot coming free (the retrier, `run_stalled_here`).
 fn run_stalled(cell: &WalCell) {
     loop {
-        let Some(e) = cell.with(|w| w.queue.next_stalled()).flatten() else { return };
+        let Some(e) = cell.with_remote(|r| r.queue.next_stalled()) else { return };
         let Item::Stalled(m) = e.item else { return };
-        // Outside the cell: the request appends through it.
+        // Outside the queue's borrow: the request appends through the log, and may answer through the queue.
         let outcome = match run_request(&m) {
             Ran::Done(o) => Some(o),
             Ran::Defer(p) => {
-                super::lsm::submit(p, m, super::lsm::Target::Remote { src: e.src, tag: e.tag });
+                super::jobs::submit(p, m, super::jobs::Target::Remote { src: e.src, tag: e.tag });
                 None
             }
             Ran::Busy => return,
         };
-        let lsn = cell.appended.get();
-        cell.with(|w| w.queue.ran(lsn, outcome));
+        let mut lsn = cell.appended.get();
+        // A part that holds answers at once (`finish`), ahead of the answers that wait for durability; with a full
+        // ring it waits in the queue like them, due at once.
+        let outcome = match outcome {
+            Some(o @ Outcome::Held { .. }) => match reactor::answer(e.src, e.tag, reply_message(o)) {
+                Ok(()) => None,
+                Err(_) => {
+                    lsn = 0;
+                    Some(o)
+                }
+            },
+            o => o,
+        };
+        cell.with_remote(|r| r.queue.ran(lsn, outcome));
     }
 }
 
-/// Runs this core's stalled requests (room may have been freed: a flush ended) and answers what became durable.
+/// Runs this core's stalled requests (room may have been freed: a flush ended, a job came free) and answers what
+/// became durable.
 pub(crate) fn run_stalled_here() {
     if let Some(cell) = here() {
-        run_stalled(cell);
-        release(cell);
+        if cell.stalled.get() {
+            run_stalled(cell);
+        }
+        let retry = cell.with_remote(|r| r.retry_answers || r.queue.done > 0 || !r.syncs.is_empty());
+        // A full ring: again on the retrier's next round (with the log off no committer retries it).
+        if retry && release(cell) {
+            super::jobs::want_retry();
+        }
     }
 }
 
@@ -1031,7 +1159,7 @@ async fn committer(cell: &'static WalCell) {
             let r = cell.with(|w| {
                 if w.stop {
                     Some(false)
-                } else if w.ready_to_seal() || w.retry_answers {
+                } else if w.ready_to_seal() || cell.with_remote(|r| r.retry_answers) {
                     Some(true)
                 } else {
                     w.log.waker = Some(cx.waker().clone());
@@ -1059,6 +1187,7 @@ async fn committer(cell: &'static WalCell) {
             Some(Err(why)) => {
                 cell.failed.set(true);
                 error!("kv: CPU {}: WAL stopped: {why}", get_cpu_id());
+                super::jobs::fail_holds();
                 // Every held and stalled request answered (with an error), as after a failed write below.
                 while release(cell) {
                     yield_once().await;
@@ -1069,6 +1198,9 @@ async fn committer(cell: &'static WalCell) {
         };
         let result = write_batch(sb, per_sector, job, &mut flight).await;
         cell.with(|w| w.finish(cell, &job, result, &mut flight));
+        if cell.failed.get() {
+            super::jobs::fail_holds();
+        }
         release(cell);
         if cell.failed.get() {
             // Every held answer went out as an error; later requests are answered at once (`finish`).
@@ -1079,7 +1211,7 @@ async fn committer(cell: &'static WalCell) {
         }
         run_stalled(cell);
         release(cell);
-        super::lsm::after_batch();
+        super::jobs::after_batch();
     }
     cell.running.set(false);
 }
@@ -1274,8 +1406,6 @@ fn start_core(plan: Plan) -> Result<RecoveredLog, StartError> {
         per_sector,
         pad_pending: recovered.wal.pad_through.is_some(),
         in_flight: false,
-        retry_answers: false,
-        queue: Queue::new(),
         scratch: Vec::new(),
         stop: false,
     }));
@@ -1574,9 +1704,9 @@ pub(crate) fn stop_here() {
         }));
     }
     assert!(!cell.running.get(), "kv: CPU {}'s committer did not stop", get_cpu_id());
-    if let Some(w) = cell.set(None) {
-        assert_eq!(w.queue.len, 0, "kv: CPU {}: stopped with requests held", get_cpu_id());
-    }
+    cell.set(None);
+    let left = cell.with_remote(|r| r.queue.len + r.syncs.len());
+    assert_eq!(left, 0, "kv: CPU {}: stopped with requests held", get_cpu_id());
     cell.appended.set(0);
     cell.durable.set(0);
     cell.failed.set(false);
@@ -1586,11 +1716,14 @@ pub(crate) fn stop_here() {
 #[cfg(test)]
 pub(crate) fn inspect<R>(f: impl FnOnce(&WalInfo) -> R) -> Option<R> {
     let cell = here()?;
+    let (held, stalled, syncs) = cell.with_remote(|r| (r.queue.len, r.queue.len - r.queue.done, r.syncs.len()));
+    let stats = stats();
     let info = cell.with(|w| WalInfo {
         pending_records: w.log.writer.pending_records(),
         in_flight: w.in_flight,
-        held: w.queue.len,
-        stalled: w.queue.len - w.queue.done,
+        held,
+        stalled,
+        syncs,
         appended: cell.appended.get(),
         durable: cell.durable.get(),
         failed: cell.failed.get(),
@@ -1598,7 +1731,7 @@ pub(crate) fn inspect<R>(f: impl FnOnce(&WalInfo) -> R) -> Option<R> {
         next: w.log.writer.durable_position(),
         backed: [w.log.writer.active_buf_mut().backed(), w.log.writer.in_flight().map_or(0, |(_, b)| b.backed())],
         sb: w.sb,
-        stats: w.log.stats,
+        stats,
     })?;
     Some(f(&info))
 }
@@ -1611,6 +1744,8 @@ pub(crate) struct WalInfo {
     pub in_flight: bool,
     pub held: usize,
     pub stalled: usize,
+    /// Walks' `KV_SYNC` requests waiting here for durability (or for ring room).
+    pub syncs: usize,
     pub appended: u64,
     pub durable: u64,
     pub failed: bool,

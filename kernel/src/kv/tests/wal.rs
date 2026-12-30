@@ -69,6 +69,8 @@ impl Drop for Session {
             lsm::COMPACT_PAUSE[c].store(false, Ordering::SeqCst);
             lsm::COMPACT_FAIL[c].store(false, Ordering::SeqCst);
             lsm::COMPACT_NOSPACE[c].store(false, Ordering::SeqCst);
+            lsm::COMPACT_NOROOM[c].store(false, Ordering::SeqCst);
+            lsm::STALL_FORCE[c].store(false, Ordering::SeqCst);
             lsm::COMPACT_FAULT[c].store(lsm::FAULT_NONE, Ordering::SeqCst);
             lsm::READ_PAUSE[c].store(false, Ordering::SeqCst);
             lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
@@ -115,7 +117,7 @@ pub(super) fn stop_here(_: usize) -> u64 {
     0
 }
 
-fn kick_here(_: usize) -> u64 {
+pub(super) fn kick_here(_: usize) -> u64 {
     wal::kick_here();
     0
 }
@@ -569,8 +571,13 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) fn new(input: Vec<u8>) -> Client {
-        // 64 KiB: `MemPipe` leaks its ring, and the heap is shared by every test.
+        // 64 KiB: the heap is shared by every test.
         Client { conn: Conn::new(cpu_count()), pipe: MemPipe::new(1 << 16, usize::MAX), input, fed: 0, out: Vec::new() }
+    }
+
+    /// A client with a receive ring of only 4 KiB: for small commands.
+    pub(super) fn small(input: Vec<u8>) -> Client {
+        Client { conn: Conn::new(cpu_count()), pipe: MemPipe::new(4096, usize::MAX), input, fed: 0, out: Vec::new() }
     }
 
     fn all_fed(&self) -> bool {
@@ -615,6 +622,18 @@ pub(super) fn drive_until(
     }
 }
 
+/// Core `c`'s job counters.
+pub(super) fn jobs_stats(c: usize) -> crate::kv::jobs::JobStats {
+    fn on(arg: usize) -> u64 {
+        // SAFETY: `arg` is the caller's `JobStats`, alive and not otherwise used until `run_on` returned.
+        unsafe { *(arg as *mut crate::kv::jobs::JobStats) = crate::kv::jobs::stats() };
+        0
+    }
+    let mut out = crate::kv::jobs::JobStats::default();
+    run_on(c, on, &mut out as *mut crate::kv::jobs::JobStats as usize).expect("run_on");
+    out
+}
+
 /// Every core's log state (for failure messages).
 fn info_all() -> Vec<WalInfo> {
     (0..cpu_count()).map(info).collect()
@@ -638,7 +657,7 @@ fn wait_unlent(clients: &mut [Client], sh: &mut Shared, c: usize, key: &[u8]) {
 
 /// Bytes of a value long enough that two of them never fit one batch: the second write is `Busy` while the first
 /// waits.
-fn half_batch() -> usize {
+pub(super) fn half_batch() -> usize {
     let cap = wal::BATCH_SECTORS as usize * (::wal::superblock::WAL_SECTOR as usize - ::wal::SECTOR_HEADER_LEN);
     cap / 2 + 4096
 }
@@ -649,7 +668,7 @@ fn pattern(tag: u8, i: usize) -> u8 {
 }
 
 /// `SET key <half_batch() bytes of pattern tag>`, built in place (one allocation: the heap is shared).
-fn big_set(key: &[u8], tag: u8) -> Vec<u8> {
+pub(super) fn big_set(key: &[u8], tag: u8) -> Vec<u8> {
     let n = half_batch();
     let mut v = alloc::format!("*3\r\n$3\r\nSET\r\n${}\r\n", key.len()).into_bytes();
     v.extend_from_slice(key);
@@ -661,7 +680,7 @@ fn big_set(key: &[u8], tag: u8) -> Vec<u8> {
 }
 
 /// Whether core `c` holds `key` = the large value `tag` (compared in place).
-fn holds_big(c: usize, key: &[u8], tag: u8) -> bool {
+pub(super) fn holds_big(c: usize, key: &[u8], tag: u8) -> bool {
     fn on(arg: usize) -> u64 {
         // SAFETY: `arg` is the caller's `(&[u8], u8)`, alive until `run_on` returned.
         let &(key, tag) = unsafe { &*(arg as *const (&[u8], u8)) };
@@ -1227,9 +1246,10 @@ fn wal_a_busy_multi_key_del_runs_whole_after_the_batch() {
     let mut sh = Shared::new();
     let mut cl = vec![Client::new(big_set(&kl[0], 5))];
     drive_until(&mut cl, &mut sh, "the big write to be pending", |cl| cl[0].all_fed() && info(me).pending_records == 1);
-    let busy = info(me).stats.local_busy;
+    let parked = jobs_stats(me).holds_parked;
     cl.push(Client::new(cmd(&[b"DEL", &long, &kr, &kl[1]])));
-    drive_until(&mut cl, &mut sh, "the DEL to be busy", |cl| cl[1].all_fed() && info(me).stats.local_busy > busy);
+    // Its local part (first: ascending order) takes its hold and parks.
+    drive_until(&mut cl, &mut sh, "the DEL to be busy", |cl| cl[1].all_fed() && jobs_stats(me).holds_parked > parked);
     drive(&mut cl, &mut sh, 100);
     assert!(cl[1].out.is_empty(), "answered while busy: {:?}", cl[1].out);
     assert_ne!(loans_of(c, &kr), usize::MAX, "the remote part ran before the local part had room");
@@ -1247,10 +1267,11 @@ fn wal_a_busy_multi_key_del_runs_whole_after_the_batch() {
     assert!(holds_big(me, &kl[0], 5));
 }
 
-/// A write over every core (FLUSHALL, a multi-key DEL) is atomic per core only: with one core's log refusing (full,
-/// or failed), that core is unchanged, every other core applies its part (durably), and the client gets the error.
+/// A write over every core (FLUSHALL, a multi-key DEL) walks the cores in ascending order (ADR 0012): with one core's
+/// log refusing (full, or failed), that core is unchanged, the cores before it keep their parts (durably), the cores
+/// after it are not visited, and the client gets the error.
 #[test_case]
-fn wal_a_fan_out_write_is_atomic_per_core() {
+fn wal_a_walk_stops_at_a_refused_part() {
     let _s = Session::start();
     let cores = cpu_count();
     let me = get_cpu_id();
@@ -1262,7 +1283,7 @@ fn wal_a_fan_out_write_is_atomic_per_core() {
     };
     let check = |what: &str| {
         for (c, k) in keys.iter().enumerate() {
-            let want = if c == victim { bulk(b"v") } else { b"$-1\r\n".to_vec() };
+            let want = if c >= victim { bulk(b"v") } else { b"$-1\r\n".to_vec() };
             assert_eq!(get(k), want, "{what}: core {c}");
         }
     };

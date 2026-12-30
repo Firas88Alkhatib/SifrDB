@@ -73,8 +73,18 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 
 ## M8 Completing the string commands
 
-- [ ] TTL/expiry (lazy + active), full SET options, HELLO/RESP3, cross-shard MGET/MSET, COMMAND, INFO. Tests: E2E
-  compatibility suite.
+- [x] **8.1a Holds across cores** ([ADR 0012](decisions/0012-multi-key-writes-isolated-per-key.md)), [notes](history.md#81a-holds-across-cores): the sequencer
+  and its jobs with the log off too, holds that outlive a request (a budget of their own, reserved before any change,
+  a one-way release), parts tracking more than four keys, FLUSHALL walking the cores in order; multi-key DEL on the
+  walk.
+- [ ] **8.1b MGET, MSET, MSETNX** on the walk of 8.1a (MSETNX: a check pass, then an apply pass).
+- [ ] **8.2 Expiry data model**: an expiry time in the memtable, SSTable and WAL records, a wall-clock source,
+  expired entries dropped at compaction (design check first: on-disk formats).
+- [ ] **8.3 Expiry commands**: SET EX/PX/EXAT/PXAT/KEEPTTL/NX/XX/GET, SETEX/PSETEX, EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT,
+  TTL/PTTL, PERSIST, GETEX; lazy expiry on read.
+- [ ] **8.4 Active expiry**: a background sweep per core, as Redis's active expire cycle.
+- [ ] **8.5 HELLO/RESP3, COMMAND and INFO** in full (INFO with the WAL, LSM and block cache counters).
+- [ ] **8.6 E2E compatibility suite**: the same command scripts against SifrDB and the Redis guest, replies compared.
 
 ## M9 Performance
 

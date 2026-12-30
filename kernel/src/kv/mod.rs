@@ -31,6 +31,14 @@
 //! reads (release/acquire of the SPSC ring); the requester's reads of a lent value end before it sends the release
 //! (the ring's release), so the owner frees nothing that is still read.
 //!
+//! # Commands over several cores
+//!
+//! A command over keys of several cores runs as one part per owner. A multi-key read (EXISTS) sends its parts at
+//! once and may straddle a concurrent write. A multi-key write (multi-key DEL, FLUSHALL) is isolated against
+//! single-key commands (ADR 0012): its parts go one core at a time in ascending order, each admitted through its
+//! owner's sequencer and keeping its keys held ([`jobs`], with the log on or off) until the requester releases them,
+//! once every part is applied and durable. It is not atomic across a crash: each core's log keeps its own part.
+//!
 //! # Memory
 //!
 //! Each store may charge [`MEMORY_CAP`] bytes (`kv::entry_cost`: key and value allocations as the heap rounds them,
@@ -45,6 +53,7 @@
 //! docs). `init` recovers the logs into the stores before anything is served; the key hash's seed then comes from the
 //! disk.
 
+pub mod jobs;
 pub mod lsm;
 pub mod server;
 pub mod wal;
@@ -173,6 +182,10 @@ fn setup_store(cap: usize) -> u64 {
     if !slot.load(Ordering::Relaxed).is_null() {
         return 1;
     }
+    // The jobs and the remote queue first (log on or off): requests may wait in them once the store serves.
+    if !jobs::setup_here() || !wal::setup_here() {
+        return 0;
+    }
     let store = Box::new(OwnedStore { lent: Cell::new(false), store: UnsafeCell::new(Memtables::new(cap)) });
     slot.store(Box::into_raw(store), Ordering::Release);
     1
@@ -264,6 +277,9 @@ pub(crate) enum Fail {
     DiskFull,
     /// A read of the owner's tables failed, or a table write broke its engine (`lsm`).
     TableIo,
+    /// A multi-key write's part found no hold free (`jobs`): nothing changed, the walk sends it again. Never a
+    /// client's reply.
+    Busy,
 }
 
 impl Fail {
@@ -276,6 +292,7 @@ impl Fail {
             6 => Fail::WalIo,
             7 => Fail::DiskFull,
             8 => Fail::TableIo,
+            9 => Fail::Busy,
             _ => Fail::Internal,
         }
     }
@@ -286,7 +303,7 @@ impl Fail {
             Fail::NotInteger => shard::command::ERR_NOT_INTEGER,
             Fail::Overflow => shard::command::ERR_OVERFLOW,
             Fail::Oom => shard::command::ERR_OOM,
-            Fail::Internal => b"ERR internal error",
+            Fail::Internal | Fail::Busy => b"ERR internal error",
             Fail::WalFull => shard::command::ERR_WAL_FULL,
             Fail::WalIo => shard::command::ERR_WAL_IO,
             Fail::DiskFull => shard::command::ERR_DISK_FULL,
@@ -333,6 +350,14 @@ pub(crate) enum Outcome {
         core: usize,
         count: u64,
     },
+    /// A multi-key write's part applied on its owner (`n`: its count, DEL's keys deleted), whose keys stay held
+    /// until the walk releases `hold` (`jobs`, ADR 0012). Answered at once: `lsn` is the owner's log tag the part
+    /// is durable at (0: nothing to wait for), which the walk waits for (`KV_SYNC`) before any release.
+    Held {
+        n: i64,
+        hold: jobs::Hold,
+        lsn: u64,
+    },
 }
 
 const R_OK: u64 = 0;
@@ -342,6 +367,7 @@ const R_ERR: u64 = 3;
 const R_SMALL: u64 = 4;
 const R_LOAN: u64 = 5;
 const R_KEYS: u64 = 6;
+const R_HELD: u64 = 7;
 
 impl Outcome {
     /// A value's reply: copied if small, else lent.
@@ -399,6 +425,12 @@ impl Outcome {
                 p[3] = raw as u64;
                 p[4] = count;
             }
+            Outcome::Held { n, hold, lsn } => {
+                p[0] = R_HELD;
+                p[1] = n as u64;
+                p[2] = hold.pack();
+                p[3] = lsn;
+            }
         }
         p
     }
@@ -422,6 +454,7 @@ impl Outcome {
             R_KEYS => {
                 Outcome::Keys { ptr: p[1] as *const u8, len: p[2] as usize, raw: p[3] as usize, core: src, count: p[4] }
             }
+            R_HELD => Outcome::Held { n: p[1] as i64, hold: jobs::Hold::unpack(p[2]), lsn: p[3] },
             _ => Outcome::Err(Fail::Internal),
         }
     }
@@ -436,9 +469,10 @@ pub(crate) enum Ran {
     Done(Outcome),
     /// No room now (the log's batch, or `lsm`'s back-pressure): run it again later. Nothing changed.
     Busy,
-    /// Deferred to a job of the LSM engine (a table read, a scan, or an earlier command on its key): give the job
-    /// its request with owned arguments (`lsm::submit`), or `lsm::cancel` it. Nothing changed yet.
-    Defer(lsm::Pending),
+    /// Deferred to a job (`jobs`: a table read, a scan, an earlier command on its key, or a part that found no room
+    /// while it holds its keys): give the job its request with owned arguments (`jobs::submit`), or `jobs::cancel`
+    /// it. Nothing changed yet.
+    Defer(jobs::Pending),
 }
 
 /// What [`run`] did with a command.
@@ -458,9 +492,9 @@ enum Step {
 pub(crate) enum JobRun {
     /// Answered, or handed to a scan.
     Done,
-    /// No room: run it again later (`lsm::retry`).
+    /// No room: run it again later (`jobs::retry`).
     Busy,
-    /// A key must still be read from the tables (`lsm::to_read`).
+    /// A key must still be read from the tables (`jobs::to_read`).
     Read,
 }
 
@@ -477,28 +511,64 @@ pub(crate) fn execute(op: Op, args: Args<'_>) -> Ran {
     let need = match step {
         Step::Done(o) => return Ran::Done(o),
         Step::Busy => return Ran::Busy,
-        Step::Wait => lsm::Need::Wait,
-        Step::Read => lsm::Need::Read,
-        Step::Scan(s) => lsm::Need::Scan(s),
+        Step::Wait => jobs::Need::Wait,
+        Step::Read => jobs::Need::Read,
+        Step::Scan(s) => jobs::Need::Scan(s),
     };
-    lsm::reserve(&seq_keys(op, &args, me), need).map_or(Ran::Busy, Ran::Defer)
+    jobs::reserve(&seq_keys(op, &args, me), need).map_or(Ran::Busy, Ran::Defer)
+}
+
+/// Runs a multi-key write's part (a request with `jobs::HOLD_FLAG`; ADR 0012) here: its hold is reserved first, then
+/// it waits for earlier commands on its keys or runs; its success keeps its keys held ([`Outcome::Held`]). No hold
+/// free: `Fail::Busy`, nothing changed. Room missing after the hold was taken: parked as a job that keeps holding.
+fn execute_held(op: Op, args: Args<'_>) -> Ran {
+    let me = get_cpu_id();
+    let Some((p, waiting)) = jobs::reserve_hold(&seq_keys(op, &args, me)) else {
+        return Ran::Done(Outcome::Err(Fail::Busy));
+    };
+    if waiting {
+        return Ran::Defer(p);
+    }
+    // Its keys are held: no order check.
+    let step = run(op, args, &NoTables, false);
+    if !matches!(step, Step::Busy)
+        && let Some(c) = EXECUTED.get(me)
+    {
+        c.0.store(c.0.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+    match step {
+        Step::Done(o) => Ran::Done(jobs::hold_ran(p, o)),
+        Step::Busy | Step::Wait => {
+            jobs::park(p);
+            Ran::Defer(p)
+        }
+        Step::Read => {
+            jobs::defer_read(p);
+            Ran::Defer(p)
+        }
+        // A write's part never scans.
+        Step::Scan(_) => {
+            jobs::cancel(p);
+            Ran::Done(Outcome::Err(Fail::Internal))
+        }
+    }
 }
 
 /// Runs a deferred command (job `id` of `lsm`) again, with the table states read for it (`known`): its keys are
 /// held, so it does not check the order again.
 pub(crate) fn run_job(id: u16, known: &dyn Known) -> JobRun {
-    let Some(m) = lsm::job_msg(id) else { return JobRun::Done };
+    let Some(m) = jobs::job_msg(id) else { return JobRun::Done };
     let step =
         with_request(&m, |op, args| run(op, args, known, false)).unwrap_or(Step::Done(Outcome::Err(Fail::Internal)));
     match step {
         Step::Done(o) => {
-            lsm::complete(id, o);
+            jobs::complete(id, o);
             JobRun::Done
         }
         Step::Busy | Step::Wait => JobRun::Busy,
         Step::Read => JobRun::Read,
         Step::Scan(s) => {
-            if lsm::to_scan(id, s) {
+            if jobs::to_scan(id, s) {
                 JobRun::Done
             } else {
                 JobRun::Busy
@@ -507,9 +577,13 @@ pub(crate) fn run_job(id: u16, known: &dyn Known) -> JobRun {
     }
 }
 
-/// Runs `op` once (module docs of `lsm`): `fresh` commands first check the per-key order; writes make room first.
+/// Runs `op` once (module docs of `jobs` and `lsm`): `fresh` commands first check the per-key order (log on or off:
+/// one load while nothing waits); writes make room first.
 fn run(op: Op, args: Args<'_>, known: &dyn Known, fresh: bool) -> Step {
     let me = get_cpu_id();
+    if fresh && !jobs::idle() && jobs::conflicts(&seq_keys(op, &args, me)) {
+        return Step::Wait;
+    }
     if !wal::on() {
         // Without a log no record is built (an empty scratch that never allocates) and no table exists.
         let r = with_store(|m| {
@@ -520,9 +594,6 @@ fn run(op: Op, args: Args<'_>, known: &dyn Known, fresh: bool) -> Step {
             Some(Classified::Scan) if op == Op::Keys => Step::Done(list_keys(pattern_of(&args))),
             _ => Step::Done(Outcome::Err(Fail::Internal)),
         };
-    }
-    if fresh && !lsm::idle() && lsm::conflicts(&seq_keys(op, &args, me)) {
-        return Step::Wait;
     }
     let bound = record_bound(op, &args, me);
     if op.writes() {
@@ -581,19 +652,13 @@ fn pattern_of<'a>(args: &Args<'a>) -> &'a [u8] {
     }
 }
 
-/// The keys the sequencer orders `op` by on core `me`.
-pub(crate) fn seq_keys(op: Op, args: &Args<'_>, me: usize) -> lsm::SeqKeys {
+/// The keys the sequencer orders `op` by on core `me`: a key list's keys of this core, all of them tracked.
+pub(crate) fn seq_keys<'a>(op: Op, args: &Args<'a>, me: usize) -> jobs::SeqKeys<'a> {
     match (op, args) {
-        (Op::DbSize | Op::FlushAll | Op::Keys, _) => lsm::SeqKeys::ALL,
-        (_, Args::Key { hash, .. }) => lsm::SeqKeys::one(*hash),
-        (_, Args::Keys { keys, cores }) => {
-            let mut k = lsm::SeqKeys::NONE;
-            for key in keys.iter().filter(|k| shard::owner(k.hash, *cores) == me) {
-                k.push(key.hash);
-            }
-            k
-        }
-        _ => lsm::SeqKeys::ALL,
+        (Op::DbSize | Op::FlushAll | Op::Keys, _) => jobs::SeqKeys::All,
+        (_, Args::Key { hash, .. }) => jobs::SeqKeys::One(*hash),
+        (_, Args::Keys { keys, cores }) => jobs::SeqKeys::Owned { keys, cores: *cores, me },
+        _ => jobs::SeqKeys::All,
     }
 }
 
@@ -867,18 +932,10 @@ pub(crate) fn bare_message(op: Op) -> Message {
     m
 }
 
-/// The owner's side of a `KV` request (a reactor handler: runs inside this core's mesh poll). With the WAL on the
-/// answer may wait for durability, or the request for room in the log (`wal::on_request`).
+/// The owner's side of a `KV` request (a reactor handler: runs inside this core's mesh poll). The answer may wait
+/// for durability (the log on), the request for a job or for room in the log (`wal::on_request`).
 pub(crate) fn handle_request(src: usize, m: &Message) -> Reply {
-    if wal::on() {
-        return wal::on_request(src, m);
-    }
-    // Without the log nothing is ever busy or deferred.
-    let outcome = match run_request(m) {
-        Ran::Done(o) => o,
-        _ => Outcome::Err(Fail::Internal),
-    };
-    Reply::Now(reply_message(outcome))
+    wal::on_request(src, m)
 }
 
 /// The reply message of `outcome` (the executing core goes into the flags).
@@ -889,9 +946,10 @@ pub(crate) fn reply_message(outcome: Outcome) -> Message {
     reply
 }
 
-/// Decodes a `KV` request and runs it here (`execute`).
+/// Decodes a `KV` request and runs it here (`execute`, or `execute_held` for a multi-key write's part).
 pub(crate) fn run_request(m: &Message) -> Ran {
-    with_request(m, execute).unwrap_or(Ran::Done(Outcome::Err(Fail::Internal)))
+    let run = if m.flags & jobs::HOLD_FLAG != 0 { execute_held } else { execute };
+    with_request(m, run).unwrap_or(Ran::Done(Outcome::Err(Fail::Internal)))
 }
 
 /// Decodes a `KV` request and calls `f` with its op and arguments; `None` for an unknown op.

@@ -161,3 +161,12 @@ these issues are fixed before review instead of after it. Add an item when a rev
   below `CALL_TIMEOUT`, else a cross-core call times out or two cores wait on each other.
 - A shared protocol that names a peer to act (a leader handoff) makes that peer's polling a liveness dependency of
   every core: list what can stop it from polling (a long handler, a stopped core, a capped wait) and test each.
+- A hold or job that outlives its request has a named releaser (also when the client is gone or the log failed) and
+  reserves its budget before any side effect.
+- Fan-out ordering rules (holds in core order) cover every multi-core write, FLUSHALL and the other all-key writes
+  included, and hold with the log on and off.
+- A message that a hold's owner needs to end the hold (a durability check, an ack) never draws on a budget (credits,
+  `PENDING`, job slots) that requests waiting on that hold can use up: it has a reserve of its own, or is one-way.
+- A flag that waives a wait condition (a back-pressure override) leaves every place that reads the condition as "work
+  is needed" (a fallback cleanup, a full check) seeing the underlying condition, and is bounded to the one step it
+  unblocks; else the waiver turns off the recovery it exists for.

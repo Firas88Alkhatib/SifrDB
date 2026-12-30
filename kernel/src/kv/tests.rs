@@ -18,6 +18,7 @@ use smoltcp::storage::RingBuffer;
 
 mod group;
 mod hardening;
+mod holds;
 mod lsm;
 mod wal;
 
@@ -36,19 +37,32 @@ use crate::{
 /// a transmit side with `tx_cap` bytes of room per pass.
 struct MemPipe {
     rx: RingBuffer<'static, u8>,
+    /// The ring's storage, freed on drop (after the ring lets go of it).
+    storage: *mut [u8],
     tx: Vec<u8>,
     tx_cap: usize,
 }
 
 impl MemPipe {
     fn new(rx: usize, tx_cap: usize) -> MemPipe {
-        // Leaked: a few KiB per test; the ring borrows its storage for `'static`.
-        MemPipe { rx: RingBuffer::new(Box::leak(vec![0u8; rx].into_boxed_slice())), tx: Vec::new(), tx_cap }
+        // The ring borrows its storage for `'static`: leaked here, given back in `drop`.
+        let storage = Box::into_raw(vec![0u8; rx].into_boxed_slice());
+        // SAFETY: `storage` is a fresh allocation only the ring uses until `drop`, which takes the ring off it first.
+        MemPipe { rx: RingBuffer::new(unsafe { &mut *storage }), storage, tx: Vec::new(), tx_cap }
     }
 
     /// Receives as much of `data` as fits; how much.
     fn feed(&mut self, data: &[u8]) -> usize {
         self.rx.enqueue_slice(data)
+    }
+}
+
+impl Drop for MemPipe {
+    fn drop(&mut self) {
+        // The ring onto an empty slice first: nothing refers to `storage` any more.
+        self.rx = RingBuffer::new(&mut [][..]);
+        // SAFETY: `storage` came from `Box::into_raw` in `new` and nothing else refers to it (above).
+        drop(unsafe { Box::from_raw(self.storage) });
     }
 }
 
