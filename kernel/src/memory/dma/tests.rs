@@ -507,41 +507,54 @@ fn oom_probe(class_index: usize) -> u64 {
     let class = SizeClass::from_index(class_index).expect("class");
     let me = get_cpu_id();
     reclaim(class);
-    let start = stats(class).expect("pools up");
-    if start.chunks == start.max_chunks {
-        return PROBE_AT_CAP;
-    }
-    // Every buffer the pool's chunks hold comes out: the free ones, and the rest of a chunk not carved to its end (a
-    // test that runs early finds one), so the next `alloc` must grow.
     let per_chunk = Size2MiB::SIZE as usize / class.size();
-    let mut held: Vec<DmaBuf> = Vec::with_capacity(start.free_local + per_chunk + 1);
-    loop {
-        let s = stats(class).expect("pools up");
-        if s.free_local == 0 && s.carved == s.chunks * per_chunk {
-            break;
-        }
-        assert!(held.len() < held.capacity(), "CPU {me}: more {class:?} buffers than its chunks hold");
-        held.push(alloc(class).expect("a carved buffer"));
-    }
-    let empty = stats(class).expect("pools up");
-    assert_eq!(empty.chunks, start.chunks, "CPU {me}: taking carved buffers grew the pool");
+    let mut held: Vec<DmaBuf> = Vec::new();
     // 4 GiB of guest memory is at most 2048 huge frames.
     let frames = get_frame_allocator();
     let mut huge: Vec<x86_64::structures::paging::PhysFrame<Size2MiB>> = Vec::with_capacity(4096);
-    // LLFree may refuse once while it still has frames (another tree or this core's reservation is tried on the next
-    // call; a test that runs early sees it): empty means several refusals in a row.
-    let mut refusals = 0;
-    while refusals < 8 {
-        match frames.allocate::<Size2MiB>() {
-            Some(frame) => {
-                assert!(huge.len() < huge.capacity(), "CPU {me}: more 2 MiB frames than the guest has");
-                huge.push(frame);
-                refusals = 0;
+    let (start, refused) = loop {
+        let start = stats(class).expect("pools up");
+        if start.chunks == start.max_chunks {
+            for frame in huge.drain(..) {
+                // SAFETY: every frame came from `allocate::<Size2MiB>` below and was never used.
+                unsafe { frames.deallocate(frame) };
             }
-            None => refusals += 1,
+            return PROBE_AT_CAP;
         }
-    }
-    let refused = alloc(class).err();
+        // Every buffer the pool's chunks hold comes out: the free ones, and the rest of a chunk not carved to its end
+        // (a test that runs early finds one), so the next `alloc` must grow.
+        held.reserve(start.free_local + per_chunk + 1);
+        loop {
+            let s = stats(class).expect("pools up");
+            if s.free_local == 0 && s.carved == s.chunks * per_chunk {
+                break;
+            }
+            assert!(held.len() < held.capacity(), "CPU {me}: more {class:?} buffers than its chunks hold");
+            held.push(alloc(class).expect("a carved buffer"));
+        }
+        let empty = stats(class).expect("pools up");
+        assert_eq!(empty.chunks, start.chunks, "CPU {me}: taking carved buffers grew the pool");
+        // LLFree may refuse once while it still has frames (another tree or this core's reservation is tried on the
+        // next call; a test that runs early sees it): empty means several refusals in a row.
+        let mut refusals = 0;
+        while refusals < 8 {
+            match frames.allocate::<Size2MiB>() {
+                Some(frame) => {
+                    assert!(huge.len() < huge.capacity(), "CPU {me}: more 2 MiB frames than the guest has");
+                    huge.push(frame);
+                    refusals = 0;
+                }
+                None => refusals += 1,
+            }
+        }
+        // LLFree also refuses while frames are free that this core cannot reach (measured: 183 of them). They can come
+        // within reach at any moment, when another core frees or allocates: then the pool grows, rightly, and the
+        // probe starts over with the new chunk (at the latest at the cap).
+        match alloc(class) {
+            Ok(buf) => held.push(buf),
+            Err(e) => break (start, e),
+        }
+    };
     let region = DmaRegion::new(Size2MiB::SIZE as usize, RegionAlign::Huge).err();
     let after = stats(class).expect("pools up");
     // Recovery: with the frames back, the next alloc grows. (Not with a single frame back: measured, LLFree does not
@@ -552,7 +565,7 @@ fn oom_probe(class_index: usize) -> u64 {
     }
     let grown = alloc(class);
     let grown_stats = stats(class).expect("pools up");
-    assert_eq!(refused, Some(DmaError::OutOfMemory), "CPU {me}: {class:?} below the cap without frames");
+    assert_eq!(refused, DmaError::OutOfMemory, "CPU {me}: {class:?} below the cap without frames");
     assert_eq!(region, Some(DmaError::OutOfMemory), "CPU {me}: a 2 MiB region without frames");
     assert_eq!(after.chunks, start.chunks, "CPU {me}: a failed grow added a chunk");
     let grown = grown.unwrap_or_else(|e| panic!("CPU {me}: no recovery after a frame came back: {e:?}"));

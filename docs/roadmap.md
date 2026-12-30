@@ -83,6 +83,8 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
   that keep each key's value.
 - [ ] **8.1d Fair table reads**: a cap on the readers multi-key jobs (MGET, EXISTS, DEL, MSETNX) use at once, so a few
   long ones cannot hold up every single-key table read of a core.
+- [ ] **8.1e Resumable request parsing**: a request too large for the receive ring is parsed once, not again from its start
+  for each argument (1000 arguments hold a core about 10 ms today).
 - [ ] **8.2 Expiry data model**: an expiry time in the memtable, SSTable and WAL records, a wall-clock source,
   expired entries dropped at compaction (design check first: on-disk formats).
 - [ ] **8.3 Expiry commands**: SET EX/PX/EXAT/PXAT/KEEPTTL/NX/XX/GET, SETEX/PSETEX, EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT,

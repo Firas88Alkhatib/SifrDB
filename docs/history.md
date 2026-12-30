@@ -2069,6 +2069,17 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     first looked 22 % slower; with both versions pinned to fixed cores and a second VM of the old one as a control,
     every VM alternates between the same two speeds (0.39 and 0.81 ms average), the new code like the old: 27 and 23
     rounds, the controls apart as much as the versions. The cause of the two speeds is not known (M9).
-  - Follow-ups: 8.1d, a cap on the readers multi-key jobs use at once; the first MSET of 400-500 KB with many arguments
-    on a new connection stalls about 5 s over slirp, before this task too (seen by the new `e2e` step; a closed receive
-    window is suspected, not confirmed).
+  - Follow-ups: 8.1d, a cap on the readers multi-key jobs use at once. (The MSET stall the new `e2e` step
+    showed is fixed right after, below.)
+- [x] **Receive stall** (a fix after 8.1c). A first request on a connection over 64 KiB with many arguments took 5 s
+  (MSET of 500 pairs of 300 B or more). The server left an incomplete request in the receive ring until it was sure not
+  to fit (`min_len` past the ring's size). With 44 whole segments queued (64240 bytes) and an argument ending within the
+  last 1296, it waited for more, while the sender held back a segment larger than the window (silly window avoidance)
+  until its persist timer: 5 s with slirp. Now a request still incomplete with less than a quarter of the ring free is
+  linearized (`RX_FREE`): 5010 ms to 10 ms. The linearization buffer also doubles instead of growing by one argument.
+  Also: the DMA test `pools_report_out_of_memory_apart_from_exhaustion_and_recover` failed in `ci` (twice in one run),
+  a wrong assumption of the test: LLFree refuses 2 MiB frames to a core while some are free out of its reach (measured
+  183 of about 1950), and they can come within reach a moment later. It starts over now. For M9: a core short of huge
+  frames can thus get `OutOfMemory` with about 9 % of them still free.
+  Follow-up (8.1e): those 10 ms are `linearize` parsing the request from its start for each argument (quadratic; 1000
+  arguments hold the core that long); it needs a resumable parser.

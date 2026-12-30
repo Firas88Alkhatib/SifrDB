@@ -13,8 +13,8 @@
 //! ECHO's argument for its reply) is first copied into memory the connection owns: its arena ([`ARENA`] bytes,
 //! allocated on first use, carved in request order: `kvstore::Fifo`), or, for a request larger than that, a block of
 //! its own. A request that finds the arena full waits (still queued in the socket) until earlier ones retire. Only a
-//! request that crosses the ring's end, or that is larger than the ring (64 KiB; values go up to [`MAX_VALUE`]), is
-//! *linearized*: copied, as it arrives, into the connection's own buffer (grown on demand, fallibly), then parsed
+//! request that crosses the ring's end, or that does not fit three quarters of it (64 KiB; values go up to
+//! [`MAX_VALUE`]), is *linearized*: copied, as it arrives, into the connection's own buffer (grown on demand, fallibly), then parsed
 //! there; a large one's buffer is then handed to the request as its block (no second copy). Inline requests that need
 //! unescaping use a 64 KiB scratch buffer allocated on first use. While a request with a block of its own (or a
 //! fan-out) is in flight, parsing waits: one large request per connection at a time.
@@ -173,6 +173,9 @@ const BUSY_MIN_NS: u64 = 20_000;
 const BUSY_MAX_NS: u64 = 1_000_000;
 /// A linearization buffer larger than this is freed once its request is answered.
 const LIN_KEEP: usize = SOCKET_BUFFER;
+/// A request still incomplete with less than this part (1/n) of the receive ring free is linearized (`Conn::parse`).
+const RX_FREE: usize = 4;
+const _: () = assert!(SOCKET_BUFFER / RX_FREE >= 2 * 1460, "whole segments fit what is left free");
 /// A connection with replies queued that the peer does not take for this long is reset (a vanished peer can leave the
 /// windows at zero for ever: `net::echo`).
 pub const STALL: Duration = Duration::from_secs(60);
@@ -1916,8 +1919,11 @@ impl Conn {
                 }
                 Ok(Parsed::Incomplete { min_len }) => {
                     self.scratch = scratch;
-                    // The request crosses the ring's end, or can never fit the ring: linearize it.
-                    if wrapped || min_len > capacity {
+                    // The request crosses the ring's end, can never fit the ring, or leaves little of it free:
+                    // linearize it. The last, since a sender holds back a segment that does not fit the window
+                    // (silly window avoidance) until its persist timer: with less than a segment free and the
+                    // request still short of `min_len`, both sides would wait (5 s with slirp).
+                    if wrapped || min_len > capacity || capacity - queued < capacity / RX_FREE {
                         self.lin_active = true;
                         sh.stats.linearized += 1;
                         continue;
@@ -2009,10 +2015,17 @@ impl Conn {
                         return Some(false);
                     }
                     let want = want.min(queued);
-                    // `LIN_SLACK` more: the request's records fit after it if the buffer is handed over.
-                    if self.lin.try_reserve_exact(want + LIN_SLACK).is_err() {
-                        self.fail_oom();
-                        return None;
+                    // `LIN_SLACK` more: the request's records fit after it if the buffer is handed over. It at least
+                    // doubles (within the largest request's): a request of many arguments grows it one at a time.
+                    let need = have + want + LIN_SLACK;
+                    if self.lin.capacity() < need {
+                        let room = need.max((2 * self.lin.capacity()).min(MAX_FRAME + LIN_SLACK));
+                        if self.lin.try_reserve_exact(room - have).is_err()
+                            && self.lin.try_reserve_exact(need - have).is_err()
+                        {
+                            self.fail_oom();
+                            return None;
+                        }
                     }
                     self.lin.resize(have + want, 0);
                     let got = pipe.rx_take(&mut self.lin[have..]);

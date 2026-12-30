@@ -352,6 +352,53 @@ fn a_request_across_the_ring_end_is_linearized() {
     assert!(sh.stats.linearized > before, "no request wrapped");
 }
 
+/// A request of many arguments larger than the ring, from a sender that sends only whole segments (as TCP does: silly
+/// window avoidance): the server takes it out of the ring while a segment still fits, whatever the ring's fill was
+/// when the request began. Else both sides wait, until the sender's persist timer (5 s with slirp).
+#[test_case]
+fn a_large_request_never_waits_with_less_than_a_segment_free() {
+    const SEGMENT: usize = 1460;
+    let (mut conn, mut sh) = setup();
+    let keys = keys_of(get_cpu_id(), 400, "seg");
+    let mut args: Vec<&[u8]> = vec![b"MSET"];
+    let value = [b'v'; 300];
+    keys.iter().for_each(|k| args.extend([k.as_slice(), &value]));
+    let request = cmd(&args);
+    assert!(request.len() > crate::net::SOCKET_BUFFER);
+    for before in [0, 1, 700, 5000, 40_000] {
+        let mut pipe = MemPipe::new(crate::net::SOCKET_BUFFER, usize::MAX);
+        // Empty inline requests move the ring's read position first.
+        pipe.feed(&vec![b'\n'; before]);
+        conn.poll(&mut pipe, &mut sh);
+        let mut left = request.as_slice();
+        while !left.is_empty() {
+            let n = left.len().min(SEGMENT);
+            assert!(
+                pipe.rx.window() >= n,
+                "{before} bytes before: {} free, the server waits for more",
+                pipe.rx.window()
+            );
+            // The sender fills the window with whole segments.
+            while !left.is_empty() && pipe.rx.window() >= left.len().min(SEGMENT) {
+                let n = pipe.feed(&left[..left.len().min(SEGMENT)]);
+                left = &left[n..];
+            }
+            conn.poll(&mut pipe, &mut sh);
+        }
+        block_on_reply(&mut conn, &mut sh, &mut pipe);
+        assert_eq!(pipe.tx, b"+OK\r\n");
+    }
+}
+
+/// Polls until a reply is out.
+fn block_on_reply(conn: &mut Conn, sh: &mut Shared, pipe: &mut MemPipe) {
+    let deadline = crate::time::now() + core::time::Duration::from_secs(5);
+    while pipe.tx.is_empty() {
+        assert!(crate::time::now() < deadline, "no reply");
+        conn.poll(pipe, sh);
+    }
+}
+
 /// The memory cap: a core over its cap refuses writes with Redis's OOM text; reads and DEL still work.
 #[test_case]
 fn a_core_over_its_cap_replies_oom() {

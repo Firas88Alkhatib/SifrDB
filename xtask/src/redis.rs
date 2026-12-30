@@ -645,7 +645,13 @@ fn mget_order(addr: SocketAddr, seed: u64) -> Check<()> {
     // In two halves: at most 1023 arguments each.
     for half in mset[1..].chunks(KEYS) {
         let args: Vec<&[u8]> = std::iter::once(&mset[0]).chain(half).map(|a| &a[..]).collect();
+        let start = Instant::now();
         compare(&exchange(&mut s, &resp(&args), 5)?, b"+OK\r\n")?;
+        // A request larger than the guest's receive buffer: 5 s when it waits for the sender's persist timer.
+        let took = start.elapsed();
+        if took > Duration::from_secs(3) {
+            return Err(format!("an MSET of {} arguments took {took:?}: a closed receive window?", args.len()));
+        }
     }
     let (mut input, mut want) = (Vec::new(), Vec::new());
     for step in [1, 7, 333] {
