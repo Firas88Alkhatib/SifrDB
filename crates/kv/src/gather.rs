@@ -18,6 +18,9 @@
 //! **Values below the memtables.** A key no memtable has comes from [`Reads`], the values the caller read from the
 //! tables; [`gather`] asks for a missing one by its index ([`GatherError::Read`]). It only lends from the list or
 //! copies, so asking for one more read loses nothing: the caller keeps every value it read.
+//!
+//! **Expiry** (ADR 0013) is judged when the part is gathered, also for a value read earlier (the [`Value`] in
+//! [`Reads`] carries its table's expiry): an expired one is nil.
 
 use alloc::vec::Vec;
 use core::{mem::ManuallyDrop, ptr, slice};
@@ -277,7 +280,7 @@ impl Reads {
         self.find(i).is_ok()
     }
 
-    /// Key `i` has `value` in the tables (`None`: absent or deleted there).
+    /// Key `i` has `value` in the tables, with the expiry it has there (`None`: absent or deleted there).
     pub fn insert(&mut self, i: usize, value: Option<Value>) -> Result<(), AllocError> {
         self.put(i, value.map_or(Read::Absent, Read::Value))
     }
@@ -352,22 +355,28 @@ fn owned(keys: &dyn KeyList) -> usize {
 }
 
 /// The values of the keys this store owns, in request order, each from the newest place that has the key: the active
-/// store, a frozen one, then `reads`. `charge` is what the caller charged for the values in `reads`; the part's own
-/// block is added to it ([`Part::block_cost`]), and the caller charges that too or drops the part. On an error nothing
-/// stays lent, and `reads` is as it was.
-pub fn gather(mem: &Memtables, keys: &dyn KeyList, reads: &Reads, charge: usize) -> Result<Part, GatherError> {
+/// store, a frozen one, then `reads`; nil if that value has expired at `now`. `charge` is what the caller charged for
+/// the values in `reads`; the part's own block is added to it ([`Part::block_cost`]), and the caller charges that too
+/// or drops the part. On an error nothing stays lent, and `reads` is as it was.
+pub fn gather(
+    mem: &Memtables,
+    keys: &dyn KeyList,
+    reads: &Reads,
+    charge: usize,
+    now: u64,
+) -> Result<Part, GatherError> {
     let mut part = Part::new(owned(keys), charge)?;
     let (mut k, mut at) = (0, 0);
     for i in 0..keys.count() {
         let Some((hash, key)) = keys.key(i) else { continue };
-        let value = match mem.active.lookup(hash, key) {
+        let value = match mem.active.lookup_at(hash, key, now) {
             Found::Value(v) => Some(v),
             Found::Tombstone => None,
-            Found::Missing => match Memtables::below(&mem.frozen, mem.older, hash, key) {
+            Found::Missing => match Memtables::below(&mem.frozen, mem.older, hash, key, now) {
                 Some(Older::Frozen(v)) => Some(v),
                 // `below` looks at memory only: never a table's bytes.
-                Some(Older::Absent | Older::Table(_)) => None,
-                None => reads.get(&mut at, i).ok_or(GatherError::Read(i))?,
+                Some(Older::Absent | Older::Table { .. }) => None,
+                None => reads.get(&mut at, i).ok_or(GatherError::Read(i))?.filter(|v| !v.is_expired(now)),
             },
         };
         if let Some(v) = value {

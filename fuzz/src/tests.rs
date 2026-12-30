@@ -103,7 +103,8 @@ fn seed_manifest() -> Vec<Vec<u8>> {
 }
 
 /// `kv_redo`: every kind of record (SetMany with a repeated key and an empty value, before and after an APPEND and a
-/// DEL of its keys) with nothing below and over a value in the tables; and a SetMany whose last length runs past it.
+/// DEL of its keys; SetEx and Expire before and after an APPEND, a Set and a DEL) with nothing below and over a value
+/// in the tables, with and without an expiry; and a SetMany whose last length runs past it.
 fn seed_redo() -> Vec<Vec<u8>> {
     let field = |b: &[u8]| [&(b.len() as u32).to_le_bytes()[..], b].concat();
     let one = |tag: u8, key: &[u8], rest: &[u8]| [&[tag][..], &field(key), rest].concat();
@@ -142,7 +143,34 @@ fn seed_redo() -> Vec<Vec<u8>> {
     let mut capped = input([2, 0], &[many(&[(b"a", &big), (b"b", &big), (b"a", b""), (b"b", b"")])]);
     capped.extend_from_slice(&u16::MAX.to_le_bytes());
     capped.extend_from_slice(&input([0, 0], &[one(2, b"a", b"more"), many(&[(b"c", &big), (b"d", &big)])])[2..]);
-    vec![input([0, 0], &records), input([1, 2], &flushed), input([1, 1], &[one(1, b"k", b"x"), torn]), capped]
+    let ex =
+        |tag: u8, expiry: u64, key: &[u8], rest: &[u8]| [&[tag][..], &expiry.to_le_bytes(), &field(key), rest].concat();
+    let expiring = [
+        ex(6, 5, b"a", b"1"),
+        one(2, b"a", b"+"),
+        ex(7, 1 << 40, b"a", b""),
+        ex(7, 7, b"b", b""),
+        one(2, b"b", b"+"),
+        ex(7, 0, b"b", b""),
+        one(2, b"c", b"+"),
+        one(1, b"a", b"2"),
+        [&[3u8][..], &field(b"b")].concat(),
+        ex(7, 7, b"b", b""),
+        ex(6, 8, b"b", b"again"),
+    ];
+    // An Expire over a frozen value.
+    let mut frozen = input([0, 0], &[ex(6, 5, b"a", b"1")]);
+    frozen.extend_from_slice(&u16::MAX.to_le_bytes());
+    frozen.extend_from_slice(&input([0, 0], &[ex(7, 6, b"a", b""), ex(6, 0, b"a", b"zero")])[2..]);
+    vec![
+        input([0, 0], &records),
+        input([1, 2], &flushed),
+        input([1, 1], &[one(1, b"k", b"x"), torn]),
+        capped,
+        input([0, 0], &expiring),
+        input([1, 3], &expiring),
+        frozen,
+    ]
 }
 
 /// The seed corpus, per target.

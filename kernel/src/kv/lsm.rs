@@ -971,7 +971,7 @@ pub(crate) fn begin_scan(pattern: Option<&[u8]>) -> Result<Scan, Room> {
     let point = wal::freeze_point();
     let r = super::with_store(|m| {
         let (n, charged) = (m.frozen().len(), m.active().used());
-        let r = m.begin_scan(version, pattern);
+        let r = m.begin_scan(version, pattern, super::NOW);
         (r, m.frozen().len() > n, charged)
     })
     .ok_or(Room::Fail(Fail::Internal))?;
@@ -1799,7 +1799,8 @@ async fn build_table(
         let Some(entries) = order.entries() else { return Err(Some("no sorted entries".into())) };
         let mut bytes = 0u64;
         let mut outgrown = false;
-        'entries: for (n, (k, v)) in entries.enumerate() {
+        'entries: for (n, e) in entries.enumerate() {
+            let (k, v) = (e.key, e.value);
             bytes += (k.len() + v.stored_len()) as u64;
             loop {
                 match flush.add(k, v) {
@@ -2487,7 +2488,7 @@ async fn table_state<R>(
         let (lba, blocks) = match step {
             Cached::Absent => return Ok(f(TableState::Absent)),
             Cached::Deleted => return Ok(f(TableState::Deleted)),
-            Cached::Value => return Ok(f(TableState::Value(&buf.hit))),
+            Cached::Value => return Ok(f(TableState::plain(&buf.hit))),
             Cached::Read { lba, blocks } => (lba, blocks),
         };
         #[cfg(test)]
@@ -2521,7 +2522,7 @@ async fn table_state<R>(
         match fed {
             Ok(None) => {}
             Ok(Some(Found::Deleted)) => return Ok(f(TableState::Deleted)),
-            Ok(Some(Found::Value { data, .. })) => return Ok(f(TableState::Value(data))),
+            Ok(Some(Found::Value { data, .. })) => return Ok(f(TableState::plain(data))),
             Err(e) => {
                 error!("kv: CPU {}: a table block does not decode ({e:?})", get_cpu_id());
                 return Err(Fail::TableIo);
@@ -2568,7 +2569,7 @@ async fn read_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
                         continue;
                     }
                     let state = table_state(cell, key, buf, |s| match s {
-                        TableState::Value(v) => {
+                        TableState::Value { data: v, .. } => {
                             pace.read(v.len());
                             true
                         }

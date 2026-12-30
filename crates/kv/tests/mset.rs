@@ -51,7 +51,7 @@ impl TableRead for Tables<'_> {
 
 fn state<'a>(tables: &'a Map, key: &[u8]) -> TableState<'a> {
     match tables.get(key) {
-        Some(Some(v)) => TableState::Value(v),
+        Some(Some(v)) => TableState::plain(v),
         Some(None) => TableState::Deleted,
         None => TableState::Absent,
     }
@@ -73,7 +73,7 @@ fn exec_known<L: Log<Error: Into<R>>>(
     args: Args<'_>,
     known: &dyn Known,
 ) -> R {
-    match exec::execute(mem, log, op, args, known, &mut Vec::new()) {
+    match exec::execute(mem, log, op, args, known, 0, &mut Vec::new()) {
         Exec::Read(i) => R::Read(i),
         Exec::Done(Outcome::Ok) => R::Ok,
         Exec::Done(Outcome::Int(n)) => R::Int(n),
@@ -118,8 +118,8 @@ fn set(mem: &mut Memtables, log: &mut MemLog, key: &[u8], value: &[u8]) {
 }
 
 fn one(mem: &mut Memtables, log: &mut MemLog, op: Op, key: &[u8], value: &[u8], known: &dyn Known) {
-    let args = Args::Key { hash: h(key), key, value, n: 0 };
-    assert!(matches!(exec::execute(mem, Some(log), op, args, known, &mut Vec::new()), Exec::Done(_)), "{op:?}");
+    let args = Args::Key { hash: h(key), key, value, n: 0, expiry: 0 };
+    assert!(matches!(exec::execute(mem, Some(log), op, args, known, 0, &mut Vec::new()), Exec::Done(_)), "{op:?}");
 }
 
 /// The active store's entries (`None`: a tombstone).
@@ -133,12 +133,12 @@ fn cost(key: &[u8], value: &[u8]) -> usize {
 
 #[test]
 fn op_codes_and_kinds() {
-    for op in [Op::MSet, Op::MSetNx, Op::NoneExist, Op::GetMany] {
+    for op in [Op::MSet, Op::MSetNx, Op::NoneExist, Op::GetMany, Op::Expire] {
         assert_eq!(Op::from_code(op.code()), Some(op));
         assert!(!op.has_value());
         assert_eq!(op.writes(), !matches!(op, Op::NoneExist | Op::GetMany));
     }
-    assert_eq!(Op::from_code(Op::GetMany.code() + 1), None);
+    assert_eq!(Op::from_code(Op::Expire.code() + 1), None);
 }
 
 /// One record per MSET with the pairs as given, the last value of a key named twice (new or not), and the charge
@@ -233,10 +233,10 @@ fn msetnx_sees_keys_everywhere() {
     tables.insert(b"shadowed".to_vec(), Some(b"t".to_vec()));
     mem.set_tables(true);
     set(&mut mem, &mut log, b"frozen", b"f");
-    one(&mut mem, &mut log, Op::Del, b"shadowed", b"", &TableState::Value(b"t"));
+    one(&mut mem, &mut log, Op::Del, b"shadowed", b"", &TableState::plain(b"t"));
     mem.freeze().unwrap();
     set(&mut mem, &mut log, b"active", b"a");
-    one(&mut mem, &mut log, Op::Del, b"frozen-gone", b"", &TableState::Value(b"t"));
+    one(&mut mem, &mut log, Op::Del, b"frozen-gone", b"", &TableState::plain(b"t"));
     let (before, logged) = (active(&mem), log.records.len());
     let absent: [&[u8]; 4] = [b"none", b"table-gone", b"shadowed", b"frozen-gone"];
     for exists in [&b"active"[..], b"frozen", b"table"] {
@@ -429,8 +429,8 @@ fn check(steps: &[Step], cap: usize) {
             Step::Set(k, n) | Step::Append(k, n) => {
                 let (k, v) = (key(*k), value(i * 16, *n));
                 let op = if matches!(s, Step::Set(..)) { Op::Set } else { Op::Append };
-                let args = Args::Key { hash: h(&k), key: &k, value: &v, n: 0 };
-                match exec::execute(&mut mem, Some(&mut log), op, args, &state(&tables, &k), &mut Vec::new()) {
+                let args = Args::Key { hash: h(&k), key: &k, value: &v, n: 0, expiry: 0 };
+                match exec::execute(&mut mem, Some(&mut log), op, args, &state(&tables, &k), 0, &mut Vec::new()) {
                     Exec::Done(Outcome::Err(_)) => refused = true,
                     Exec::Done(_) if op == Op::Set => {
                         model.insert(k, v);
@@ -441,8 +441,8 @@ fn check(steps: &[Step], cap: usize) {
             }
             Step::Del(k) => {
                 let k = key(*k);
-                let args = Args::Key { hash: h(&k), key: &k, value: b"", n: 0 };
-                match exec::execute(&mut mem, Some(&mut log), Op::Del, args, &state(&tables, &k), &mut Vec::new()) {
+                let args = Args::Key { hash: h(&k), key: &k, value: b"", n: 0, expiry: 0 };
+                match exec::execute(&mut mem, Some(&mut log), Op::Del, args, &state(&tables, &k), 0, &mut Vec::new()) {
                     Exec::Done(Outcome::Err(_)) => refused = true,
                     Exec::Done(Outcome::Int(n)) => assert_eq!(n, i64::from(model.remove(&k).is_some())),
                     e => panic!("{e:?}"),

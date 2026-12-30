@@ -307,7 +307,7 @@ proptest! {
     #[test]
     fn decode_never_panics(
         mut bytes in proptest::collection::vec(prop_oneof![any::<u8>(), 0u8..4], 0..64),
-        tag in proptest::option::of(1u8..=5),
+        tag in proptest::option::of(1u8..=7),
     ) {
         if let (Some(tag), Some(first)) = (tag, bytes.first_mut()) {
             *first = tag;
@@ -355,6 +355,31 @@ fn decode_rejects_malformed_records() {
     for (rec, what) in bad {
         assert_eq!(redo::decode(rec), Err(DecodeError::Malformed), "{what}");
     }
+    // SetEx and Expire: an expiry, the key's length, the key (and the value).
+    let e = [7u8, 0, 0, 0, 0, 0, 0, 1];
+    let bad: [(u8, &[u8], &[u8], &str); 9] = [
+        (redo::SET_EX, &[0; 8], &[1, 0, 0, 0, b'k', b'v'], "an expiry of 0"),
+        (redo::SET_EX, &e[..7], &[], "short expiry"),
+        (redo::SET_EX, &e, &[1, 0, 0], "short length"),
+        (redo::SET_EX, &e, &[2, 0, 0, 0, b'k'], "key past the end"),
+        (redo::EXPIRE, &e[..7], &[], "short expiry"),
+        (redo::EXPIRE, &e, &[], "no key length"),
+        (redo::EXPIRE, &e, &[2, 0, 0, 0, b'k'], "key past the end"),
+        (redo::EXPIRE, &e, &[1, 0, 0, 0, b'k', 0], "trailing bytes"),
+        (redo::EXPIRE, &[0; 8], &[0xFF, 0xFF, 0xFF, 0xFF, b'k'], "huge length"),
+    ];
+    for (tag, expiry, rest, what) in bad {
+        let rec = [&[tag][..], expiry, rest].concat();
+        assert_eq!(redo::decode(&rec), Err(DecodeError::Malformed), "{tag}: {what}");
+    }
+    let expiry = 7 | 1 << 56;
+    let rec = [&[redo::SET_EX][..], &e, &[1, 0, 0, 0], b"kvw"].concat();
+    assert_eq!(redo::decode(&rec), Ok(Redo::SetEx { key: b"k", value: b"vw", expiry }));
+    let rec = [&[redo::EXPIRE][..], &e, &[1, 0, 0, 0], b"k"].concat();
+    assert_eq!(redo::decode(&rec), Ok(Redo::Expire { key: b"k", expiry }));
+    let rec = [&[redo::EXPIRE][..], &[0; 8], &[0; 4]].concat();
+    assert_eq!(redo::decode(&rec), Ok(Redo::Expire { key: b"", expiry: 0 }));
+    assert_eq!((redo::SET_EX, redo::EXPIRE, redo::EXPIRY_BYTES), (6, 7, 8), "the format's tags");
     let rec = [&[redo::SET_MANY][..], &[1, 0, 0, 0, 2, 0, 0, 0], b"kvw", &[0; 8]].concat();
     let Ok(Redo::SetMany(pairs)) = redo::decode(&rec) else { panic!("set many") };
     assert_eq!(pairs.collect::<Vec<_>>(), [(&b"k"[..], &b"vw"[..]), (b"", b"")]);
@@ -539,4 +564,55 @@ fn replayed_append_to_a_lent_value_near_the_cap_charges_the_same() {
         }
         assert!(appended > 0 && refused > 0, "{len} + {add}: the caps did not straddle the need");
     }
+}
+
+/// `SetEx` and `Expire` cut at every length, with every key length around the right one, and expiry 0: decoded exactly
+/// when the format says so (computed here from its table, not by the decoder), and one that is not leaves the
+/// memtables as they were, its LSN not noted.
+#[test]
+fn expiry_records_at_every_length() {
+    let mut accepted = 0;
+    for tag in [redo::SET_EX, redo::EXPIRE] {
+        // Miri is slow: two of them.
+        for &expiry in &[0u64, u64::MAX, 1, 0x0102_0304_0506_0708][..if cfg!(miri) { 2 } else { 4 }] {
+            let body = b"keyvalue";
+            for klen in (0..=body.len() as u32 + 1).chain([0x100, 1 << 24, 1 << 31, u32::MAX - 12, u32::MAX]) {
+                let full = [&[tag][..], &expiry.to_le_bytes(), &klen.to_le_bytes(), body].concat();
+                for len in 1..=full.len() {
+                    let rec = &full[..len];
+                    // After the tag: 8 bytes of expiry, 4 of length, the key, and for a SetEx the value.
+                    let rest = len.checked_sub(13).map(|n| n as u64);
+                    let fits = rest.is_some_and(|n| match tag {
+                        redo::SET_EX => u64::from(klen) <= n && expiry != 0,
+                        _ => u64::from(klen) == n,
+                    });
+                    let got = redo::decode(rec);
+                    if fits {
+                        let (key, value) = body[..len - 13].split_at(klen as usize);
+                        let want = match tag {
+                            redo::SET_EX => Redo::SetEx { key, value, expiry },
+                            _ => Redo::Expire { key, expiry },
+                        };
+                        assert_eq!(got, Ok(want), "{rec:?}");
+                        accepted += 1;
+                        continue;
+                    }
+                    assert_eq!(got, Err(DecodeError::Malformed), "{rec:?}");
+                    let mut mem = kv::Memtables::new(1 << 20);
+                    mem.active_mut().set(h(b"key"), b"key", b"v", kv::Cond::Always).unwrap();
+                    let used = mem.active().used();
+                    let r = mem.replay(9, rec, h, &mut kv::exec::NoTables);
+                    assert_eq!(r, Err(redo::ReplayError::Decode(DecodeError::Malformed)));
+                    assert_eq!(
+                        (mem.active().lsn_range(), mem.active().entries(), mem.active().used()),
+                        (None, 1, used)
+                    );
+                    let v = mem.active().get(h(b"key"), b"key").unwrap();
+                    assert_eq!((v.as_slice(), v.expiry()), (&b"v"[..], 0));
+                }
+            }
+        }
+    }
+    // SetEx: a key of 0 to n bytes in each of the 9 cuts with n of the body, not with expiry 0; Expire: 1 per cut.
+    assert_eq!(accepted, if cfg!(miri) { 45 + 9 * 2 } else { 45 * 3 + 9 * 4 });
 }

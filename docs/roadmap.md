@@ -90,10 +90,10 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 - **8.2 Expiry data model** ([ADR 0013](decisions/0013-key-expiry-data-model.md)):
   - [x] **8.2a-i Tables** ([notes](history.md#82a-i-expiry-in-tables); host: `sstable`, `lsm`, superblock version): expiry in table entries, footer and manifest,
     size bounds, expired entries dropped by compaction under the ADR's rule (given by the caller).
-  - [ ] **8.2a-ii Store** (host: `kv`): expiry in the value header, the `SetEx` and `Expire` records and their replay,
+  - [x] **8.2a-ii Store** ([notes](history.md#82a-ii-expiry-in-the-store); host: `kv`): expiry in the value header, the `SetEx` and `Expire` records and their replay,
     expired keys absent to every command, expired entries dropped by flush.
   - [ ] **8.2b Clock and kernel**: the wall clock (KVM's, else the RTC), the cached time per core, the drop rule's
-    inputs and the new formats in the service (follow-ups for it in the 8.2a-i notes).
+    inputs and the new formats in the service (follow-ups for it in the 8.2a-i and 8.2a-ii notes).
 - [ ] **8.3 Expiry commands**: SET EX/PX/EXAT/PXAT/KEEPTTL/NX/XX/GET, SETEX/PSETEX, EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT,
   TTL/PTTL, PERSIST, GETEX; lazy expiry on read.
 - [ ] **8.4 Active expiry**: a background sweep per core, as Redis's active expire cycle.

@@ -121,8 +121,8 @@ const SECTOR: usize = WAL_SECTOR as usize;
 pub const SECTOR_BYTES: u32 = WAL_SECTOR;
 /// Record bytes a sector holds.
 const PAYLOAD: usize = SECTOR - SECTOR_HEADER_LEN;
-/// The largest record: any request's (a request's record is shorter than its RESP frame, plus a margin for INCR's
-/// decimal result).
+/// The largest record: any request's (its key and value are part of its RESP frame; the margin holds a `SetEx`
+/// record's own bytes and INCR's decimal result: asserted at `super::record_bound`).
 pub const MAX_RECORD: usize = super::server::MAX_FRAME + 64;
 /// Sectors of the largest batch: one holds the largest record.
 pub const BATCH_SECTORS: u32 = (MAX_RECORD + RECORD_HEADER_LEN).div_ceil(PAYLOAD) as u32;

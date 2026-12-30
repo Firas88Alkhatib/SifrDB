@@ -187,3 +187,5 @@ these issues are fixed before review instead of after it. Add an item when a rev
   device, while running and in recovery (reading a record back does not prove that).
 - A condition that becomes true by time alone needs a timer as its waker, not only change events; and a baseline
   subtracted from a counter ("already handled") is wrong once the counter also moves with time: key it on identity.
+- A field added to a type that crosses modules is silently lost by `..` patterns and shorthand constructors: list every
+  such site, or make the patterns exhaustive.

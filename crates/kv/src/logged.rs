@@ -7,14 +7,19 @@
 //!
 //! The results are those of the unlogged commands (`Store::set` and the others); the unlogged ones stay for a server
 //! without a log (no staging cost). The `_over` forms take the key's older state for a key the store does not have
-//! (`Store::set_over` and the others, roadmap 7.3b-i).
+//! (`Store::set_over` and the others, roadmap 7.3b-i), and the time expiries are judged by (ADR 0013).
+//!
+//! **What a record may rely on.** Replay judges no expiry, so a write to a key that reads as absent logs an absolute
+//! record: an `Append` always had a live base when it was logged, and an `Expire` a live value.
 
 use alloc::{boxed::Box, vec::Vec};
 
 use crate::{
     Cond, Entry, Found, KvError, Older, Prev, Store, Value, WriteError, admits, boxed_key, entry_cost,
     exec::{KeyList, PairList},
-    format_i64, heap_cost, incr_result, no_older, redo, rehash, value_cost,
+    format_i64, heap_cost, incr_result, no_older, redo, rehash,
+    value::expired,
+    value_cost,
 };
 
 /// Where logged writes append their records.
@@ -73,11 +78,6 @@ impl<'k, I: Iterator<Item = (u64, &'k [u8])> + Clone> KeyList for IterKeys<'k, I
     }
 }
 
-/// The SET record of `key` = `value`, in parts.
-fn set_record<'a>(key: &'a [u8], len: &'a [u8; 4], value: &'a [u8]) -> [&'a [u8]; 4] {
-    [&[redo::SET], len, key, value]
-}
-
 /// Appends `parts` to `log`; the store notes the LSN.
 fn append<L: Log>(s: &mut Store, log: &mut L, parts: &[&[u8]]) -> Result<(), WriteError<L::Error>> {
     let lsn = log.append(parts).map_err(WriteError::Log)?;
@@ -85,33 +85,65 @@ fn append<L: Log>(s: &mut Store, log: &mut L, parts: &[&[u8]]) -> Result<(), Wri
     Ok(())
 }
 
+/// Appends the record of `key` = `value`: `Set`, or `SetEx` with an `expiry`.
+fn append_set<L: Log>(
+    s: &mut Store,
+    log: &mut L,
+    key: &[u8],
+    value: &[u8],
+    expiry: u64,
+) -> Result<(), WriteError<L::Error>> {
+    let len = redo::key_len(key);
+    match expiry {
+        0 => append(s, log, &[&[redo::SET], &len, key, value]),
+        _ => append(s, log, &[&[redo::SET_EX], &expiry.to_le_bytes(), &len, key, value]),
+    }
+}
+
 impl Store {
-    /// Stages `key` = a copy of `data` (insert, or replace a value or a tombstone).
-    fn stage_value<'a>(&mut self, hash: u64, key: &'a [u8], data: &[u8]) -> Result<Staged<'a>, KvError> {
-        match self.stage_replace(hash, key, data)? {
+    /// Stages `key` = a copy of `data` with `expiry` (insert, or replace a value or a tombstone).
+    fn stage_value<'a>(&mut self, hash: u64, key: &'a [u8], data: &[u8], expiry: u64) -> Result<Staged<'a>, KvError> {
+        match self.stage_replace(hash, key, data, expiry)? {
             Some(staged) => Ok(staged),
-            None => self.stage_insert(hash, key, Some(data)),
+            None => self.stage_insert(hash, key, Some(data), expiry),
         }
     }
 
-    /// Stages a copy of `data` over `key`'s entry (a value or a tombstone); `None` if the key has none.
-    fn stage_replace<'a>(&mut self, hash: u64, key: &'a [u8], data: &[u8]) -> Result<Option<Staged<'a>>, KvError> {
+    /// Stages a copy of `data` with `expiry` over `key`'s entry (a value or a tombstone); `None` if the key has none.
+    fn stage_replace<'a>(
+        &mut self,
+        hash: u64,
+        key: &'a [u8],
+        data: &[u8],
+        expiry: u64,
+    ) -> Result<Option<Staged<'a>>, KvError> {
         let Some(e) = self.find(hash, key) else { return Ok(None) };
         if !admits(self.used, self.cap, value_cost(&e.value), heap_cost(Value::footprint_of(data.len()))) {
             return Err(KvError::Oom);
         }
-        let value = Value::try_from_slice(data).map_err(|_| KvError::Oom)?;
+        let mut value = Value::try_from_slice(data).map_err(|_| KvError::Oom)?;
+        value.set_expiry(expiry);
         Ok(Some(Staged::Replace { hash, key, value }))
     }
 
-    /// Stages a new entry for the absent `key`: a copy of `data`, or a tombstone.
-    fn stage_insert<'a>(&mut self, hash: u64, key: &[u8], data: Option<&[u8]>) -> Result<Staged<'a>, KvError> {
+    /// Stages a new entry for the absent `key`: a copy of `data` with `expiry`, or a tombstone.
+    fn stage_insert<'a>(
+        &mut self,
+        hash: u64,
+        key: &[u8],
+        data: Option<&[u8]>,
+        expiry: u64,
+    ) -> Result<Staged<'a>, KvError> {
         let cost = entry_cost(key.len(), data.map_or(0, |d| Value::footprint_of(d.len())));
         if !admits(self.used, self.cap, 0, cost) {
             return Err(KvError::Oom);
         }
         let value = match data {
-            Some(d) => Some(Value::try_from_slice(d).map_err(|_| KvError::Oom)?),
+            Some(d) => {
+                let mut v = Value::try_from_slice(d).map_err(|_| KvError::Oom)?;
+                v.set_expiry(expiry);
+                Some(v)
+            }
             None => None,
         };
         let boxed = boxed_key(key)?;
@@ -161,21 +193,24 @@ impl Store {
         data: &[u8],
         cond: Cond,
     ) -> Result<bool, LoggedError<L::Error>> {
-        Ok(self.set_logged_over(log, hash, key, data, cond, no_older())?)
+        Ok(self.set_logged_over(log, hash, key, data, 0, cond, 0, no_older())?)
     }
 
-    /// `set_logged` over `older` (`Store::set_over`).
+    /// `set_logged` with `expiry` at `now` over `older` (`Store::set_over`). Logs `SetEx` if there is an expiry.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_logged_over<'o, L: Log>(
         &mut self,
         log: &mut L,
         hash: u64,
         key: &[u8],
         data: &[u8],
+        expiry: u64,
         cond: Cond,
+        now: u64,
         older: Option<Older<'o>>,
     ) -> Result<bool, WriteError<L::Error>> {
         if cond != Cond::Always {
-            let exists = match self.lookup(hash, key) {
+            let exists = match self.lookup_at(hash, key, now) {
                 Found::Value(_) => true,
                 Found::Tombstone => false,
                 Found::Missing => older.ok_or(WriteError::NeedsRead)?.bytes().is_some(),
@@ -184,8 +219,8 @@ impl Store {
                 return Ok(false);
             }
         }
-        let staged = self.stage_value(hash, key, data)?;
-        append(self, log, &set_record(key, &redo::key_len(key), data))?;
+        let staged = self.stage_value(hash, key, data, expiry)?;
+        append_set(self, log, key, data, expiry)?;
         self.apply(staged);
         Ok(true)
     }
@@ -198,38 +233,40 @@ impl Store {
         key: &[u8],
         data: &[u8],
     ) -> Result<Option<Value>, LoggedError<L::Error>> {
-        match self.getset_logged_over(log, hash, key, data, no_older())? {
+        match self.getset_logged_over(log, hash, key, data, 0, no_older())? {
             Prev::Own(v) => Ok(Some(v)),
             _ => Ok(None),
         }
     }
 
-    /// `getset_logged` over `older` (`Store::getset_over`).
+    /// `getset_logged` at `now` over `older` (`Store::getset_over`).
     pub(crate) fn getset_logged_over<'o, L: Log>(
         &mut self,
         log: &mut L,
         hash: u64,
         key: &[u8],
         data: &[u8],
+        now: u64,
         older: Option<Older<'o>>,
     ) -> Result<Prev<'o>, WriteError<L::Error>> {
         // One lookup: a miss asks for the older state before anything is copied.
-        let (staged, below) = match self.stage_replace(hash, key, data)? {
+        let (staged, below) = match self.stage_replace(hash, key, data, 0)? {
             Some(staged) => (staged, None),
             None => {
                 let o = older.ok_or(WriteError::NeedsRead)?;
-                (self.stage_insert(hash, key, Some(data))?, Some(o))
+                (self.stage_insert(hash, key, Some(data), 0)?, Some(o))
             }
         };
-        append(self, log, &set_record(key, &redo::key_len(key), data))?;
-        Ok(match (self.apply(staged), below) {
-            (Some(old), _) => Prev::Own(old),
-            (None, Some(o)) => Prev::Older(o),
-            (None, None) => Prev::None,
+        append_set(self, log, key, data, 0)?;
+        let old = self.apply(staged);
+        Ok(match below {
+            Some(o) => Prev::Older(o),
+            None => Prev::own(old, now),
         })
     }
 
-    /// INCRBY through `log`: the new value. Logs `Set` of its decimal text (an absolute record: replay needs no base).
+    /// INCRBY through `log`: the new value. Logs `Set` of its decimal text, or `SetEx` when the key has an expiry (an
+    /// absolute record: replay needs no base).
     pub fn incr_by_logged<L: Log>(
         &mut self,
         log: &mut L,
@@ -237,32 +274,36 @@ impl Store {
         key: &[u8],
         delta: i64,
     ) -> Result<i64, LoggedError<L::Error>> {
-        Ok(self.incr_logged_over(log, hash, key, delta, no_older())?)
+        Ok(self.incr_logged_over(log, hash, key, delta, 0, no_older())?)
     }
 
-    /// `incr_by_logged` over `older` (`Store::incr_over`).
+    /// `incr_by_logged` at `now` over `older` (`Store::incr_over`).
     pub(crate) fn incr_logged_over<'o, L: Log>(
         &mut self,
         log: &mut L,
         hash: u64,
         key: &[u8],
         delta: i64,
+        now: u64,
         older: Option<Older<'o>>,
     ) -> Result<i64, WriteError<L::Error>> {
-        let new = match self.lookup(hash, key) {
-            Found::Value(v) => incr_result(Some(v.as_slice()), delta)?,
-            Found::Tombstone => incr_result(None, delta)?,
-            Found::Missing => incr_result(older.ok_or(WriteError::NeedsRead)?.bytes(), delta)?,
+        let (new, expiry) = match self.lookup_at(hash, key, now) {
+            Found::Value(v) => (incr_result(Some(v.as_slice()), delta)?, v.expiry()),
+            Found::Tombstone => (incr_result(None, delta)?, 0),
+            Found::Missing => {
+                let o = older.ok_or(WriteError::NeedsRead)?;
+                (incr_result(o.bytes(), delta)?, o.expiry())
+            }
         };
         let mut digits = [0u8; 20];
         let text = format_i64(new, &mut digits);
-        let staged = self.stage_value(hash, key, text)?;
-        append(self, log, &set_record(key, &redo::key_len(key), text))?;
+        let staged = self.stage_value(hash, key, text, expiry)?;
+        append_set(self, log, key, text, expiry)?;
         self.apply(staged);
         Ok(new)
     }
 
-    /// APPEND through `log`: the new length. Logs `Append` of `data`.
+    /// APPEND through `log`: the new length. Logs `Append` of `data`, or `Set` if the key was absent.
     pub fn append_logged<L: Log>(
         &mut self,
         log: &mut L,
@@ -270,21 +311,24 @@ impl Store {
         key: &[u8],
         data: &[u8],
     ) -> Result<usize, LoggedError<L::Error>> {
-        Ok(self.append_logged_over(log, hash, key, data, no_older())?)
+        Ok(self.append_logged_over(log, hash, key, data, 0, no_older())?)
     }
 
-    /// `append_logged` over `older` (`Store::append_over`). The record stays relative (`Append` of `data`): replay
-    /// resolves the base again ([`Memtables::replay`](crate::Memtables::replay)).
+    /// `append_logged` at `now` over `older` (`Store::append_over`). Over a live base the record is relative (`Append`
+    /// of `data`): replay resolves the base again ([`Memtables::replay`](crate::Memtables::replay)). A key that is
+    /// absent, deleted or expired logs a `Set`: replay would append to the dead value (ADR 0013).
     pub(crate) fn append_logged_over<'o, L: Log>(
         &mut self,
         log: &mut L,
         hash: u64,
         key: &[u8],
         data: &[u8],
+        now: u64,
         older: Option<Older<'o>>,
     ) -> Result<usize, WriteError<L::Error>> {
-        let (staged, len) = match self.find(hash, key) {
-            Some(Entry { value: Some(v), .. }) => {
+        // `based`: there is a live value to append to.
+        let (staged, len, based) = match self.lookup_at(hash, key, now) {
+            Found::Value(v) => {
                 let len = v.len().checked_add(data.len()).ok_or(KvError::Oom)?;
                 let old_fp = heap_cost(v.footprint());
                 let new_fp = heap_cost(v.footprint_after_append(data.len()).map_err(|_| KvError::Oom)?);
@@ -292,17 +336,19 @@ impl Store {
                     return Err(KvError::Oom.into());
                 }
                 if v.loans() == 0 && v.capacity() - v.len() >= data.len() {
-                    (Staged::AppendInPlace { hash, key, data }, len)
+                    (Staged::AppendInPlace { hash, key, data }, len, true)
                 } else {
                     let value = v.try_concat(data).map_err(|_| KvError::Oom)?;
-                    (Staged::Replace { hash, key, value }, len)
+                    (Staged::Replace { hash, key, value }, len, true)
                 }
             }
-            Some(_) => (self.stage_value(hash, key, data)?, data.len()),
-            None => match older.ok_or(WriteError::NeedsRead)?.bytes() {
-                None => (self.stage_insert(hash, key, Some(data))?, data.len()),
-                Some(base) => {
-                    let value = Value::try_concat_slices(base, data).map_err(|_| KvError::Oom)?;
+            Found::Tombstone => (self.stage_value(hash, key, data, 0)?, data.len(), false),
+            Found::Missing => match older.ok_or(WriteError::NeedsRead)? {
+                Older::Absent => (self.stage_insert(hash, key, Some(data), 0)?, data.len(), false),
+                o @ (Older::Frozen(_) | Older::Table { .. }) => {
+                    let base = o.bytes().unwrap_or_default();
+                    let mut value = Value::try_concat_slices(base, data).map_err(|_| KvError::Oom)?;
+                    value.set_expiry(o.expiry());
                     let cost = entry_cost(key.len(), value.footprint());
                     if !admits(self.used, self.cap, 0, cost) {
                         return Err(KvError::Oom.into());
@@ -310,18 +356,23 @@ impl Store {
                     let boxed = boxed_key(key)?;
                     self.table.try_reserve(1, rehash).map_err(|_| KvError::Oom)?;
                     let len = value.len();
-                    (Staged::Insert { hash, key: boxed, value: Some(value), cost }, len)
+                    (Staged::Insert { hash, key: boxed, value: Some(value), cost }, len, true)
                 }
             },
         };
-        append(self, log, &[&[redo::APPEND], &redo::key_len(key), key, data])?;
+        if based {
+            append(self, log, &[&[redo::APPEND], &redo::key_len(key), key, data])?;
+        } else {
+            // No expiry, so a plain `Set`. Written out: calling `append_set` here slowed the `Append` branch too.
+            append(self, log, &[&[redo::SET], &redo::key_len(key), key, data])?;
+        }
         self.apply(staged);
         Ok(len)
     }
 
     /// DEL of one key through `log`: whether it existed. Logs `Del` if it did.
     pub fn del_logged<L: Log>(&mut self, log: &mut L, hash: u64, key: &[u8]) -> Result<bool, L::Error> {
-        match self.del_logged_over(log, hash, key, no_older()) {
+        match self.del_logged_over(log, hash, key, 0, no_older()) {
             Ok(hit) => Ok(hit),
             Err(WriteError::Log(e)) => Err(e),
             // No tombstone is inserted without an older copy: neither the cap nor a read can refuse it.
@@ -329,22 +380,23 @@ impl Store {
         }
     }
 
-    /// `del_logged` over `older` (`Store::del_over`).
+    /// `del_logged` at `now` over `older` (`Store::del_over`).
     pub(crate) fn del_logged_over<'o, L: Log>(
         &mut self,
         log: &mut L,
         hash: u64,
         key: &[u8],
+        now: u64,
         older: Option<Older<'o>>,
     ) -> Result<bool, WriteError<L::Error>> {
-        let staged = match self.lookup(hash, key) {
+        let staged = match self.lookup_at(hash, key, now) {
             Found::Value(_) => None,
             Found::Tombstone => return Ok(false),
             Found::Missing => {
                 if older.ok_or(WriteError::NeedsRead)?.bytes().is_none() {
                     return Ok(false);
                 }
-                Some(self.stage_insert(hash, key, None)?)
+                Some(self.stage_insert(hash, key, None, 0)?)
             }
         };
         append(self, log, &[&[redo::DEL], &redo::key_len(key), key])?;
@@ -353,10 +405,80 @@ impl Store {
                 self.apply(s);
             }
             None => {
-                let _ = self.delete_entry(hash, key);
+                let _ = self.delete_entry(hash, key, now);
             }
         }
         Ok(true)
+    }
+
+    /// EXPIRE and PERSIST at `now`, through `log` if any: `key`'s value gets `expiry` (0: none; a time already past is
+    /// a DEL, which the caller runs instead) over `older` (asked for when the key is not here). Whether it did:
+    /// `false` for an absent key, and for a value without expiry that is to have none. A value here changes in place,
+    /// also while lent; one that lives only below is copied here with the new expiry, staged before anything is
+    /// logged. Logs `Expire`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn expire_over<'o, L: Log>(
+        &mut self,
+        log: Option<&mut L>,
+        hash: u64,
+        key: &[u8],
+        expiry: u64,
+        now: u64,
+        older: Option<Older<'o>>,
+    ) -> Result<bool, WriteError<L::Error>> {
+        debug_assert!(!expired(expiry, now), "kv: an EXPIRE into the past is a DEL");
+        let staged = match self.lookup_at(hash, key, now) {
+            Found::Value(v) if expiry == 0 && v.expiry() == 0 => return Ok(false),
+            Found::Value(_) => None,
+            Found::Tombstone => return Ok(false),
+            Found::Missing => {
+                let o = older.ok_or(WriteError::NeedsRead)?;
+                let Some(base) = o.bytes() else { return Ok(false) };
+                if expiry == 0 && o.expiry() == 0 {
+                    return Ok(false);
+                }
+                Some(self.stage_insert(hash, key, Some(base), expiry)?)
+            }
+        };
+        if let Some(log) = log {
+            append(self, log, &[&[redo::EXPIRE], &expiry.to_le_bytes(), &redo::key_len(key), key])?;
+        }
+        match staged {
+            Some(s) => {
+                self.apply(s);
+            }
+            None => {
+                if let Some(v) = self.value_mut(hash, key) {
+                    v.set_expiry(expiry);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Replays an `Expire` record: the value here gets `expiry`; a key not here is copied from `base`, its value below
+    /// (`None`: it has none, or the key has an entry here), with it. Nothing to change: nothing done (a FLUSHALL later
+    /// in the log already removed the base).
+    pub(crate) fn replay_expire(
+        &mut self,
+        hash: u64,
+        key: &[u8],
+        expiry: u64,
+        base: Option<&[u8]>,
+    ) -> Result<(), KvError> {
+        match (self.lookup(hash, key), base) {
+            (Found::Value(_), _) => {
+                if let Some(v) = self.value_mut(hash, key) {
+                    v.set_expiry(expiry);
+                }
+            }
+            (Found::Missing, Some(base)) => {
+                let staged = self.stage_insert(hash, key, Some(base), expiry)?;
+                self.apply(staged);
+            }
+            (Found::Tombstone, _) | (Found::Missing, None) => {}
+        }
+        Ok(())
     }
 
     /// DEL of several keys (`(hash, key)`; repeats count once, as Redis's) through `log`: how many existed. Logs one
@@ -367,19 +489,25 @@ impl Store {
         keys: impl Iterator<Item = (u64, &'k [u8])> + Clone,
         scratch: &mut Vec<u8>,
     ) -> Result<usize, LoggedError<L::Error>> {
-        let r =
-            self.del_many_over(Some(log), &IterKeys(keys, core::marker::PhantomData), |_, _, _| Some(false), scratch);
+        let r = self.del_many_over(
+            Some(log),
+            &IterKeys(keys, core::marker::PhantomData),
+            0,
+            |_, _, _| Some(false),
+            scratch,
+        );
         Ok(r?)
     }
 
-    /// DEL of the keys of `keys` this store owns (repeats count once), through `log` if any: how many existed. Logs
-    /// one `Del` record with the keys that exist (built in `scratch`). `below(i, hash, key)` tells whether a key the
-    /// store does not have exists below it (`None`: not known yet: [`WriteError::NeedsRead`], nothing changed). Keys
-    /// that exist only below get tombstones, staged (cap, key copies, table room) before anything is logged.
+    /// DEL at `now` of the keys of `keys` this store owns (repeats count once), through `log` if any: how many existed.
+    /// Logs one `Del` record with the keys that exist (built in `scratch`). `below(i, hash, key)` tells whether a key
+    /// the store does not have exists below it (`None`: not known yet: [`WriteError::NeedsRead`], nothing changed).
+    /// Keys that exist only below get tombstones, staged (cap, key copies, table room) before anything is logged.
     pub(crate) fn del_many_over<L: Log>(
         &mut self,
         log: Option<&mut L>,
         keys: &dyn KeyList,
+        now: u64,
         below: impl Fn(usize, u64, &[u8]) -> Option<bool>,
         scratch: &mut Vec<u8>,
     ) -> Result<usize, WriteError<L::Error>> {
@@ -387,7 +515,7 @@ impl Store {
         let (mut record, mut inserts, mut insert_cost) = (1usize, 0usize, 0usize);
         for i in 0..keys.count() {
             let Some((hash, key)) = keys.key(i) else { continue };
-            let exists = match self.lookup(hash, key) {
+            let exists = match self.lookup_at(hash, key, now) {
                 Found::Value(_) => true,
                 Found::Tombstone => false,
                 Found::Missing => {
@@ -426,7 +554,7 @@ impl Store {
             scratch.push(redo::DEL);
             for i in 0..keys.count() {
                 let Some((hash, key)) = keys.key(i) else { continue };
-                let exists = match self.lookup(hash, key) {
+                let exists = match self.lookup_at(hash, key, now) {
                     Found::Value(_) => true,
                     Found::Tombstone => false,
                     Found::Missing => below(i, hash, key) == Some(true),
@@ -443,7 +571,7 @@ impl Store {
         let mut n = 0;
         for i in 0..keys.count() {
             let Some((hash, key)) = keys.key(i) else { continue };
-            match self.delete_entry(hash, key) {
+            match self.delete_entry(hash, key, now) {
                 Some(hit) => n += usize::from(hit),
                 None if below(i, hash, key) == Some(true) => {
                     // Boxes are in mention order; a repeated key's extra box (never used) is skipped.
@@ -463,11 +591,11 @@ impl Store {
         Ok(n)
     }
 
-    /// Sets every pair of `pairs` this store owns (a blind write; a key named twice ends with its last value), all or
-    /// nothing, through `log` if any: one `SetMany` record. Staged first: the cap judges the end state (a replaced
-    /// value's charge is credited and a repeated key counts once), then every key and value is copied and the table
-    /// room reserved; then the record is appended (its lengths built in `scratch`, the keys and values as they are),
-    /// and the apply cannot fail. Up to [`FEW_PAIRS`] pairs need no allocation beyond the entries' own.
+    /// Sets every pair of `pairs` this store owns, without expiry (a blind write; a key named twice ends with its last
+    /// value), all or nothing, through `log` if any: one `SetMany` record. Staged first: the cap judges the end state
+    /// (a replaced value's charge is credited and a repeated key counts once), then every key and value is copied and
+    /// the table room reserved; then the record is appended (its lengths built in `scratch`, the keys and values as
+    /// they are), and the apply cannot fail. Up to [`FEW_PAIRS`] pairs need no allocation beyond the entries' own.
     pub(crate) fn set_many_over<L: Log>(
         &mut self,
         log: Option<&mut L>,

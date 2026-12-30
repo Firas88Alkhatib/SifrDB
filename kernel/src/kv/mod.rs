@@ -631,6 +631,9 @@ pub(crate) fn apply_held(m: &Message, target: jobs::Target) -> Option<jobs::Pend
     Some(p)
 }
 
+/// The time commands judge expiries by: nothing expires until roadmap 8.2b brings the clock.
+const NOW: u64 = 0;
+
 /// Runs `op` once (module docs of `jobs` and `lsm`): `fresh` commands first check the per-key order (log on or off:
 /// one load while nothing waits); writes make room first.
 fn run(op: Op, args: Args<'_>, known: &dyn Known, fresh: bool) -> Step {
@@ -641,7 +644,7 @@ fn run(op: Op, args: Args<'_>, known: &dyn Known, fresh: bool) -> Step {
     if !wal::on() {
         // Without a log no record is built (an empty scratch that never allocates) and no table exists.
         let r = with_store(|m| {
-            with_args(args, me, |a| classify(exec::execute::<NoLog>(m, None, op, a, known, &mut Vec::new())))
+            with_args(args, me, |a| classify(exec::execute::<NoLog>(m, None, op, a, known, NOW, &mut Vec::new())))
         });
         return match r {
             Some(Classified::Done(o)) => Step::Done(o),
@@ -676,7 +679,7 @@ fn run(op: Op, args: Args<'_>, known: &dyn Known, fresh: bool) -> Step {
     }
     let r = with_store(|m| {
         wal::with_log(|log, scratch| {
-            with_args(args, me, |a| classify(exec::execute(m, Some(log), op, a, known, scratch)))
+            with_args(args, me, |a| classify(exec::execute(m, Some(log), op, a, known, NOW, scratch)))
         })
     })
     .flatten();
@@ -867,7 +870,7 @@ impl exec::PairList for OwnedKeys<'_> {
 #[inline]
 fn with_args<R>(args: Args<'_>, me: usize, f: impl FnOnce(exec::Args<'_>) -> R) -> R {
     match args {
-        Args::Key { hash, key, value, n } => f(exec::Args::Key { hash, key, value, n }),
+        Args::Key { hash, key, value, n } => f(exec::Args::Key { hash, key, value, n, expiry: 0 }),
         Args::Keys { keys, cores } => f(exec::Args::Keys(&OwnedKeys { keys, values: &[], cores, me })),
         Args::Pairs { keys, values, cores } => f(exec::Args::Pairs(&OwnedKeys { keys, values, cores, me })),
         Args::None => f(exec::Args::None),
@@ -941,15 +944,25 @@ impl From<core::convert::Infallible> for Fail {
     }
 }
 
+/// The longest decimal text of an `i64`.
+const INCR_DIGITS: usize = 20;
+// A key and a value are parts of one request, so the largest record (a `SetEx`, also INCR's) fits a batch of the log,
+// whose size, and the DMA pool's share for it, follow from `MAX_RECORD`.
+const _: () = assert!(
+    server::MAX_FRAME + kvstore::redo::KEY_RECORD_OVERHEAD + kvstore::redo::EXPIRY_BYTES + INCR_DIGITS
+        <= wal::MAX_RECORD
+);
+
 /// The longest redo record `op` can log on core `me` (0: it logs nothing): `kvstore::redo`'s layouts.
 fn record_bound(op: Op, args: &Args<'_>, me: usize) -> usize {
-    use kvstore::redo::KEY_RECORD_OVERHEAD as KEY;
+    use kvstore::redo::{EXPIRY_BYTES, KEY_RECORD_OVERHEAD as KEY};
     match (op, args) {
-        (Op::Set | Op::SetNx | Op::SetXx | Op::GetSet | Op::Append, Args::Key { key, value, .. }) => {
-            KEY + key.len() + value.len()
-        }
-        // An `i64`'s decimal text: at most 20 bytes.
-        (Op::IncrBy, Args::Key { key, .. }) => KEY + key.len() + 20,
+        // `SetEx` with an expiry.
+        (Op::Set | Op::SetNx | Op::SetXx, Args::Key { key, value, .. }) => KEY + EXPIRY_BYTES + key.len() + value.len(),
+        (Op::GetSet | Op::Append, Args::Key { key, value, .. }) => KEY + key.len() + value.len(),
+        // `SetEx` if the key has an expiry.
+        (Op::IncrBy, Args::Key { key, .. }) => KEY + EXPIRY_BYTES + key.len() + INCR_DIGITS,
+        (Op::Expire, Args::Key { key, .. }) => KEY + EXPIRY_BYTES + key.len(),
         (Op::Del, Args::Key { key, .. }) => KEY + key.len(),
         (Op::DelMany, Args::Keys { keys, cores }) => del_many_bound(keys, *cores, me),
         (Op::MSet | Op::MSetNx, Args::Pairs { keys, values, cores }) => {
@@ -1065,7 +1078,8 @@ pub(crate) fn run_request(m: &Message) -> Ran {
 fn with_request<R>(m: &Message, f: impl FnOnce(Op, Args<'_>) -> R) -> Option<R> {
     let p = &m.payload;
     match op_from_flags(m.flags) {
-        None => None,
+        // No command sends `Expire` before roadmap 8.3.
+        None | Some(Op::Expire) => None,
         Some(op @ (Op::DelMany | Op::ExistsMany | Op::NoneExist | Op::GetMany)) => {
             // SAFETY: the key list (`p[0]`, `p[1]` entries) and every key in it are memory the requester owns and
             // lends until it has read this request's answer (module docs).
@@ -1162,7 +1176,7 @@ pub(crate) enum ReqKeys {
 pub(crate) fn request_keys(m: &Message) -> ReqKeys {
     let p = &m.payload;
     match op_from_flags(m.flags) {
-        None | Some(Op::DbSize | Op::FlushAll) => ReqKeys::None,
+        None | Some(Op::DbSize | Op::FlushAll | Op::Expire) => ReqKeys::None,
         Some(Op::DelMany | Op::ExistsMany | Op::NoneExist | Op::MSet | Op::MSetNx | Op::GetMany) => {
             ReqKeys::Many { keys: p[0] as *const KeyRef, n: p[1] as usize, cores: p[2] as usize }
         }

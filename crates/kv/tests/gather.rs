@@ -36,14 +36,14 @@ fn mine<'a>(keys: &[&'a [u8]]) -> Keys<'a> {
 }
 
 fn set(mem: &mut Memtables, key: &[u8], v: &[u8]) {
-    let args = Args::Key { hash: h(key), key, value: v, n: 0 };
-    let r = exec::execute::<NoLog>(mem, None, Op::Set, args, &NoTables, &mut Vec::new());
+    let args = Args::Key { hash: h(key), key, value: v, n: 0, expiry: 0 };
+    let r = exec::execute::<NoLog>(mem, None, Op::Set, args, &NoTables, 0, &mut Vec::new());
     assert!(matches!(r, Exec::Done(Outcome::Ok)), "{r:?}");
 }
 
 fn del(mem: &mut Memtables, key: &[u8], below: TableState<'_>) {
-    let args = Args::Key { hash: h(key), key, value: &[], n: 0 };
-    let r = exec::execute::<NoLog>(mem, None, Op::Del, args, &below, &mut Vec::new());
+    let args = Args::Key { hash: h(key), key, value: &[], n: 0, expiry: 0 };
+    let r = exec::execute::<NoLog>(mem, None, Op::Del, args, &below, 0, &mut Vec::new());
     assert!(matches!(r, Exec::Done(Outcome::Int(_))), "{r:?}");
 }
 
@@ -80,7 +80,7 @@ fn every_kind_of_value_in_request_order() {
     // Another core's keys take no place in the part.
     keys.0.insert(0, None);
     keys.0.insert(4, None);
-    let p = gather(&mem, &keys, &Reads::new(), 0).unwrap();
+    let p = gather(&mem, &keys, &Reads::new(), 0, 0).unwrap();
     let cost = p.block_cost();
     assert!(cost > 0 && p.charge() == cost);
     let p = p.into_raw();
@@ -92,7 +92,7 @@ fn every_kind_of_value_in_request_order() {
     assert_eq!(give_back(p), cost);
     assert_eq!(loans(&mem, b"over"), 0);
     // A part of no key at all.
-    let p = gather(&mem, &Keys(vec![None, None]), &Reads::new(), 7).unwrap();
+    let p = gather(&mem, &Keys(vec![None, None]), &Reads::new(), 7, 0).unwrap();
     let cost = p.block_cost();
     let p = p.into_raw();
     assert_eq!((p.n, give_back(p)), (0, 7 + cost));
@@ -108,7 +108,7 @@ fn the_block_grows_with_its_copies() {
         set(&mut mem, k, &value(i));
     }
     let keys: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
-    let p = gather(&mem, &mine(&keys), &Reads::new(), 0).unwrap().into_raw();
+    let p = gather(&mem, &mine(&keys), &Reads::new(), 0, 0).unwrap().into_raw();
     assert_eq!(read(&p), (0..60).map(|i| Some(value(i))).collect::<Vec<_>>());
     give_back(p);
 }
@@ -129,7 +129,7 @@ fn a_large_block_is_trimmed() {
             set(&mut mem, k, &value(i));
         }
         let keys: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
-        let part = gather(&mem, &mine(&keys), &Reads::new(), 0).unwrap();
+        let part = gather(&mem, &mine(&keys), &Reads::new(), 0, 0).unwrap();
         let (cost, copied) = (part.block_cost(), (n - lent) * len);
         if n > 10 {
             assert_eq!(cost, exact(n, copied), "{n} of {len}");
@@ -168,26 +168,26 @@ fn a_read_asked_for_leaves_nothing_lent() {
     let keys = mine(&list);
     let mentions = Mentions::new(&keys).unwrap();
     let mut reads = Reads::new();
-    assert_eq!(gather(&mem, &keys, &reads, 0).err(), Some(GatherError::Read(1)));
+    assert_eq!(gather(&mem, &keys, &reads, 0, 0).err(), Some(GatherError::Read(1)));
     assert_eq!(loans(&mem, b"a"), 0);
     assert!(!mentions.share(&keys, &mut reads, 1).unwrap(), "nothing read yet");
     // Added out of order: the list stays sorted.
     reads.insert(3, None).unwrap();
     reads.insert(1, Some(Value::try_from_slice(&big).unwrap())).unwrap();
     assert!(reads.has(1) && reads.has(3) && !reads.has(0) && !reads.has(4));
-    assert_eq!(gather(&mem, &keys, &reads, 9).err(), Some(GatherError::Read(4)));
+    assert_eq!(gather(&mem, &keys, &reads, 9, 0).err(), Some(GatherError::Read(4)));
     assert_eq!(loans(&mem, b"a"), 0);
     // The repeated key takes the first one's state; the last one has none to take.
     assert!(mentions.share(&keys, &mut reads, 4).unwrap());
     assert!(!mentions.share(&keys, &mut reads, 5).unwrap());
     reads.insert(5, Some(Value::try_from_slice(b"tiny").unwrap())).unwrap();
-    let part = gather(&mem, &keys, &reads, 1234).unwrap();
+    let part = gather(&mem, &keys, &reads, 1234, 0).unwrap();
     let cost = 1234 + part.block_cost();
     assert_eq!((part.charge(), part.items().len()), (cost, 6));
     assert_eq!(loans(&mem, b"a"), 2);
     drop(part);
     assert_eq!(loans(&mem, b"a"), 0);
-    let p = gather(&mem, &keys, &reads, 1234).unwrap().into_raw();
+    let p = gather(&mem, &keys, &reads, 1234, 0).unwrap().into_raw();
     // The list goes first: the part keeps the values.
     drop(reads);
     let v = |b: &[u8]| Some(b.to_vec());
@@ -208,12 +208,12 @@ fn lent_values_survive_writes() {
         set(&mut mem, k, &old);
     }
     let list = [&b"set"[..], b"app", b"del", b"frz"];
-    let p = gather(&mem, &mine(&list), &Reads::new(), 0).unwrap().into_raw();
+    let p = gather(&mem, &mine(&list), &Reads::new(), 0, 0).unwrap().into_raw();
     set(&mut mem, b"set", b"new");
     mem.active_mut().append(h(b"app"), b"app", b"more").unwrap();
     del(&mut mem, b"del", TableState::Absent);
     mem.freeze().unwrap();
-    let q = gather(&mem, &mine(&list), &Reads::new(), 0).unwrap().into_raw();
+    let q = gather(&mem, &mine(&list), &Reads::new(), 0, 0).unwrap().into_raw();
     mem.flushed();
     assert_eq!(read(&p), vec![Some(old.clone()); 4]);
     let app = [&old[..], b"more"].concat();
@@ -244,7 +244,7 @@ fn name(k: u8) -> Vec<u8> {
 
 fn state<'a>(tables: &'a Map, k: &[u8]) -> TableState<'a> {
     match tables.get(k) {
-        Some(Some(v)) => TableState::Value(v),
+        Some(Some(v)) => TableState::plain(v),
         Some(None) => TableState::Deleted,
         None => TableState::Absent,
     }
@@ -287,7 +287,7 @@ fn check(steps: &[Step]) {
                 let mentions = Mentions::new(&keys).unwrap();
                 let (mut reads, mut asked) = (Reads::new(), 0u8);
                 let part = loop {
-                    match gather(&mem, &keys, &reads, n) {
+                    match gather(&mem, &keys, &reads, n, 0) {
                         Ok(p) => break p,
                         Err(GatherError::Oom) => panic!("no memory"),
                         Err(GatherError::Read(i)) => {
@@ -295,7 +295,7 @@ fn check(steps: &[Step]) {
                             if !mentions.share(&keys, &mut reads, i).unwrap() {
                                 let k = names[i].as_ref().unwrap();
                                 let v = match state(&tables, k) {
-                                    TableState::Value(v) => Some(Value::try_from_slice(v).unwrap()),
+                                    TableState::Value { data: v, .. } => Some(Value::try_from_slice(v).unwrap()),
                                     _ => None,
                                 };
                                 reads.insert(i, v).unwrap();

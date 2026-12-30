@@ -16,6 +16,12 @@
 //! as an entry with an empty value) that shadows the older copies, and a command that needs a key's old value finds
 //! out that the store does not know it ([`exec`]). The store records the LSN range of the log records it holds.
 //!
+//! **Expiry** (ADR 0013). A value carries the time its key expires (0: never). From then on the key reads as absent,
+//! but its entry stays, still hides older copies and still counts in [`Store::len`]. The commands judge it by the time
+//! they are given, in one place per kind of copy: `Store::lookup_at` and `live` for an entry of a store (active or
+//! frozen), [`TableState::judge`](exec::TableState::judge) for a table's. The store's own unlogged and logged methods
+//! ([`Store::set`], [`Store::set_logged`] and the others) are for keys without expiry: they judge nothing.
+//!
 //! `no_std` + `alloc`. Allocation is fallible everywhere (`try_reserve`, checked layouts): an out-of-memory heap gives
 //! an error, never a panic (the one exception: [`Memtables::freeze`]'s small `Rc`).
 
@@ -103,6 +109,12 @@ fn value_cost(v: &Option<Value>) -> usize {
     v.as_ref().map_or(0, |v| heap_cost(v.footprint()))
 }
 
+/// The value of an entry, if it has one that has not expired at `now`.
+#[inline]
+fn live(v: &mut Option<Value>, now: u64) -> Option<&mut Value> {
+    v.as_mut().filter(|v| !v.is_expired(now))
+}
+
 /// A key's state in one store.
 #[derive(Clone, Copy, Debug)]
 pub enum Found<'a> {
@@ -113,13 +125,17 @@ pub enum Found<'a> {
     Missing,
 }
 
-/// A key's state below the store a write goes to: in a frozen store, or in the tables (a read the caller did).
+/// A key's state below the store a write goes to: in a frozen store, or in the tables (a read the caller did), judged
+/// already.
 #[derive(Clone, Copy, Debug)]
 pub enum Older<'o> {
-    /// Absent, or deleted.
+    /// Absent, deleted or expired.
     Absent,
     Frozen(&'o Value),
-    Table(&'o [u8]),
+    Table {
+        data: &'o [u8],
+        expiry: u64,
+    },
 }
 
 impl<'o> Older<'o> {
@@ -128,7 +144,17 @@ impl<'o> Older<'o> {
         match *self {
             Older::Absent => None,
             Older::Frozen(v) => Some(v.as_slice()),
-            Older::Table(b) => Some(b),
+            Older::Table { data, .. } => Some(data),
+        }
+    }
+
+    /// The value's expiry (0: none, or no value).
+    #[inline]
+    pub fn expiry(&self) -> u64 {
+        match *self {
+            Older::Absent => 0,
+            Older::Frozen(v) => v.expiry(),
+            Older::Table { expiry, .. } => expiry,
         }
     }
 }
@@ -140,8 +166,19 @@ pub enum Prev<'o> {
     Own(Value),
     /// The key was not in this store: its older state.
     Older(Older<'o>),
-    /// A tombstone in this store.
+    /// A tombstone in this store, or a value that had expired.
     None,
+}
+
+impl Prev<'_> {
+    /// The value an entry of this store had before a GETSET at `now`.
+    #[inline]
+    fn own(old: Option<Value>, now: u64) -> Self {
+        match old {
+            Some(v) if !v.is_expired(now) => Prev::Own(v),
+            _ => Prev::None,
+        }
+    }
 }
 
 /// Why a write that may need a key's older state failed. Nothing changed (in the store, or in the log).
@@ -259,7 +296,7 @@ impl Store {
         self.cap = cap;
     }
 
-    /// Keys stored with a value (tombstones are not keys).
+    /// Keys stored with a value (tombstones are not keys), expired ones included.
     pub fn len(&self) -> usize {
         self.table.len() - self.dead
     }
@@ -307,7 +344,7 @@ impl Store {
         self.table.find(hash, |e| e.hash == hash && *e.key == *key)
     }
 
-    /// The key's state here.
+    /// The key's state here, whatever its expiry.
     #[inline]
     pub fn lookup(&self, hash: u64, key: &[u8]) -> Found<'_> {
         match self.find(hash, key) {
@@ -317,7 +354,16 @@ impl Store {
         }
     }
 
-    /// The value of `key` (`hash` is its key hash).
+    /// The key's state here at `now`: an expired value is a [`Found::Tombstone`] (absent, and hiding older copies).
+    #[inline]
+    pub fn lookup_at(&self, hash: u64, key: &[u8], now: u64) -> Found<'_> {
+        match self.lookup(hash, key) {
+            Found::Value(v) if v.is_expired(now) => Found::Tombstone,
+            found => found,
+        }
+    }
+
+    /// The value of `key` (`hash` is its key hash), whatever its expiry.
     #[inline]
     pub fn get(&self, hash: u64, key: &[u8]) -> Option<&Value> {
         self.find(hash, key).and_then(|e| e.value.as_ref())
@@ -330,6 +376,11 @@ impl Store {
     /// STRLEN: the value's length, 0 if absent.
     pub fn strlen(&self, hash: u64, key: &[u8]) -> usize {
         self.get(hash, key).map_or(0, Value::len)
+    }
+
+    /// The value of `key`, to change its expiry.
+    pub(crate) fn value_mut(&mut self, hash: u64, key: &[u8]) -> Option<&mut Value> {
+        self.table.find_mut(hash, |e| e.hash == hash && *e.key == *key)?.value.as_mut()
     }
 
     /// Inserts a new entry (the key is absent); charges it.
@@ -360,29 +411,32 @@ impl Store {
 
     /// SET with `cond`: whether it was set (`false`: NX found the key, or XX did not).
     pub fn set(&mut self, hash: u64, key: &[u8], data: &[u8], cond: Cond) -> Result<bool, KvError> {
-        self.set_over(hash, key, data, cond, no_older()).map_err(kv_only)
+        self.set_over(hash, key, data, 0, cond, 0, no_older()).map_err(kv_only)
     }
 
-    /// SET with `cond` over `older` (the key's state below this store, asked for only when the key is not here and
-    /// `cond` needs to know whether it exists; `None`: not known yet).
+    /// SET with `cond` and `expiry` (0: none) at `now` over `older` (the key's state below this store, asked for only
+    /// when the key is not here and `cond` needs to know whether it exists; `None`: not known yet).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_over<'o>(
         &mut self,
         hash: u64,
         key: &[u8],
         data: &[u8],
+        expiry: u64,
         cond: Cond,
+        now: u64,
         older: Option<Older<'o>>,
     ) -> Result<bool, WriteError<Infallible>> {
         let (used, cap) = (self.used, self.cap);
         match self.table.find_mut(hash, |e| e.hash == hash && *e.key == *key) {
             Some(e) => {
-                let live = e.value.is_some();
-                if (cond == Cond::Nx && live) || (cond == Cond::Xx && !live) {
+                if cond != Cond::Always && (cond == Cond::Nx) == live(&mut e.value, now).is_some() {
                     return Ok(false);
                 }
-                let value = Self::new_value(used, cap, &e.value, data)?;
+                let mut value = Self::new_value(used, cap, &e.value, data)?;
+                value.set_expiry(expiry);
                 self.used = used - value_cost(&e.value) + heap_cost(value.footprint());
-                self.dead -= usize::from(!live);
+                self.dead -= usize::from(e.value.is_none());
                 e.value = Some(value);
                 Ok(true)
             }
@@ -393,7 +447,8 @@ impl Store {
                         return Ok(false);
                     }
                 }
-                let value = Value::try_from_slice(data).map_err(|_| KvError::Oom)?;
+                let mut value = Value::try_from_slice(data).map_err(|_| KvError::Oom)?;
+                value.set_expiry(expiry);
                 self.insert_new(hash, key, Some(value))?;
                 Ok(true)
             }
@@ -402,31 +457,29 @@ impl Store {
 
     /// GETSET: sets `key` to `data` and returns the old value (moved out: lend it or drop it).
     pub fn getset(&mut self, hash: u64, key: &[u8], data: &[u8]) -> Result<Option<Value>, KvError> {
-        match self.getset_over(hash, key, data, no_older()).map_err(kv_only)? {
+        match self.getset_over(hash, key, data, 0, no_older()).map_err(kv_only)? {
             Prev::Own(v) => Ok(Some(v)),
             _ => Ok(None),
         }
     }
 
-    /// GETSET over `older` (asked for when the key is not here: the reply is its older value).
+    /// GETSET at `now` over `older` (asked for when the key is not here: the reply is its older value). The new value
+    /// has no expiry.
     pub(crate) fn getset_over<'o>(
         &mut self,
         hash: u64,
         key: &[u8],
         data: &[u8],
+        now: u64,
         older: Option<Older<'o>>,
     ) -> Result<Prev<'o>, WriteError<Infallible>> {
         let (used, cap) = (self.used, self.cap);
         if let Some(e) = self.table.find_mut(hash, |e| e.hash == hash && *e.key == *key) {
             let value = Self::new_value(used, cap, &e.value, data)?;
             self.used = used - value_cost(&e.value) + heap_cost(value.footprint());
-            return Ok(match e.value.replace(value) {
-                Some(old) => Prev::Own(old),
-                None => {
-                    self.dead -= 1;
-                    Prev::None
-                }
-            });
+            let old = e.value.replace(value);
+            self.dead -= usize::from(old.is_none());
+            return Ok(Prev::own(old, now));
         }
         let prev = older.ok_or(WriteError::NeedsRead)?;
         let value = Value::try_from_slice(data).map_err(|_| KvError::Oom)?;
@@ -435,11 +488,11 @@ impl Store {
     }
 
     /// Deletes `key`: a tombstone, or no entry when the store keeps none. `Some(existed)`, `None` if the store has no
-    /// entry for it (one hash lookup).
-    fn delete_entry(&mut self, hash: u64, key: &[u8]) -> Option<bool> {
+    /// entry for it (one hash lookup). A value expired at `now` did not exist, and stays.
+    fn delete_entry(&mut self, hash: u64, key: &[u8], now: u64) -> Option<bool> {
         let Ok(mut occupied) = self.table.find_entry(hash, |e| e.hash == hash && *e.key == *key) else { return None };
         let e = occupied.get_mut();
-        if e.value.is_none() {
+        if live(&mut e.value, now).is_none() {
             return Some(false);
         }
         if self.tombstones {
@@ -455,18 +508,19 @@ impl Store {
 
     /// DEL of one key: whether it existed.
     pub fn del(&mut self, hash: u64, key: &[u8]) -> bool {
-        self.delete_entry(hash, key).unwrap_or(false)
+        self.delete_entry(hash, key, 0).unwrap_or(false)
     }
 
-    /// DEL over `older` (asked for when the key is not here: an older copy gets a tombstone, which may be refused by
-    /// the cap).
+    /// DEL at `now` over `older` (asked for when the key is not here: an older copy gets a tombstone, which may be
+    /// refused by the cap).
     pub(crate) fn del_over<'o>(
         &mut self,
         hash: u64,
         key: &[u8],
+        now: u64,
         older: Option<Older<'o>>,
     ) -> Result<bool, WriteError<Infallible>> {
-        if let Some(existed) = self.delete_entry(hash, key) {
+        if let Some(existed) = self.delete_entry(hash, key, now) {
             return Ok(existed);
         }
         if older.ok_or(WriteError::NeedsRead)?.bytes().is_none() {
@@ -479,23 +533,26 @@ impl Store {
     /// INCRBY `delta` (INCR, DECR and DECRBY are this with 1, -1 and the negation): the new value. A missing key
     /// counts as 0.
     pub fn incr_by(&mut self, hash: u64, key: &[u8], delta: i64) -> Result<i64, KvError> {
-        self.incr_over(hash, key, delta, no_older()).map_err(kv_only)
+        self.incr_over(hash, key, delta, 0, no_older()).map_err(kv_only)
     }
 
-    /// INCRBY over `older` (asked for when the key is not here: its base).
+    /// INCRBY at `now` over `older` (asked for when the key is not here: its base). The expiry of the base stays; an
+    /// expired one counts as a missing key.
     pub(crate) fn incr_over<'o>(
         &mut self,
         hash: u64,
         key: &[u8],
         delta: i64,
+        now: u64,
         older: Option<Older<'o>>,
     ) -> Result<i64, WriteError<Infallible>> {
         let mut digits = [0u8; 20];
         let (cap, used) = (self.cap, self.used);
         if let Some(e) = self.table.find_mut(hash, |e| e.hash == hash && *e.key == *key) {
-            let new = incr_result(e.value.as_ref().map(Value::as_slice), delta)?;
+            let base = live(&mut e.value, now);
+            let new = incr_result(base.as_deref().map(Value::as_slice), delta)?;
             let text = format_i64(new, &mut digits);
-            match &mut e.value {
+            match base {
                 Some(v) => {
                     let old_fp = heap_cost(v.footprint());
                     if !admits(used, cap, old_fp, heap_cost(v.footprint_after_assign(text.len()))) {
@@ -505,37 +562,41 @@ impl Store {
                     self.used = used - old_fp + heap_cost(v.footprint());
                 }
                 None => {
-                    let value = Self::new_value(used, cap, &None, text)?;
-                    self.used = used + heap_cost(value.footprint());
+                    let value = Self::new_value(used, cap, &e.value, text)?;
+                    self.used = used - value_cost(&e.value) + heap_cost(value.footprint());
+                    self.dead -= usize::from(e.value.is_none());
                     e.value = Some(value);
-                    self.dead -= 1;
                 }
             }
             return Ok(new);
         }
-        let new = incr_result(older.ok_or(WriteError::NeedsRead)?.bytes(), delta)?;
+        let older = older.ok_or(WriteError::NeedsRead)?;
+        let new = incr_result(older.bytes(), delta)?;
         let text = format_i64(new, &mut digits);
-        let value = Value::try_from_slice(text).map_err(|_| KvError::Oom)?;
+        let mut value = Value::try_from_slice(text).map_err(|_| KvError::Oom)?;
+        value.set_expiry(older.expiry());
         self.insert_new(hash, key, Some(value))?;
         Ok(new)
     }
 
     /// APPEND: the new length. A missing key is created.
     pub fn append(&mut self, hash: u64, key: &[u8], data: &[u8]) -> Result<usize, KvError> {
-        self.append_over(hash, key, data, no_older()).map_err(kv_only)
+        self.append_over(hash, key, data, 0, no_older()).map_err(kv_only)
     }
 
-    /// APPEND over `older` (asked for when the key is not here: its base, copied in front of `data`).
+    /// APPEND at `now` over `older` (asked for when the key is not here: its base, copied in front of `data`). The
+    /// expiry of the base stays; an expired one counts as a missing key.
     pub(crate) fn append_over<'o>(
         &mut self,
         hash: u64,
         key: &[u8],
         data: &[u8],
+        now: u64,
         older: Option<Older<'o>>,
     ) -> Result<usize, WriteError<Infallible>> {
         let (cap, used) = (self.cap, self.used);
         if let Some(e) = self.table.find_mut(hash, |e| e.hash == hash && *e.key == *key) {
-            match &mut e.value {
+            match live(&mut e.value, now) {
                 Some(v) => {
                     let old_fp = heap_cost(v.footprint());
                     let new_fp = heap_cost(v.footprint_after_append(data.len()).map_err(|_| KvError::Oom)?);
@@ -547,20 +608,22 @@ impl Store {
                     return Ok(v.len());
                 }
                 None => {
-                    let value = Self::new_value(used, cap, &None, data)?;
-                    self.used = used + heap_cost(value.footprint());
+                    let value = Self::new_value(used, cap, &e.value, data)?;
+                    self.used = used - value_cost(&e.value) + heap_cost(value.footprint());
+                    self.dead -= usize::from(e.value.is_none());
                     let len = value.len();
                     e.value = Some(value);
-                    self.dead -= 1;
                     return Ok(len);
                 }
             }
         }
-        let value = match older.ok_or(WriteError::NeedsRead)?.bytes() {
+        let older = older.ok_or(WriteError::NeedsRead)?;
+        let mut value = match older.bytes() {
             Some(base) => Value::try_concat_slices(base, data),
             None => Value::try_from_slice(data),
         }
         .map_err(|_| KvError::Oom)?;
+        value.set_expiry(older.expiry());
         let len = value.len();
         self.insert_new(hash, key, Some(value))?;
         Ok(len)
@@ -571,7 +634,7 @@ impl Store {
         match self.lookup(hash, key) {
             Found::Value(_) => {
                 let keep = core::mem::replace(&mut self.tombstones, true);
-                let _ = self.delete_entry(hash, key);
+                let _ = self.delete_entry(hash, key, 0);
                 self.tombstones = keep;
                 Ok(())
             }
@@ -587,7 +650,7 @@ impl Store {
         self.dead = 0;
     }
 
-    /// Every key and its value, in no particular order (tombstones left out).
+    /// Every key and its value, in no particular order (tombstones left out, expired values not).
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &Value)> {
         self.table.iter().filter_map(|e| Some((&*e.key, e.value.as_ref()?)))
     }

@@ -2181,3 +2181,34 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     (a wasted pass per table, more after a compaction lowers `cleaned`): key the baseline on table ids. A compactor
     stuck on a full core waits for a change event, but expiry makes a cleanup worthwhile by time alone: it needs a
     timer.
+
+### 8.2a-ii Expiry in the store
+
+- [x] **8.2a-ii Expiry in the store** (`crates/kv`; the kernel passes `NOW = 0` until 8.2b, so nothing expires).
+  - Value header: expiry `u64`, and `len`, `refs`, `cap` as `u32`, in the same 24 bytes. The expiry may change while the
+    value is lent: other cores read only the length and the bytes.
+  - `execute` takes the time and judges the newest copy once: an expired one is absent and hides older ones. `Op::Expire`
+    (EXPIRE, PERSIST) and SET with an expiry exist in the store; no command reaches them before 8.3.
+  - Log: `SetEx` (6) and `Expire` (7). Sharper than ADR 0013: an `Append` is logged only over a live base, any other
+    APPEND logs `Set`, so a relative record always had its base when written. Replay restores and never judges.
+  - Drop rule for flushes (`Memtables::to_table`: no newer memtable has the key) and its part for compactions
+    (`has_entry`).
+  - Speed without expiries (host): the first version made a logged APPEND slower (17.6 -> 27.2 ns in cache; the rare path's
+    call slowed the common one; now 18.6). Other commands about 1 ns more in cache, GETSET 2.
+  - In the kernel (`bench`, WAL off, old and new alternating, three rounds): the medians agree within the scatter (GET P16
+    with 12 clients 185 -> 178 thousand/s, SET 181 -> 178). One new round had two slow GET cases (2.9 instead of 4.7 and 18 instead
+    of 25 thousand/s) that the other two did not repeat. The matrix has no APPEND.
+  - Benchmark trap: `crates/kv/tests/bench.rs` over 100k keys mostly measures how far the CPU overlaps independent cache
+    misses, which shifts with code layout (GET 29-32 -> 37-42 ns there, equal when each operation is serialized). Judge
+    with a serialized or in-cache loop.
+  - Tests: a model (random commands, a moving clock, flushes and compactions cut at any step, FLUSHALL, crashes that lose
+    the log's tail; replies and stored copies compared with an oracle), every multi-key command over all combinations
+    of copies, every allocation and the log refused in turn, records cut at every length, a reader on another thread
+    while the expiry changes; miri. Not modelled: a flush that restarts or splits, a full store.
+  - For 8.2b (most compile silently if forgotten): the kernel drops a table value's expiry in `lsm.rs` (`table_state`, the
+    cached path), `gather.rs` (`read`) and `jobs.rs` (`Bits`: judge when the command runs); `list_keys` must skip
+    expired keys; `build_table` must call `to_table`, after checking the generation for each entry; `KeepAll` goes. The
+    drop rules must use the commands' cached time, never a fresher one, and refuse while a FLUSHALL's removal waits;
+    `may_drop` may borrow the store, not the engine.
+  - For 8.3: `with_args`, `with_request` and `request_keys` for `Expire`; `mem_growth` for it; an expiry in the past is a
+    delete, so a full disk must take it.

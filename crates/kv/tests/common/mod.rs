@@ -182,7 +182,7 @@ impl Lsm {
         let checkpoint = Checkpoint { position: Position { seq: self.fake_seq, next_lsn: lsn + 1, chain: 0 }, lsn };
         let plan = order.plan(checkpoint).unwrap();
         assert_eq!(plan.entries as usize, frozen.entries());
-        let entries: Vec<(&[u8], Lookup<'_>)> = order.entries().unwrap().collect();
+        let entries: Vec<(&[u8], Lookup<'_>)> = order.entries().unwrap().map(|e| (e.key, e.value)).collect();
         assert!(entries.windows(2).all(|w| w[0].0 < w[1].0), "flush order not strictly ascending");
         self.write_table(plan, entries.into_iter());
     }
@@ -235,7 +235,7 @@ pub enum Owned {
 impl Owned {
     pub fn state(&self) -> TableState<'_> {
         match self {
-            Owned::Value(v) => TableState::Value(v),
+            Owned::Value(v) => TableState::plain(v),
             Owned::Deleted => TableState::Deleted,
             Owned::Absent => TableState::Absent,
         }

@@ -79,7 +79,7 @@ fn a_refused_allocation_leaves_nothing_lent() {
     let lent = |mem: &Memtables| mem.active().iter().map(|(_, v)| v.loans()).sum::<usize>();
     let mut refused = 0;
     let part = loop {
-        match limited(refused, || gather(&mem, &keys, &reads, 3)) {
+        match limited(refused, || gather(&mem, &keys, &reads, 3, 0)) {
             Ok(part) => break part,
             Err(e) => assert_eq!(e, GatherError::Oom),
         }

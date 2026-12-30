@@ -231,7 +231,7 @@ impl Known for Bits {
         if self.known.get(w)? >> b & 1 == 0 {
             return None;
         }
-        Some(if self.exists[w] >> b & 1 == 1 { TableState::Value(&[]) } else { TableState::Absent })
+        Some(if self.exists[w] >> b & 1 == 1 { TableState::plain(&[]) } else { TableState::Absent })
     }
 }
 

@@ -13,6 +13,11 @@
 //! dropped: a loan holds its value's bytes (`value` module). Each store has the active store's cap: memory holds at
 //! most `1 + MAX_FROZEN` caps of entries.
 //!
+//! **Expiry** (ADR 0013). An expired value reads as absent and hides older copies like a tombstone. A log record still
+//! needed may be relative to it, though, so a flush or a compaction may drop it only while no (newer) memtable has an
+//! entry for its key: [`Memtables::to_table`] decides for the store being flushed, [`Memtables::has_entry`] is the
+//! compaction's question (`lsm::ExpiryRule::may_drop`).
+//!
 //! **Merge scans** ([`scan`](crate::scan)) freeze the active store when they begin (if it has entries), so a scan
 //! reads only immutable stores, which it holds (`Rc`) until it ends, and the tables of its `lsm::Version`. Nothing in
 //! the stores or here tracks open scans.
@@ -24,7 +29,6 @@ use lsm::{Checkpoint, FlushPlan, Lookup, StepSort};
 
 use crate::{
     Entry, Found, KvError, Older, Store,
-    exec::TableState,
     redo::{self, Redo, ReplayError, TableRead},
 };
 
@@ -91,7 +95,8 @@ impl Memtables {
         self.active.set_tombstones(self.older);
     }
 
-    /// Keys in memory when nothing lies below (DBSIZE without a scan); `None` when older data may exist.
+    /// Keys in memory, expired ones included, when nothing lies below (DBSIZE without a scan); `None` when older data
+    /// may exist.
     pub fn len_in_memory(&self) -> Option<usize> {
         (!self.older).then(|| self.active.len())
     }
@@ -139,12 +144,41 @@ impl Memtables {
         core::mem::take(&mut self.tables_dropped)
     }
 
-    /// The key's state below the active store as far as memory knows: `Some` from the newest frozen store that has
-    /// an entry for it, `None` if the tables must tell (or nothing lies below: then `Some(Absent)`).
+    /// Whether a memtable has an entry for the key, a tombstone or an expired value included: a compaction must then
+    /// keep an expired copy of it (module docs, "Expiry").
+    pub fn has_entry(&self, hash: u64, key: &[u8]) -> bool {
+        Memtables::any_entry(&self.active, &self.frozen, hash, key)
+    }
+
+    fn any_entry(active: &Store, frozen: &[Rc<Store>], hash: u64, key: &[u8]) -> bool {
+        active.find(hash, key).is_some() || frozen.iter().any(|f| f.find(hash, key).is_some())
+    }
+
+    /// What the flush of the oldest frozen store ([`to_flush`](Self::to_flush)) writes for its entry `e`: a tombstone
+    /// for a value expired at `now`, unless a newer memtable has an entry for the key (module docs, "Expiry"); else
+    /// the entry as it is. Ask when the entry is written, with the clock the commands judge by, and not while a
+    /// FLUSHALL waits for its table removal to be durable: it removed the memtable entries this rule looks for.
+    pub fn to_table<'f>(&self, e: &FlushEntry<'f>, now: u64) -> Lookup<'f> {
+        let newer = self.frozen.get(1..).unwrap_or_default();
+        if e.value.is_expired(now) && !Memtables::any_entry(&self.active, newer, e.hash, e.key) {
+            return Lookup::Deleted;
+        }
+        e.value
+    }
+
+    /// The key's state at `now` below the active store as far as memory knows: `Some` from the newest frozen store that
+    /// has an entry for it, whether it expired or not, `None` if the tables must tell (or nothing lies below: then
+    /// `Some(Absent)`).
     #[inline]
-    pub(crate) fn below<'a>(frozen: &'a [Rc<Store>], older: bool, hash: u64, key: &[u8]) -> Option<Older<'a>> {
+    pub(crate) fn below<'a>(
+        frozen: &'a [Rc<Store>],
+        older: bool,
+        hash: u64,
+        key: &[u8],
+        now: u64,
+    ) -> Option<Older<'a>> {
         for f in frozen.iter().rev() {
-            match f.lookup(hash, key) {
+            match f.lookup_at(hash, key, now) {
                 Found::Value(v) => return Some(Older::Frozen(v)),
                 Found::Tombstone => return Some(Older::Absent),
                 Found::Missing => {}
@@ -153,10 +187,11 @@ impl Memtables {
         if older { None } else { Some(Older::Absent) }
     }
 
-    /// Applies one redo record of LSN `lsn` (`hash` gives a key's hash) at recovery. An `Append` whose key neither
-    /// store has finds its base in the tables (`tables`: `lsm::replay`'s resolver; ADR 0010): records are relative
-    /// only for APPEND; INCR and the others log their result. A `Del` leaves tombstones when older data exists. On
-    /// an error the store may hold part of a `Del` or `SetMany` record (the caller stops replaying anyway).
+    /// Applies one redo record of LSN `lsn` (`hash` gives a key's hash) at recovery. An `Append` or `Expire` whose key
+    /// no store has finds its base in the tables (`tables`: `lsm::replay`'s resolver; ADR 0010): only those records are
+    /// relative; INCR and the others log their result. Expiries are restored, never judged (ADR 0013). A `Del` leaves
+    /// tombstones when older data exists. On an error the store may hold part of a `Del` or `SetMany` record (the
+    /// caller stops replaying anyway).
     pub fn replay<T: TableRead>(
         &mut self,
         lsn: u64,
@@ -196,20 +231,18 @@ impl Memtables {
             }
             Redo::Append { key, data } => {
                 let h = hash(key);
-                let r = match self.active.lookup(h, key) {
-                    Found::Missing => {
-                        let state = match Memtables::below(&self.frozen, self.older, h, key) {
-                            Some(o) => o,
-                            None => match tables.get(key).map_err(ReplayError::Tables)? {
-                                TableState::Value(b) => Older::Table(b),
-                                TableState::Deleted | TableState::Absent => Older::Absent,
-                            },
-                        };
-                        self.active.append_over(h, key, data, Some(state))
-                    }
-                    _ => self.active.append_over(h, key, data, crate::no_older()),
-                };
-                r.map_err(|e| ReplayError::Kv(crate::kv_only(e)))?;
+                let base = Self::base(&self.active, &self.frozen, self.older, h, key, tables)?;
+                self.active
+                    .append_over(h, key, data, NEVER, Some(base))
+                    .map_err(|e| ReplayError::Kv(crate::kv_only(e)))?;
+            }
+            Redo::SetEx { key, value, expiry } => {
+                self.active.replay_set_ex(hash(key), key, value, expiry).map_err(ReplayError::Kv)?;
+            }
+            Redo::Expire { key, expiry } => {
+                let h = hash(key);
+                let base = Self::base(&self.active, &self.frozen, self.older, h, key, tables)?;
+                self.active.replay_expire(h, key, expiry, base.bytes()).map_err(ReplayError::Kv)?;
             }
             Redo::Del(keys) => {
                 for key in keys {
@@ -226,9 +259,39 @@ impl Memtables {
         self.active.note_lsn(lsn);
         Ok(())
     }
+
+    /// What a relative record of `key` finds below the active store (nothing if that has an entry), not judged.
+    fn base<'a, T: TableRead>(
+        active: &Store,
+        frozen: &'a [Rc<Store>],
+        older: bool,
+        hash: u64,
+        key: &[u8],
+        tables: &'a mut T,
+    ) -> Result<Older<'a>, ReplayError<T::Error>> {
+        if active.find(hash, key).is_some() {
+            return Ok(Older::Absent);
+        }
+        Ok(match Memtables::below(frozen, older, hash, key, NEVER) {
+            Some(o) => o,
+            None => tables.get(key).map_err(ReplayError::Tables)?.judge(NEVER),
+        })
+    }
 }
 
-/// A frozen store's entries in key order, for a flush (`lsm::Flush::add`): collected and sorted in bounded steps
+/// The time replay judges by: before any expiry.
+const NEVER: u64 = 0;
+
+/// An entry of a store being flushed ([`FlushOrder::entries`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlushEntry<'f> {
+    pub hash: u64,
+    pub key: &'f [u8],
+    /// The entry as the store has it ([`Memtables::to_table`] says what the table gets).
+    pub value: Lookup<'f>,
+}
+
+/// A frozen store's entries in key order, for a flush: collected and sorted in bounded steps
 /// ([`step`](Self::step); `lsm::StepSort`), so the core keeps serving while it sorts. Borrows the frozen store (the
 /// flush task holds its `Rc`).
 pub struct FlushOrder<'f> {
@@ -239,6 +302,8 @@ pub struct FlushOrder<'f> {
     sort: Option<StepSort<&'f Entry>>,
     key_bytes: u64,
     value_bytes: u64,
+    /// Entries with an expiry.
+    expiring: u64,
 }
 
 fn by_key(a: &&Entry, b: &&Entry) -> Ordering {
@@ -251,7 +316,15 @@ impl Store {
     pub fn flush_order(&self) -> Result<FlushOrder<'_>, KvError> {
         let mut items = Vec::new();
         items.try_reserve_exact(self.table.len()).map_err(|_| KvError::Oom)?;
-        Ok(FlushOrder { store: self, iter: self.table.iter(), items, sort: None, key_bytes: 0, value_bytes: 0 })
+        Ok(FlushOrder {
+            store: self,
+            iter: self.table.iter(),
+            items,
+            sort: None,
+            key_bytes: 0,
+            value_bytes: 0,
+            expiring: 0,
+        })
     }
 }
 
@@ -263,7 +336,10 @@ impl<'f> FlushOrder<'f> {
         }
         for e in self.iter.by_ref().take(budget.max(1)) {
             self.key_bytes += e.key.len() as u64;
-            self.value_bytes += e.value.as_ref().map_or(0, |v| v.len() as u64);
+            if let Some(v) = &e.value {
+                self.value_bytes += v.len() as u64;
+                self.expiring += u64::from(v.expiry() != 0);
+            }
             // Reserved for every entry in `flush_order`: no allocation.
             self.items.push(e);
         }
@@ -277,8 +353,9 @@ impl<'f> FlushOrder<'f> {
         Ok(false)
     }
 
-    /// The flush plan of the store (`lsm::Engine::begin_flush`), once sorted: its entries' count and sizes, its LSN
-    /// range, and `checkpoint` (where the log is replayed from once the table is in: the caller's).
+    /// The flush plan of the store (`lsm::Engine::begin_flush`), once sorted: its entries' count and sizes (upper
+    /// bounds of what is written: [`Memtables::to_table`] may turn expired values into tombstones), its LSN range, and
+    /// `checkpoint` (where the log is replayed from once the table is in: the caller's).
     pub fn plan(&self, checkpoint: Checkpoint) -> Option<FlushPlan> {
         self.sort.as_ref().filter(|s| s.is_done())?;
         let (min_lsn, max_lsn) = self.store.lsn_range().unwrap_or((checkpoint.lsn, checkpoint.lsn));
@@ -286,19 +363,22 @@ impl<'f> FlushOrder<'f> {
             entries: self.store.table.len() as u64,
             key_bytes: self.key_bytes,
             value_bytes: self.value_bytes,
-            expiring: 0,
+            expiring: self.expiring,
             min_lsn,
             max_lsn,
             checkpoint,
         })
     }
 
-    /// The entries in key order (strictly ascending: keys are unique), as `lsm::Flush::add` takes them; `None` until
-    /// sorted.
-    pub fn entries(&self) -> Option<impl ExactSizeIterator<Item = (&'f [u8], Lookup<'f>)> + '_> {
+    /// The entries in key order (strictly ascending: keys are unique), for `lsm::Flush::add`; `None` until sorted.
+    pub fn entries(&self) -> Option<impl ExactSizeIterator<Item = FlushEntry<'f>> + '_> {
         let sorted = self.sort.as_ref()?.sorted()?;
-        Some(
-            sorted.iter().map(|e| (&*e.key, e.value.as_ref().map_or(Lookup::Deleted, |v| Lookup::plain(v.as_slice())))),
-        )
+        Some(sorted.iter().map(|e| {
+            let value = match &e.value {
+                Some(v) => Lookup::Value { data: v.as_slice(), expiry: v.expiry() },
+                None => Lookup::Deleted,
+            };
+            FlushEntry { hash: e.hash, key: &e.key, value }
+        }))
     }
 }

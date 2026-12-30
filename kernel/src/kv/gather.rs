@@ -158,7 +158,7 @@ impl Drop for Charge {
 fn run(args: &Args<'_>, reads: &Reads, charge: &mut Charge) -> Step {
     let Args::Keys { keys, cores } = *args else { return Step::Done(Outcome::Err(Fail::Internal)) };
     let owned = OwnedKeys { keys, values: &[], cores, me: get_cpu_id() };
-    match with_store(|m| gather(m, &owned, reads, charge.0)) {
+    match with_store(|m| gather(m, &owned, reads, charge.0, super::NOW)) {
         Some(Ok(part)) => {
             if let Err(f) = charge.add(part.block_cost()) {
                 return Step::Done(Outcome::Err(f));
@@ -208,7 +208,7 @@ pub(super) async fn read(
             }
             let mut value = Ok(None);
             let found = state(key, &mut |s| {
-                if let TableState::Value(v) = s {
+                if let TableState::Value { data: v, .. } = s {
                     pace.read(v.len());
                     // Charged first: refused before any memory is taken.
                     value = charge

@@ -506,25 +506,26 @@ impl Sut {
         let states: Vec<Option<TableState<'_>>> = req
             .states
             .iter()
-            .map(|s| s.as_ref().map(|v| v.as_deref().map_or(TableState::Absent, TableState::Value)))
+            .map(|s| s.as_ref().map(|v| v.as_deref().map_or(TableState::Absent, TableState::plain)))
             .collect();
+        let key = |value, n| Args::Key { hash: list[0].0, key: list[0].1, value, n, expiry: 0 };
         let (op, args) = match &req.cmd {
-            Cmd::Get(_) => (Op::Get, Args::Key { hash: list[0].0, key: list[0].1, value: b"", n: 0 }),
-            Cmd::Set(_, v) => (Op::Set, Args::Key { hash: list[0].0, key: list[0].1, value: v, n: 0 }),
-            Cmd::SetNx(_, v) => (Op::SetNx, Args::Key { hash: list[0].0, key: list[0].1, value: v, n: 0 }),
-            Cmd::SetXx(_, v) => (Op::SetXx, Args::Key { hash: list[0].0, key: list[0].1, value: v, n: 0 }),
-            Cmd::GetSet(_, v) => (Op::GetSet, Args::Key { hash: list[0].0, key: list[0].1, value: v, n: 0 }),
-            Cmd::Del(_) => (Op::Del, Args::Key { hash: list[0].0, key: list[0].1, value: b"", n: 0 }),
-            Cmd::Exists(_) => (Op::Exists, Args::Key { hash: list[0].0, key: list[0].1, value: b"", n: 0 }),
-            Cmd::Incr(_, d) => (Op::IncrBy, Args::Key { hash: list[0].0, key: list[0].1, value: b"", n: *d }),
-            Cmd::Append(_, v) => (Op::Append, Args::Key { hash: list[0].0, key: list[0].1, value: v, n: 0 }),
-            Cmd::Strlen(_) => (Op::Strlen, Args::Key { hash: list[0].0, key: list[0].1, value: b"", n: 0 }),
+            Cmd::Get(_) => (Op::Get, key(b"", 0)),
+            Cmd::Set(_, v) => (Op::Set, key(v, 0)),
+            Cmd::SetNx(_, v) => (Op::SetNx, key(v, 0)),
+            Cmd::SetXx(_, v) => (Op::SetXx, key(v, 0)),
+            Cmd::GetSet(_, v) => (Op::GetSet, key(v, 0)),
+            Cmd::Del(_) => (Op::Del, key(b"", 0)),
+            Cmd::Exists(_) => (Op::Exists, key(b"", 0)),
+            Cmd::Incr(_, d) => (Op::IncrBy, key(b"", *d)),
+            Cmd::Append(_, v) => (Op::Append, key(v, 0)),
+            Cmd::Strlen(_) => (Op::Strlen, key(b"", 0)),
             Cmd::DelMany(_) => (Op::DelMany, Args::Keys(&list)),
             Cmd::ExistsMany(_) => (Op::ExistsMany, Args::Keys(&list)),
             Cmd::FlushAll => (Op::FlushAll, Args::None),
         };
         let mut scratch = Vec::new();
-        match exec::execute::<NoLog>(&mut self.mem, None, op, args, &states, &mut scratch) {
+        match exec::execute::<NoLog>(&mut self.mem, None, op, args, &states, 0, &mut scratch) {
             Exec::Done(o) => {
                 self.results[id] = Some(owned(o));
                 if let Some(t) = self.reqs[id].ticket.take() {

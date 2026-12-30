@@ -3,7 +3,8 @@
 //!
 //! **What it counts.** The keys whose newest state is a value: the memtables first (the active store, then the frozen
 //! one), then the tables newest first; a tombstone hides every older copy. KEYS keeps the keys that match its glob
-//! pattern (Redis semantics, [`glob`](crate::glob)).
+//! pattern (Redis semantics, [`glob`](crate::glob)). An expired value is as a tombstone (ADR 0013), by the time the
+//! scan began.
 //!
 //! **When.** The result is the keyspace as it was when the scan began ([`Memtables::begin_scan`]), however long the
 //! scan runs and whatever is written, frozen, flushed or cleared meanwhile: the scan begins by freezing the active
@@ -99,6 +100,8 @@ pub struct Scan {
     version: Rc<Version>,
     /// The stores when the scan began, newest first (the active store was frozen into them).
     stores: Vec<Rc<Store>>,
+    /// When the scan began: what expiries are judged by.
+    now: u64,
     /// KEYS's pattern (`None`: DBSIZE).
     pattern: Option<Vec<u8>>,
     cursors: Vec<Cursor>,
@@ -116,10 +119,10 @@ impl core::fmt::Debug for Scan {
 }
 
 impl Memtables {
-    /// Begins a scan over the memtables and `version`'s tables (DBSIZE with `pattern` `None`, else KEYS): freezes
-    /// the active store if it has entries, and counts the stores now (module docs). `version` must hold every table
-    /// whose store was [`flushed`](Memtables::flushed) (the current one).
-    pub fn begin_scan(&mut self, version: Rc<Version>, pattern: Option<&[u8]>) -> Result<Scan, ScanError> {
+    /// Begins a scan at `now` over the memtables and `version`'s tables (DBSIZE with `pattern` `None`, else KEYS):
+    /// freezes the active store if it has entries, and counts the stores now (module docs). `version` must hold every
+    /// table whose store was [`flushed`](Memtables::flushed) (the current one).
+    pub fn begin_scan(&mut self, version: Rc<Version>, pattern: Option<&[u8]>, now: u64) -> Result<Scan, ScanError> {
         let oom = |_| ScanError::OutOfMemory;
         let mut cursors = Vec::new();
         cursors.try_reserve_exact(version.tables().len()).map_err(oom)?;
@@ -145,7 +148,7 @@ impl Memtables {
         let mut result = ScanResult::default();
         for (i, store) in stores.iter().enumerate() {
             for e in store.table.iter() {
-                if e.value.is_some()
+                if e.value.as_ref().is_some_and(|v| !v.is_expired(now))
                     && pattern.as_deref().is_none_or(|p| glob::keys_match(p, &e.key))
                     && !stores[..i].iter().any(|newer| newer.find(e.hash, &e.key).is_some())
                 {
@@ -156,7 +159,7 @@ impl Memtables {
                 }
             }
         }
-        Ok(Scan { version, stores, pattern, cursors, pending: None, key: Vec::new(), result })
+        Ok(Scan { version, stores, now, pattern, cursors, pending: None, key: Vec::new(), result })
     }
 }
 
@@ -220,6 +223,7 @@ impl Scan {
         c.live.clear();
         c.at = 0;
         let mut oom = false;
+        let now = self.now;
         self.version
             .for_each_entry(t, c.next_block, bytes, |k, v| {
                 let ok = c.keys.try_reserve(k.len()).is_ok()
@@ -232,7 +236,7 @@ impl Scan {
                 }
                 c.keys.extend_from_slice(k);
                 c.ends.push(c.keys.len() as u32);
-                c.live.push(matches!(v, Lookup::Value { .. }));
+                c.live.push(v != Lookup::Deleted && !v.is_expired(now));
             })
             .map_err(ScanError::Get)?;
         if oom {

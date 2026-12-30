@@ -2,13 +2,19 @@
 //!
 //! A record is the data of one WAL record (`crates/wal` frames it with an LSN and a CRC). It describes the *result* of
 //! a write, not the command: INCR, DECRBY, GETSET, SETNX and SETXX all log a `Set` of the value they left (physical
-//! redo), so replay never re-evaluates a condition or parses an integer. APPEND logs an `Append` of the appended bytes
-//! (replay appends them to the value the earlier records left, which is the value the owner appended to: records
-//! replay in LSN order on the same core): logging the whole result would make repeated appends to a large value grow
-//! the log quadratically. At recovery an `Append` whose key no replayed record wrote finds its base in the tables
-//! ([`TableRead`], ADR 0010); INCR's absolute `Set` needs no base, so the format did not change for roadmap 7.3b. A
-//! write that changes nothing (a refused NX/XX, a DEL of missing keys, a FLUSHALL of an empty store with nothing
-//! below it) logs nothing. With older data below the memtables a `Del` leaves tombstones.
+//! redo; `SetEx` if it has an expiry), so replay never re-evaluates a condition or parses an integer. APPEND logs an
+//! `Append` of the appended bytes (replay appends them to the value the earlier records left, which is the value the
+//! owner appended to: records replay in LSN order on the same core): logging the whole result would make repeated
+//! appends to a large value grow the log quadratically. At recovery an `Append` whose key no replayed record wrote
+//! finds its base in the tables ([`TableRead`], ADR 0010); INCR's absolute `Set` needs no base, so the format did not
+//! change for roadmap 7.3b. An APPEND to an absent key logs a `Set`. A write that changes nothing (a refused NX/XX, a
+//! DEL of missing keys, a FLUSHALL of an empty store with nothing below it) logs nothing. With older data below the
+//! memtables a `Del` leaves tombstones.
+//!
+//! **Expiry** (ADR 0013). `Set` and `SetMany` leave a value without expiry, `SetEx` one with it, `Append` keeps the
+//! base's. An `Expire` changes it alone (EXPIRE, PERSIST): it is relative too and finds the value as an `Append` its
+//! base. Replay only restores expiries, whatever the time; the commands judge them. A write that sees an expired key
+//! logs an absolute record, and an expiry already past when it is set logs a `Del`.
 //!
 //! Layout (integers little-endian):
 //!
@@ -19,6 +25,10 @@
 //! | `Del` | [`DEL`], then one or more (key length `u32`, key): the keys one DEL deleted on this core, one record (a multi-key DEL is atomic per core) |
 //! | `FlushAll` | [`FLUSH_ALL`] |
 //! | `SetMany` | [`SET_MANY`], then one or more (key length `u32`, value length `u32`, key, value): the pairs one MSET or MSETNX set on this core, in order (the last value of a repeated key wins) |
+//! | `SetEx` | [`SET_EX`], expiry (`u64`, never 0), key length (`u32`), key, value (the rest) |
+//! | `Expire` | [`EXPIRE`], expiry (`u64`, 0: remove it), key length (`u32`), key |
+//!
+//! An expiry is in milliseconds since the Unix epoch.
 //!
 //! [`decode`] checks every length against the record before anything is read: arbitrary bytes give an error, never a
 //! panic.
@@ -36,20 +46,41 @@ pub const APPEND: u8 = 2;
 pub const DEL: u8 = 3;
 pub const FLUSH_ALL: u8 = 4;
 pub const SET_MANY: u8 = 5;
+pub const SET_EX: u8 = 6;
+pub const EXPIRE: u8 = 7;
 
 /// Bytes a record adds to its key and value: the tag and the key length.
 pub const KEY_RECORD_OVERHEAD: usize = 1 + 4;
+/// Bytes the expiry of a `SetEx` or `Expire` record adds to that.
+pub const EXPIRY_BYTES: usize = 8;
 /// Bytes a `SetMany` record adds to each pair's key and value: the two lengths (the tag comes once more).
 pub const PAIR_OVERHEAD: usize = 4 + 4;
 
 /// A decoded record, borrowing the record's bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Redo<'a> {
-    Set { key: &'a [u8], value: &'a [u8] },
-    Append { key: &'a [u8], data: &'a [u8] },
+    Set {
+        key: &'a [u8],
+        value: &'a [u8],
+    },
+    Append {
+        key: &'a [u8],
+        data: &'a [u8],
+    },
     Del(DelKeys<'a>),
     FlushAll,
     SetMany(SetPairs<'a>),
+    /// `expiry` is never 0.
+    SetEx {
+        key: &'a [u8],
+        value: &'a [u8],
+        expiry: u64,
+    },
+    /// `expiry` 0: none any more.
+    Expire {
+        key: &'a [u8],
+        expiry: u64,
+    },
 }
 
 /// The keys of a `Del` record (validated by [`decode`]: iterating cannot fail).
@@ -85,7 +116,8 @@ impl<'a> Iterator for SetPairs<'a> {
 pub enum DecodeError {
     Empty,
     UnknownTag(u8),
-    /// A length runs past the record, a `Del` has no key, a `SetMany` no pair, or a `FlushAll` has trailing bytes.
+    /// A length runs past the record, a `Del` has no key, a `SetMany` no pair, a `SetEx` expires at 0, or a
+    /// `FlushAll` or `Expire` has trailing bytes.
     Malformed,
 }
 
@@ -138,6 +170,15 @@ pub fn decode(rec: &[u8]) -> Result<Redo<'_>, DecodeError> {
             }
             Ok(Redo::SetMany(SetPairs(body)))
         }
+        SET_EX | EXPIRE => {
+            let (expiry, body) = body.split_first_chunk::<EXPIRY_BYTES>().ok_or(DecodeError::Malformed)?;
+            let expiry = u64::from_le_bytes(*expiry);
+            match split_key(body) {
+                Some((key, value)) if tag == SET_EX && expiry != 0 => Ok(Redo::SetEx { key, value, expiry }),
+                Some((key, [])) if tag == EXPIRE => Ok(Redo::Expire { key, expiry }),
+                _ => Err(DecodeError::Malformed),
+            }
+        }
         FLUSH_ALL if body.is_empty() => Ok(Redo::FlushAll),
         FLUSH_ALL => Err(DecodeError::Malformed),
         other => Err(DecodeError::UnknownTag(other)),
@@ -166,12 +207,13 @@ pub enum ReplayError<E = Infallible> {
     Decode(DecodeError),
     /// The store refused the write (its cap, or the heap): the log holds more than the store may.
     Kv(KvError),
-    /// A read of the tables (an APPEND's base) failed.
+    /// A read of the tables (the base of an `Append` or `Expire`) failed.
     Tables(E),
 }
 
-/// Reads a key's newest state in the tables at recovery, for a relative record (APPEND) whose base no memtable has
-/// ([`Memtables::replay`](crate::Memtables::replay)): `lsm::replay`'s resolver, or [`NoTables`] when there are none.
+/// Reads a key's newest state in the tables at recovery, for a relative record (`Append`, `Expire`) whose base no
+/// memtable has ([`Memtables::replay`](crate::Memtables::replay)): `lsm::replay`'s resolver, or [`NoTables`] when there
+/// are none.
 pub trait TableRead {
     type Error;
     fn get(&mut self, key: &[u8]) -> Result<TableState<'_>, Self::Error>;
@@ -190,7 +232,7 @@ impl<D: lsm::ReadDisk> TableRead for lsm::Resolver<'_, '_, D> {
 
     fn get(&mut self, key: &[u8]) -> Result<TableState<'_>, Self::Error> {
         Ok(match lsm::Resolver::get(self, key)? {
-            lsm::Resolved::Value { data, .. } => TableState::Value(data),
+            lsm::Resolved::Value { data, expiry } => TableState::Value { data, expiry },
             lsm::Resolved::Deleted => TableState::Deleted,
             lsm::Resolved::Absent => TableState::Absent,
         })
@@ -216,7 +258,19 @@ impl Store {
             }
             Redo::FlushAll => self.flush(),
             Redo::SetMany(pairs) => self.replay_pairs(pairs, hash).map_err(ReplayError::Kv)?,
+            Redo::SetEx { key, value, expiry } => {
+                self.replay_set_ex(hash(key), key, value, expiry).map_err(ReplayError::Kv)?;
+            }
+            Redo::Expire { key, expiry } => {
+                self.replay_expire(hash(key), key, expiry, None).map_err(ReplayError::Kv)?;
+            }
         }
+        Ok(())
+    }
+
+    /// Replays a `SetEx` record.
+    pub(crate) fn replay_set_ex(&mut self, hash: u64, key: &[u8], value: &[u8], expiry: u64) -> Result<(), KvError> {
+        self.set_over(hash, key, value, expiry, crate::Cond::Always, 0, crate::no_older()).map_err(crate::kv_only)?;
         Ok(())
     }
 

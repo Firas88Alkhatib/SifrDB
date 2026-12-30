@@ -284,3 +284,82 @@ fn append_in_place_and_concat() {
     assert_eq!(c.len(), 300);
     assert!(c.capacity() >= 300);
 }
+
+/// Every way to change a key's value keeps its expiry (in place, copied while lent, grown), and a fresh value has none.
+#[test]
+fn an_expiry_survives_every_change_of_the_value() {
+    let fresh = || {
+        let mut v = Value::try_from_slice(b"12").unwrap();
+        assert_eq!(v.expiry(), 0);
+        assert!(!v.is_expired(u64::MAX), "0 is no expiry");
+        v.set_expiry(77);
+        v
+    };
+    for lent in [false, true] {
+        for len in [1usize, 100] {
+            type Change = fn(&mut Value, &[u8]);
+            let changes: [(&str, Change); 3] = [
+                ("append", |v, d| v.try_append(d).unwrap()),
+                ("assign", |v, d| v.try_assign(d).unwrap()),
+                ("concat", |v, d| *v = v.try_concat(d).unwrap()),
+            ];
+            for (what, change) in changes {
+                let mut v = fresh();
+                let loan = lent.then(|| v.lend());
+                change(&mut v, &std::vec![b'0'; len]);
+                assert_eq!(v.expiry(), 77, "{what}, {len} bytes, lent: {lent}");
+                if let Some(loan) = loan {
+                    assert_eq!(loan.as_slice(), b"12");
+                    loan.release();
+                }
+            }
+        }
+    }
+    let mut v = fresh();
+    assert!(v.append_in_place(b"3"));
+    assert_eq!((v.as_slice(), v.expiry()), (&b"123"[..], 77));
+    assert!(!v.is_expired(76) && v.is_expired(77) && v.is_expired(78));
+    v.set_expiry(u64::MAX);
+    assert!(!v.is_expired(u64::MAX - 1) && v.is_expired(u64::MAX));
+    assert_eq!(Value::try_concat_slices(b"a", b"b").unwrap().expiry(), 0);
+}
+
+/// The expiry changes while the value is lent, from the loan's point of view (miri: no reference is invalidated).
+#[test]
+fn set_expiry_while_lent() {
+    let mut v = Value::try_from_slice(b"hello").unwrap();
+    let loan = v.lend();
+    let bytes = loan.as_slice();
+    for e in [5, 0, 9] {
+        v.set_expiry(e);
+        assert_eq!((v.expiry(), bytes, v.loans()), (e, &b"hello"[..], 1));
+    }
+    loan.release();
+    assert_eq!((v.expiry(), v.as_slice()), (9, &b"hello"[..]));
+}
+
+/// Capacities that do not fit the header's `u32` are refused before anything is allocated, and the predicted
+/// footprints say so.
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn no_value_past_u32_capacity() {
+    use super::value::MAX_CAP;
+    for cap in [MAX_CAP + 1, 1 << 40, usize::MAX - HEADER, usize::MAX] {
+        assert!(Value::with_capacity(cap).is_err(), "{cap}");
+        assert_eq!(Value::footprint_of(cap), usize::MAX, "{cap}");
+    }
+    assert_eq!(Value::footprint_of(MAX_CAP), HEADER + MAX_CAP);
+    let v = Value::try_from_slice(b"12345").unwrap();
+    assert_eq!(v.footprint_after_append(MAX_CAP - 5), Ok(HEADER + MAX_CAP));
+    assert!(v.footprint_after_append(MAX_CAP - 4).is_err());
+    assert_eq!(v.footprint_after_assign(MAX_CAP), HEADER + MAX_CAP);
+    assert_eq!(v.footprint_after_assign(MAX_CAP + 1), usize::MAX);
+    // Growth doubles up to the limit, and fails past it, not before.
+    assert_eq!(super::value::grown(MAX_CAP / 2 + 2, MAX_CAP / 2 + 1), Ok(MAX_CAP));
+    assert_eq!(super::value::grown(MAX_CAP, MAX_CAP - 1), Ok(MAX_CAP));
+    assert!(super::value::grown(MAX_CAP + 1, MAX_CAP).is_err());
+    assert_eq!(super::value::grown(9, 8), Ok(16));
+    assert_eq!(super::value::grown(1, 0), Ok(8));
+    // A store refuses one by its cap, whatever that is.
+    assert!(entry_cost(3, Value::footprint_of(MAX_CAP + 1)) == usize::MAX);
+}

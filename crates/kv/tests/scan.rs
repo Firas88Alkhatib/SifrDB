@@ -33,11 +33,11 @@ fn key(i: u64) -> Vec<u8> {
 /// A write to the memtables (a read, if asked for, is answered with `known`).
 fn write(mem: &mut Memtables, op: Op, k: &[u8], v: &[u8], known: &dyn Known) {
     let mut scratch = Vec::new();
-    let args = Args::Key { hash: h(k), key: k, value: v, n: 1 };
-    match exec::execute::<NoLog>(mem, None, op, args, known, &mut scratch) {
+    let args = Args::Key { hash: h(k), key: k, value: v, n: 1, expiry: 0 };
+    match exec::execute::<NoLog>(mem, None, op, args, known, 0, &mut scratch) {
         Exec::Done(_) => {}
         Exec::Read(_) => {
-            exec::execute::<NoLog>(mem, None, op, args, &TableState::Absent, &mut scratch);
+            exec::execute::<NoLog>(mem, None, op, args, &TableState::Absent, 0, &mut scratch);
         }
         Exec::Scan | Exec::Gather => unreachable!(),
     }
@@ -62,7 +62,7 @@ fn load(mem: &mut Memtables, level: &Level) {
     for (k, v) in level {
         match v {
             Some(v) => write(mem, Op::Set, k, v, &NoTables),
-            None => write(mem, Op::Del, k, b"", &TableState::Value(b"older")),
+            None => write(mem, Op::Del, k, b"", &TableState::plain(b"older")),
         }
     }
 }
@@ -90,7 +90,7 @@ fn check(tables: &[Level], frozen: &Level, active: &Level, pattern: &[u8], budge
         }
         load(&mut mem, active);
         let mut rng = Rng(noise ^ u64::from(keys));
-        let scan = mem.begin_scan(lsm.version(), keys.then_some(pattern)).unwrap();
+        let scan = mem.begin_scan(lsm.version(), keys.then_some(pattern), 0).unwrap();
         let mut steps = 0u64;
         let r = lsm.run_scan(&mut mem, scan, budget, |mem| {
             steps += 1;
@@ -101,7 +101,7 @@ fn check(tables: &[Level], frozen: &Level, active: &Level, pattern: &[u8], budge
             let k = key(rng.below(NKEYS + 4));
             match rng.below(12) {
                 0..=3 => write(mem, Op::Set, &k, b"new", &NoTables),
-                4..=5 => write(mem, Op::Del, &k, b"", &TableState::Value(b"older")),
+                4..=5 => write(mem, Op::Del, &k, b"", &TableState::plain(b"older")),
                 6 => write(mem, Op::Append, &k, b"+", &TableState::Absent),
                 7 => {
                     let _ = mem.freeze();
@@ -204,10 +204,10 @@ fn scans_many_blocks_and_tables() {
     let want = model(&levels);
     let mut mem = Memtables::new(1 << 30);
     mem.set_tables(true);
-    let scan = mem.begin_scan(lsm.version(), None).unwrap();
+    let scan = mem.begin_scan(lsm.version(), None, 0).unwrap();
     let r = lsm.run_scan(&mut mem, scan, 64, |_| {});
     assert_eq!(r.count as usize, want.len());
-    let scan = mem.begin_scan(lsm.version(), Some(b"key00*")).unwrap();
+    let scan = mem.begin_scan(lsm.version(), Some(b"key00*"), 0).unwrap();
     let r = lsm.run_scan(&mut mem, scan, 1000, |_| {});
     assert_eq!(r.count as usize, want.keys().filter(|k| k.starts_with(b"key00")).count());
 }
@@ -221,7 +221,7 @@ fn a_damaged_block_fails_the_scan() {
     lsm.flush_map(&t);
     let mut mem = Memtables::new(1 << 30);
     mem.set_tables(true);
-    let mut scan = mem.begin_scan(lsm.version(), None).unwrap();
+    let mut scan = mem.begin_scan(lsm.version(), None, 0).unwrap();
     assert!(matches!(scan.feed(&[0; 4096]), Err(ScanError::Get(lsm::GetError::State))));
     let kv::scan::ScanStep::Read { lba, blocks } = scan.step(h, 10).unwrap() else { panic!("a read first") };
     let mut bytes = lsm.disk.read_vec(lba, blocks);
@@ -268,7 +268,7 @@ fn overlapping_scans_with_a_flush_between_count_exactly() {
     let mut mem = Memtables::new(1 << 30);
     mem.set_tables(true);
     set_keys(&mut mem, "b", 10);
-    let a = mem.begin_scan(lsm.version(), None).unwrap();
+    let a = mem.begin_scan(lsm.version(), None, 0).unwrap();
     assert_eq!(mem.frozen().len(), 1, "the scan froze the active store");
     let frozen = mem.to_flush().unwrap().clone();
     lsm.flush_store(&frozen, 4);
@@ -276,18 +276,18 @@ fn overlapping_scans_with_a_flush_between_count_exactly() {
     assert_eq!(Rc::strong_count(&frozen), 2, "the test's clone and the first scan's");
     set_keys(&mut mem, "c", 5);
     // Both live in tables now (b0 in the flushed store's): the tables' answer is a value.
-    write(&mut mem, Op::Del, b"a0", b"", &TableState::Value(b"t"));
-    write(&mut mem, Op::Del, b"b0", b"", &TableState::Value(b"v"));
+    write(&mut mem, Op::Del, b"a0", b"", &TableState::plain(b"t"));
+    write(&mut mem, Op::Del, b"b0", b"", &TableState::plain(b"v"));
     assert_eq!(mem.active().tombstones(), 2);
-    let b = mem.begin_scan(lsm.version(), None).unwrap();
+    let b = mem.begin_scan(lsm.version(), None, 0).unwrap();
     assert_eq!(lsm.version().tables().len(), 2, "the second scan's Version holds the flushed store's table");
     let (ra, rb) = both(&lsm, a, b);
     assert_eq!(ra.count, 20, "a0..a9, b0..b9");
     assert_eq!(rb.count, 23, "less a0 and b0, plus c0..c4");
     assert_eq!(Rc::strong_count(&frozen), 1, "the first scan let go");
     // KEYS the same way, begun in the other order of ends.
-    let a = mem.begin_scan(lsm.version(), Some(b"[ab]*")).unwrap();
-    let b = mem.begin_scan(lsm.version(), Some(b"*")).unwrap();
+    let a = mem.begin_scan(lsm.version(), Some(b"[ab]*"), 0).unwrap();
+    let b = mem.begin_scan(lsm.version(), Some(b"*"), 0).unwrap();
     let (rb, ra) = both(&lsm, b, a);
     assert_eq!((ra.count, rb.count), (18, 23));
 }
@@ -304,17 +304,17 @@ fn overlapping_scans_with_a_flushall_between_count_exactly() {
     let mut mem = Memtables::new(1 << 30);
     mem.set_tables(true);
     set_keys(&mut mem, "b", 4);
-    let mut a = mem.begin_scan(lsm.version(), None).unwrap();
+    let mut a = mem.begin_scan(lsm.version(), None, 0).unwrap();
     let mut log = Lsns(0);
     let mut scratch = Vec::new();
-    let r = exec::execute(&mut mem, Some(&mut log), Op::FlushAll, Args::None, &NoTables, &mut scratch);
+    let r = exec::execute(&mut mem, Some(&mut log), Op::FlushAll, Args::None, &NoTables, 0, &mut scratch);
     assert!(matches!(r, Exec::Done(Outcome::Ok)), "{r:?}");
     assert!(mem.take_tables_dropped() && !mem.has_older() && mem.frozen().is_empty());
     assert_eq!(mem.active().lsn_range(), Some((1, 1)), "the FLUSHALL's LSN, during an open scan");
     set_keys(&mut mem, "c", 3);
     let empty = Lsm::new();
     assert!(empty.version().tables().is_empty());
-    let mut b = mem.begin_scan(empty.version(), None).unwrap();
+    let mut b = mem.begin_scan(empty.version(), None, 0).unwrap();
     assert!(step(&empty, &mut b), "no tables: done at once");
     while !step(&lsm, &mut a) {}
     assert_eq!((a.finish().count, b.finish().count), (14, 3));
@@ -341,13 +341,13 @@ fn a_scan_waits_for_a_frozen_slot() {
         set_keys(&mut mem, &format!("f{i}_"), 1);
         mem.freeze().unwrap();
     }
-    let idle = mem.begin_scan(lsm.version(), None).unwrap();
+    let idle = mem.begin_scan(lsm.version(), None, 0).unwrap();
     assert_eq!(idle.finish().count, MAX_FROZEN as u64, "an empty active store needs no freeze");
     set_keys(&mut mem, "x", 1);
-    assert!(matches!(mem.begin_scan(lsm.version(), None), Err(ScanError::Busy)));
+    assert!(matches!(mem.begin_scan(lsm.version(), None, 0), Err(ScanError::Busy)));
     assert_eq!((mem.frozen().len(), mem.active().len()), (MAX_FROZEN, 1));
     mem.flushed();
-    let mut s = mem.begin_scan(lsm.version(), None).unwrap();
+    let mut s = mem.begin_scan(lsm.version(), None, 0).unwrap();
     assert!(step(&lsm, &mut s));
     assert_eq!(s.finish().count, MAX_FROZEN as u64, "f1..f3 and x (f0's table is not in this Version)");
 }

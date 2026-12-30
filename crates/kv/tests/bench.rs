@@ -2,7 +2,8 @@
 //! --nocapture`. GET, SET and GETSET (overwrites, same size) of 16-byte keys and 64-byte values over 100k keys, in a
 //! random order: the store's methods called directly (the floor) against
 //! `exec::execute` on memtables, without and with older data below (a hit in the active store must cost the same),
-//! unlogged and logged (a log that keeps nothing).
+//! unlogged and logged (a log that keeps nothing). INCR of counters and APPEND of one byte (`in_place_writes`)
+//! through `exec::execute`, likewise.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -84,11 +85,14 @@ fn direct(s: &mut Store, op: Op, hash: u64, key: &[u8], value: &[u8]) -> i64 {
 /// The same through `exec::execute` (what the kernel's `execute` calls now), not inlined into the caller.
 #[inline(never)]
 fn new_run<L: Log>(mem: &mut Memtables, log: Option<&mut L>, op: Op, hash: u64, key: &[u8], value: &[u8]) -> i64 {
-    let args = Args::Key { hash, key, value, n: 0 };
-    match exec::execute(mem, log, op, args, &NoTables, &mut Vec::new()) {
+    let args = Args::Key { hash, key, value, n: 1, expiry: 0 };
+    // A runtime value, as the kernel's clock is: a constant would fold the expiry compare away.
+    let now = black_box(1_800_000_000_000);
+    match exec::execute(mem, log, op, args, &NoTables, now, &mut Vec::new()) {
         Exec::Done(Outcome::Value(v)) => v.len() as i64,
         Exec::Done(Outcome::Old(v)) => v.len() as i64,
         Exec::Done(Outcome::Ok) => 1,
+        Exec::Done(Outcome::Int(n)) => n,
         _ => 0,
     }
 }
@@ -147,6 +151,32 @@ fn hit_path() {
             time(&format!("exec: SET logged, {tag}"), |i| {
                 black_box(new_run(&mut mem, Some(&mut Discard), op(Op::Set), hash(i), &keys[i as usize], &value));
             });
+        }
+    }
+}
+
+/// INCR (`n` is 1 for every key: `new_run` passes it) and APPEND of one byte to values that start at 64 bytes, so a key
+/// is reallocated once in the run.
+#[test]
+#[ignore]
+fn in_place_writes() {
+    let keys: Vec<[u8; 16]> = (0..N).map(key).collect();
+    for (op, start, value) in [(Op::IncrBy, &b"1000000"[..], &b""[..]), (Op::Append, &[b'v'; 64], b"x")] {
+        for logged in [false, true] {
+            let mut mem = Memtables::new(usize::MAX);
+            mem.set_tables(true);
+            for i in 0..N {
+                mem.active_mut().set(hash(i), &keys[i as usize], start, Cond::Always).unwrap();
+            }
+            let tag = if logged { "logged" } else { "unlogged" };
+            time(&format!("exec: {op:?}, {tag}"), |i| {
+                let (op, k) = (black_box(op), &keys[i as usize]);
+                black_box(match logged {
+                    true => new_run(&mut mem, Some(&mut Discard), op, hash(i), k, value),
+                    false => new_run::<NoLog>(&mut mem, None, op, hash(i), k, value),
+                });
+            });
+            assert_eq!(mem.active().used(), mem.active().charged());
         }
     }
 }

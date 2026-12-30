@@ -55,13 +55,13 @@ fn owned<E: std::fmt::Debug>(o: Outcome<'_, E>) -> R {
 
 /// One-key args.
 fn key_args<'a>(key: &'a [u8], value: &'a [u8], n: i64) -> Args<'a> {
-    Args::Key { hash: h(key), key, value, n }
+    Args::Key { hash: h(key), key, value, n, expiry: 0 }
 }
 
 /// Runs `op` once with `known`; `Err(i)` if it asks for key `i`.
 fn once(mem: &mut Memtables, log: Option<&mut MemLog>, op: Op, args: Args<'_>, known: &dyn Known) -> Result<R, usize> {
     let mut scratch = Vec::new();
-    match exec::execute(mem, log, op, args, known, &mut scratch) {
+    match exec::execute(mem, log, op, args, known, 0, &mut scratch) {
         Exec::Done(o) => Ok(owned(o)),
         Exec::Read(i) => Err(i),
         Exec::Scan | Exec::Gather => panic!("a scan"),
@@ -108,8 +108,8 @@ fn without_older_data_everything_answers_at_once() {
     assert_eq!(once(&mut mem, None::<&mut MemLog>, Op::DbSize, Args::None, &NoTables), Ok(R::Int(0)));
     let keys: Vec<(u64, &[u8])> = vec![(h(b"p"), b"p"), (h(b"q"), b"q")];
     let mut scratch = Vec::new();
-    exec::execute::<NoLog>(&mut mem, None, Op::Set, key_args(b"p", b"1", 0), &NoTables, &mut scratch);
-    let r = exec::execute::<NoLog>(&mut mem, None, Op::DelMany, Args::Keys(&keys), &NoTables, &mut scratch);
+    exec::execute::<NoLog>(&mut mem, None, Op::Set, key_args(b"p", b"1", 0), &NoTables, 0, &mut scratch);
+    let r = exec::execute::<NoLog>(&mut mem, None, Op::DelMany, Args::Keys(&keys), &NoTables, 0, &mut scratch);
     assert!(matches!(r, Exec::Done(Outcome::Int(1))));
     assert_eq!(mem.active().used(), mem.active().charged());
 }
@@ -206,13 +206,13 @@ fn multi_key_commands_ask_per_key_and_apply_at_once() {
     assert_eq!(dk.collect::<Vec<_>>(), vec![&b"a"[..], b"c", b"m", b"a"]);
     let mut scratch = Vec::new();
     assert!(matches!(
-        exec::execute::<NoLog>(&mut mem, None, Op::DbSize, Args::None, &NoTables, &mut scratch),
+        exec::execute::<NoLog>(&mut mem, None, Op::DbSize, Args::None, &NoTables, 0, &mut scratch),
         Exec::Scan
     ));
     // KEYS is always a scan (the caller lists memory alone when nothing is older), writes nothing, and has its code.
     let before = (mem.active().entries(), log.0.len());
     assert!(matches!(
-        exec::execute(&mut mem, Some(&mut log), Op::Keys, key_args(b"*", b"", 0), &NoTables, &mut scratch),
+        exec::execute(&mut mem, Some(&mut log), Op::Keys, key_args(b"*", b"", 0), &NoTables, 0, &mut scratch),
         Exec::Scan
     ));
     assert_eq!((mem.active().entries(), log.0.len()), before);
@@ -245,7 +245,7 @@ fn tombstones_are_charged_and_shadow_older_data() {
     // A tombstone over the cap is refused like any growth (DEL of a key only older data has).
     let mut tight = Memtables::new(0);
     tight.set_tables(true);
-    let known = TableState::Value(b"old");
+    let known = TableState::plain(b"old");
     assert_eq!(once(&mut tight, None, Op::Del, key_args(b"k", b"", 0), &known), Ok(R::Err(KvError::Oom)));
     assert_eq!(tight.active().entries(), 0);
 }
@@ -262,7 +262,7 @@ fn a_frozen_store_answers_reads_and_its_loans_outlive_it() {
     assert!(mem.has_older() && mem.active().keeps_tombstones() && mem.active().is_empty());
     let loan = {
         let mut scratch = Vec::new();
-        let r = exec::execute::<NoLog>(&mut mem, None, Op::Get, key_args(b"big", b"", 0), &NoTables, &mut scratch);
+        let r = exec::execute::<NoLog>(&mut mem, None, Op::Get, key_args(b"big", b"", 0), &NoTables, 0, &mut scratch);
         let Exec::Done(Outcome::Value(v)) = r else { panic!("{r:?}") };
         assert!(std::ptr::eq(v, frozen.get(h(b"big"), b"big").unwrap()), "lent from the frozen store");
         v.lend()
@@ -318,7 +318,7 @@ fn flush_order_sorts_in_steps_and_plans() {
     for i in 0..n {
         let k = format!("key{:05}", rng.below(n * 2)).into_bytes();
         if i % 5 == 4 {
-            let known = TableState::Value(b"older");
+            let known = TableState::plain(b"older");
             once(&mut mem, Some(&mut log), Op::Del, key_args(&k, b"", 0), &known).unwrap();
             model.insert(k, None);
         } else {
@@ -341,10 +341,10 @@ fn flush_order_sorts_in_steps_and_plans() {
         let got: Vec<(Vec<u8>, Option<Vec<u8>>)> = order
             .entries()
             .unwrap()
-            .map(|(k, v)| {
+            .map(|e| {
                 (
-                    k.to_vec(),
-                    match v {
+                    e.key.to_vec(),
+                    match e.value {
                         lsm::Lookup::Value { data, .. } => Some(data.to_vec()),
                         lsm::Lookup::Deleted => None,
                     },
@@ -427,7 +427,7 @@ fn replayed_append_finds_its_base_in_a_table() {
             let known: Vec<Option<TableState<'_>>> = vec![state.as_ref().map(Owned::state)];
             let mut scratch = Vec::new();
             let mut log = WalLog(&mut lsm.wal);
-            match exec::execute(mem, Some(&mut log), op, key_args(key, value, n), &known, &mut scratch) {
+            match exec::execute(mem, Some(&mut log), op, key_args(key, value, n), &known, 0, &mut scratch) {
                 Exec::Done(o) => return owned(o),
                 Exec::Read(0) => {}
                 other => panic!("{other:?}"),
@@ -447,7 +447,7 @@ fn replayed_append_finds_its_base_in_a_table() {
         while !order.step(4).unwrap() {}
         let checkpoint = lsm::Checkpoint { position: lsm.wal.durable_position(), lsn: lsm.wal.durable_lsn() };
         let plan = order.plan(checkpoint).unwrap();
-        let entries: Vec<_> = order.entries().unwrap().collect();
+        let entries: Vec<_> = order.entries().unwrap().map(|e| (e.key, e.value)).collect();
         lsm.write_table(plan, entries.into_iter());
         lsm.wal.release(checkpoint.position).unwrap();
     }
@@ -586,7 +586,7 @@ fn flushall_is_logged_then_applied() {
     mem.freeze().unwrap();
     once(&mut mem, None, Op::Set, key_args(b"b", b"2", 0), &NoTables).unwrap();
     let mut scratch = Vec::new();
-    let r = exec::execute(&mut mem, Some(&mut Refuse), Op::FlushAll, Args::None, &NoTables, &mut scratch);
+    let r = exec::execute(&mut mem, Some(&mut Refuse), Op::FlushAll, Args::None, &NoTables, 0, &mut scratch);
     assert!(matches!(r, Exec::Done(Outcome::Err(exec::Error::Log(())))), "{r:?}");
     assert_eq!((mem.active().len(), mem.frozen().len(), mem.has_older()), (1, 1, true));
     assert!(!mem.take_tables_dropped());
