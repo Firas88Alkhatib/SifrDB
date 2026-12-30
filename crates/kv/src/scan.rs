@@ -232,7 +232,7 @@ impl Scan {
                 }
                 c.keys.extend_from_slice(k);
                 c.ends.push(c.keys.len() as u32);
-                c.live.push(matches!(v, Lookup::Value(_)));
+                c.live.push(matches!(v, Lookup::Value { .. }));
             })
             .map_err(ScanError::Get)?;
         if oom {

@@ -29,7 +29,7 @@
 //! | offset | bytes | field |
 //! |---|---|---|
 //! | 0 | 8 | magic `"SIFRSUPR"` |
-//! | 8 | 4 | version (2; version 1, the whole range after the header as the log, is refused: dev images only) |
+//! | 8 | 4 | version (3; older ones are refused) |
 //! | 12 | 4 | this range's core |
 //! | 16 | 4 | cores (ranges) of the layout |
 //! | 20 | 4 | device block size |
@@ -43,6 +43,9 @@
 //! | 76 | 4 | CRC32C of bytes `0..76` and `80..SUPER_BYTES` |
 //! | 80 | 8 | the manifest region's first block |
 //! | 88 | 8 | the manifest region's blocks |
+//!
+//! Older versions (development images only): 1, the whole range after the header as the log; 2, tables and manifest
+//! edits without expiries (ADR 0013).
 //! | 96 | 8 | the table area's first block |
 //! | 104 | 8 | the table area's blocks |
 //! | 112 | 3984 | zero |
@@ -65,12 +68,13 @@ pub const SUPER_BYTES: usize = 4096;
 pub const WAL_SECTOR: u32 = MAX_SECTOR;
 /// `"SIFRSUPR"`.
 pub const SUPER_MAGIC: [u8; 8] = *b"SIFRSUPR";
-/// The layout version this crate writes and reads (1 was roadmap 6.2's: header and log only).
-pub const SUPER_VERSION: u32 = 2;
+/// The layout version this crate writes and reads (1 was roadmap 6.2's: header and log only; 2 had the
+/// same regions, with tables and manifest edits without expiries, ADR 0013).
+pub const SUPER_VERSION: u32 = 3;
 
 const CRC_OFF: usize = 76;
 const CRC_END: usize = 80;
-/// End of the version 2 fields; zero from here to the end of the page.
+/// End of the fields; zero from here to the end of the page.
 const FIELDS_END: usize = 112;
 
 const MIB: u64 = 1 << 20;
@@ -501,14 +505,15 @@ mod tests {
         t[4095] = 1;
         assert_eq!(decode(C, &t), Found::Invalid(Invalid::Magic));
         let mut t = b;
-        t[8] = 3;
-        assert_eq!(decode(C, &t), Found::Invalid(Invalid::Version(3)));
+        t[8] = 4;
+        assert_eq!(decode(C, &t), Found::Invalid(Invalid::Version(4)));
     }
 
-    /// A version 1 superblock (roadmap 6.2: the whole range after the header was the log) is refused by its version,
-    /// before its CRC; nonzero bytes past the fields are refused even with a matching CRC.
+    /// A version 1 superblock (roadmap 6.2: the whole range after the header was the log) and a version 2 one (the same
+    /// fields as now, tables without expiries) are refused by their version, before their CRC; nonzero bytes past the
+    /// fields are refused even with a matching CRC.
     #[test]
-    fn version_1_and_nonzero_padding_are_refused() {
+    fn older_versions_and_nonzero_padding_are_refused() {
         let mut v1 = bytes(&sb(0, 1));
         v1[8..12].copy_from_slice(&1u32.to_le_bytes());
         v1[80..112].fill(0);
@@ -517,6 +522,13 @@ mod tests {
         assert_eq!(decode(C, &v1), Found::Invalid(Invalid::Version(1)));
         let fresh = [(Found::Blank, geo(0)), (decode(C, &v1), geo(1))];
         assert_eq!(decide(&fresh), Decision::Refuse { core: 1, why: Refusal::Invalid(Invalid::Version(1)) });
+        let mut v2 = bytes(&sb(0, 1));
+        v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let c = checksum(C, &v2);
+        v2[76..80].copy_from_slice(&c.to_le_bytes());
+        assert_eq!(decode(C, &v2), Found::Invalid(Invalid::Version(2)));
+        let old = [(decode(C, &v2), geo(0)), (decode(C, &v2), geo(1))];
+        assert_eq!(decide(&old), Decision::Refuse { core: 0, why: Refusal::Invalid(Invalid::Version(2)) });
         for at in [64, 75, 112, 2000, 4095] {
             let mut t = bytes(&sb(0, 1));
             t[at] = 1;

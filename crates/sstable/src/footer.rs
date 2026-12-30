@@ -11,14 +11,14 @@ use crate::{
 /// The footer's magic.
 pub const MAGIC: [u8; 8] = *b"SIFRSST\x01";
 
-/// The format version this code writes and reads.
-pub const FORMAT_VERSION: u32 = 1;
+/// The format version this code writes and reads (1, without expiries, is refused: development images only).
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Offset of the footer's CRC: CRC32C of bytes `0..CRC_AT` (not seeded: the page names its table).
 const CRC_AT: usize = PAGE - 4;
 
 /// Bytes of the footer's fields (the rest up to the CRC is zero).
-const FIELDS: usize = 104;
+const FIELDS: usize = 128;
 
 /// A table's footer. Layout (little-endian):
 ///
@@ -43,13 +43,16 @@ const FIELDS: usize = 104;
 /// | 80 | 8 | `min_lsn` |
 /// | 88 | 8 | `max_lsn` |
 /// | 96 | 8 | `hash_seed` (the bloom filter's [`KeyHasher`] seed) |
-/// | 104 | 3988 | zero |
+/// | 104 | 8 | `expiring`: entries with an expiry |
+/// | 112 | 8 | `min_expiry`: the smallest expiry (0 without any) |
+/// | 120 | 8 | `max_expiry`: the largest expiry (0 without any) |
+/// | 128 | 3964 | zero |
 /// | 4092 | 4 | CRC32C of bytes `0..4092` |
 ///
 /// [`Footer::decode`] accepts only a consistent layout: parts in the order data, index, filter, footer, each
 /// starting where the previous ends, at least one data block per page run and one entry per block, a filter exactly as
-/// long as its blocks need, `tombstones <= entries`, `min_lsn <= max_lsn`. The caller checks `table_id` against its
-/// manifest.
+/// long as its blocks need, `min_lsn <= max_lsn`, and counts and expiries as [`expiry_counts_ok`] says. The caller
+/// checks `table_id` against its manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Footer {
     pub table_id: u64,
@@ -67,6 +70,21 @@ pub struct Footer {
     pub min_lsn: u64,
     pub max_lsn: u64,
     pub hash_seed: u64,
+    pub expiring: u64,
+    pub min_expiry: u64,
+    pub max_expiry: u64,
+}
+
+/// Whether a table's counts and expiry range agree with each other: `tombstones + expiring <= entries`; without
+/// entries that expire both bounds are 0, else `1 <= min_expiry <= max_expiry`.
+pub const fn expiry_counts_ok(entries: u64, tombstones: u64, expiring: u64, min_expiry: u64, max_expiry: u64) -> bool {
+    let counts = match tombstones.checked_add(expiring) {
+        Some(n) => n <= entries,
+        None => false,
+    };
+    let range =
+        if expiring == 0 { min_expiry == 0 && max_expiry == 0 } else { min_expiry >= 1 && min_expiry <= max_expiry };
+    counts && range
 }
 
 impl Footer {
@@ -102,6 +120,9 @@ impl Footer {
         page[80..88].copy_from_slice(&self.min_lsn.to_le_bytes());
         page[88..96].copy_from_slice(&self.max_lsn.to_le_bytes());
         page[96..104].copy_from_slice(&self.hash_seed.to_le_bytes());
+        page[104..112].copy_from_slice(&self.expiring.to_le_bytes());
+        page[112..120].copy_from_slice(&self.min_expiry.to_le_bytes());
+        page[120..128].copy_from_slice(&self.max_expiry.to_le_bytes());
         let c = crc.checksum(&page[..CRC_AT]);
         page[CRC_AT..].copy_from_slice(&c.to_le_bytes());
     }
@@ -152,6 +173,9 @@ impl Footer {
             min_lsn: u64_at(80)?,
             max_lsn: u64_at(88)?,
             hash_seed: u64_at(96)?,
+            expiring: u64_at(104)?,
+            min_expiry: u64_at(112)?,
+            max_expiry: u64_at(120)?,
         };
         f.validate()?;
         Ok(f)
@@ -178,8 +202,11 @@ impl Footer {
         {
             return Err(Error::Malformed("bloom parameters"));
         }
-        if self.entries < u64::from(self.data_blocks) || self.tombstones > self.entries || self.min_lsn > self.max_lsn {
+        if self.entries < u64::from(self.data_blocks) || self.min_lsn > self.max_lsn {
             return Err(Error::Malformed("footer counts or LSN range"));
+        }
+        if !expiry_counts_ok(self.entries, self.tombstones, self.expiring, self.min_expiry, self.max_expiry) {
+            return Err(Error::Malformed("footer tombstone and expiry counts or expiry range"));
         }
         Ok(())
     }

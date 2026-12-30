@@ -1,7 +1,7 @@
 //! `sstable::Index::parse` / `decode` on arbitrary pages against a footer built from the input (bit 1 of the mode byte
 //! takes the block count from the block's own trailer, so the fuzzer gets past that check): an accepted index has the
-//! footer's block count, strictly ascending separators and handles tiling the data pages; `find` and `locate` agree
-//! with a linear scan.
+//! footer's block count, strictly ascending separators and handles tiling the data pages, no entry with an expiry;
+//! `find` and `locate` agree with a linear scan.
 
 #![no_main]
 
@@ -16,7 +16,7 @@ fn tiled_pages(img: &[u8]) -> Option<u32> {
     it.seek_to_first().ok()?;
     let mut sum = 0u32;
     while it.valid() {
-        let Some(Lookup::Value(v)) = it.value() else { return None };
+        let Some(Lookup::Value { data: v, .. }) = it.value() else { return None };
         let mut words = v.split_inclusive(|b| b & 0x80 == 0);
         let (_, pages) = (words.next()?, words.next()?);
         let pages = pages.iter().rev().fold(0u64, |n, b| n << 7 | u64::from(b & 0x7F));
@@ -60,6 +60,9 @@ fuzz_target!(|data: &[u8]| {
         tombstones: 0,
         min_lsn: 0,
         max_lsn: 0,
+        expiring: 0,
+        min_expiry: 0,
+        max_expiry: 0,
         hash_seed: 0,
     };
     if mode & 1 == 0 {

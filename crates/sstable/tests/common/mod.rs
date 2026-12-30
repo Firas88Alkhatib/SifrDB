@@ -10,8 +10,11 @@ use sstable::{BlockHandle, Builder, Crc32c, Footer, Lookup, Options, PAGE, Table
 
 pub const CRC: Crc32c = Crc32c::SOFTWARE;
 
-/// Key → value (`None`: tombstone).
-pub type Model = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+/// A value and its expiry (0: none), or `None` for a tombstone.
+pub type Val = Option<(Vec<u8>, u64)>;
+
+/// Key → value.
+pub type Model = BTreeMap<Vec<u8>, Val>;
 
 /// Keys over a small alphabet (long shared prefixes, `0x00` and `0xFF` edges), arbitrary short keys, and rare large
 /// keys.
@@ -24,13 +27,29 @@ pub fn key() -> impl Strategy<Value = Vec<u8>> {
     ]
 }
 
-/// Tombstones, small values, values around a page and larger.
-pub fn value() -> impl Strategy<Value = Option<Vec<u8>>> {
+/// No expiry, the extremes, ones like real times.
+pub fn expiry() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        4 => Just(0),
+        1 => Just(1),
+        1 => Just(u64::MAX),
+        2 => 1u64..=u64::MAX,
+        2 => 1_700_000_000_000u64..1_900_000_000_000,
+    ]
+}
+
+/// Tombstones, small values, values around the tag's one-byte limit, around a page and larger, with and without an
+/// expiry.
+pub fn value() -> impl Strategy<Value = Val> {
+    let data = prop_oneof![
+        5 => prop::collection::vec(any::<u8>(), 0..80),
+        1 => (60usize..130, any::<u8>()).prop_map(|(n, b)| vec![b; n]),
+        1 => (4060usize..4110, any::<u8>()).prop_map(|(n, b)| vec![b; n]),
+        1 => (5000usize..14000, any::<u8>()).prop_map(|(n, b)| vec![b; n]),
+    ];
     prop_oneof![
         2 => Just(None),
-        6 => prop::collection::vec(any::<u8>(), 0..80).prop_map(Some),
-        1 => (4060usize..4110, any::<u8>()).prop_map(|(n, b)| Some(vec![b; n])),
-        1 => (5000usize..14000, any::<u8>()).prop_map(|(n, b)| Some(vec![b; n])),
+        8 => (data, expiry()).prop_map(Some),
     ]
 }
 
@@ -52,8 +71,15 @@ pub fn options() -> impl Strategy<Value = Options> {
     )
 }
 
-pub fn lookup(v: &Option<Vec<u8>>) -> Lookup<'_> {
-    v.as_deref().map_or(Lookup::Deleted, Lookup::Value)
+pub fn lookup(v: &Val) -> Lookup<'_> {
+    v.as_ref().map_or(Lookup::Deleted, |(data, expiry)| Lookup::Value { data, expiry: *expiry })
+}
+
+pub fn owned(l: Lookup<'_>) -> Val {
+    match l {
+        Lookup::Value { data, expiry } => Some((data.to_vec(), expiry)),
+        Lookup::Deleted => None,
+    }
 }
 
 pub fn build(opts: Options, m: &Model) -> (Vec<u8>, Footer) {

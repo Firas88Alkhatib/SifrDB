@@ -10,7 +10,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use common::*;
-use lsm::{BlockCache, CachedStep, Checkpoint, CompactStep, Engine, FlushPlan, GetStep, Io, Lookup, StepSort};
+use lsm::{BlockCache, CachedStep, Checkpoint, CompactStep, Engine, FlushPlan, GetStep, Io, KeepAll, Lookup, StepSort};
 use wal::{Crc32c, Position};
 
 fn crc() -> (&'static str, Crc32c) {
@@ -53,6 +53,7 @@ fn flush(
         entries: n,
         key_bytes: 16 * n,
         value_bytes: vlen as u64 * n,
+        expiring: 0,
         min_lsn: lsn,
         max_lsn: lsn,
         checkpoint,
@@ -69,7 +70,7 @@ fn flush(
         false
     };
     for i in 0..n {
-        f.add(&key(i), Lookup::Value(&value)).unwrap();
+        f.add(&key(i), Lookup::plain(&value)).unwrap();
         drain(&mut f, e);
     }
     f.finish(e).unwrap();
@@ -282,7 +283,7 @@ fn compaction_and_block_cache() {
     let mut buf = Vec::new();
     let (mut reads, mut writes) = (0u64, 0u64);
     let done = loop {
-        match c.step(&mut e, 4096).unwrap() {
+        match c.step(&mut e, 4096, &KeepAll).unwrap() {
             CompactStep::Read { lba, blocks } => {
                 buf.resize(blocks as usize * BLOCK, 0);
                 lsm::ReadDisk::read(&mut disk, lba, &mut buf).unwrap();

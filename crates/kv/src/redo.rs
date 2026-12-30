@@ -190,7 +190,7 @@ impl<D: lsm::ReadDisk> TableRead for lsm::Resolver<'_, '_, D> {
 
     fn get(&mut self, key: &[u8]) -> Result<TableState<'_>, Self::Error> {
         Ok(match lsm::Resolver::get(self, key)? {
-            lsm::Resolved::Value(v) => TableState::Value(v),
+            lsm::Resolved::Value { data, .. } => TableState::Value(data),
             lsm::Resolved::Deleted => TableState::Deleted,
             lsm::Resolved::Absent => TableState::Absent,
         })

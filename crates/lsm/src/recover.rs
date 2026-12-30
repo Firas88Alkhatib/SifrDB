@@ -305,7 +305,8 @@ pub fn replay<D: ReadDisk>(
 /// What [`Resolver::get`] found in the tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resolved<'a> {
-    Value(&'a [u8]),
+    /// The value and its expiry (0: none), returned as stored: replay never judges it (ADR 0013).
+    Value { data: &'a [u8], expiry: u64 },
     /// The newest table that has the key holds a tombstone.
     Deleted,
     /// No table has the key.
@@ -345,11 +346,11 @@ impl<D: ReadDisk> Resolver<'_, '_, D> {
             match g.feed(buf).map_err(RecoverError::Get)? {
                 None => continue,
                 Some(Found::Deleted) => return Ok(Resolved::Deleted),
-                Some(Found::Value(v)) => {
+                Some(Found::Value { data, expiry }) => {
                     self.value.clear();
-                    self.value.try_reserve(v.len()).map_err(|_| RecoverError::OutOfMemory)?;
-                    self.value.extend_from_slice(v);
-                    return Ok(Resolved::Value(&self.value));
+                    self.value.try_reserve(data.len()).map_err(|_| RecoverError::OutOfMemory)?;
+                    self.value.extend_from_slice(data);
+                    return Ok(Resolved::Value { data: &self.value, expiry });
                 }
             }
         }

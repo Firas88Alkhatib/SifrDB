@@ -7,11 +7,11 @@
 //! # Data model (ADR 0010)
 //!
 //! Memory holds only recent writes: the active memtable, and while a flush runs the frozen one before it. Everything
-//! older lives in SSTables (`crates/sstable`) in the range's table area, in levels: L0 holds the flushes' tables
-//! (they overlap), levels 1 to [`MAX_LEVEL`] hold tables that do not overlap, each level about ten times the one
-//! above. A read that misses the memtables asks the tables, newest first ([`Get`]): every L0 table, then in each
-//! deeper level the one table whose key range holds the key. A write is durable once its log record is; a flush turns a frozen memtable into a
-//! table and then moves the log's checkpoint past its records, so the log reuses their sectors.
+//! older lives in SSTables (`crates/sstable`) in the range's table area, in levels: L0 holds the flushes' tables (they
+//! overlap), levels 1 to [`MAX_LEVEL`] hold tables that do not overlap, each level about ten times the one above. A
+//! read that misses the memtables asks the tables, newest first ([`Get`]): every L0 table, then in each deeper level
+//! the one table whose key range holds the key. A write is durable once its log record is; a flush turns a frozen
+//! memtable into a table and then moves the log's checkpoint past its records, so the log reuses their sectors.
 //!
 //! # The range (`wal::superblock`)
 //!
@@ -28,7 +28,7 @@
 //! | tag | edit | fields |
 //! |---|---|---|
 //! | 1 | generation | `u64` (first record of a half, at least 1) |
-//! | 2 | add table | id `u64`, level `u8`, extent page `u64` and pages `u64`, entries, tombstones, min LSN, max LSN (`u64` each), footer CRC `u32`, smallest and largest key bounds |
+//! | 2 | add table | id `u64`, level `u8`, extent page `u64` and pages `u64`, entries, tombstones, min LSN, max LSN, entries with an expiry, min expiry, max expiry (`u64` each; the last two 0 without any), footer CRC `u32`, smallest and largest key bounds |
 //! | 3 | remove table | id `u64` |
 //! | 4 | checkpoint | log position: seq `u64`, next LSN `u64`, chain `u32`; then the last LSN in tables `u64` |
 //! | 5 | next table id | `u64` |
@@ -46,11 +46,11 @@
 //!
 //! # Compaction
 //!
-//! The policy (level targets, picking, the headroom flushes leave free) is in the `levels` module's docs, the merge
-//! in the `compact` module's: [`Engine::begin_compaction`] picks, and the [`Compaction`] step machine reads its
-//! inputs ([`CompactStep::Read`]), merges them newest first (older versions and tombstones nothing below needs are
-//! dropped), writes the outputs, and commits "add the outputs, remove the inputs" as one manifest batch. It runs
-//! alongside a flush; the two commits take turns.
+//! The policy (level targets, picking, the headroom flushes leave free) is in the `levels` module's docs, the merge in
+//! the `compact` module's: [`Engine::begin_compaction`] picks, and the [`Compaction`] step machine reads its inputs
+//! ([`CompactStep::Read`]), merges them newest first (older versions, tombstones nothing below needs and what the
+//! caller's [`ExpiryRule`] lets expire are dropped), writes the outputs, and commits "add the outputs, remove the
+//! inputs" as one manifest batch. It runs alongside a flush; the two commits take turns.
 //!
 //! # Block cache
 //!
@@ -65,12 +65,12 @@
 //!
 //! # Recovery
 //!
-//! [`recover`]: the manifest, then every table it names (footer checked against the manifest's id, size, counts, LSNs
-//! and footer CRC; index and filter decoded and kept in memory, their bytes counted by [`Engine::table_memory`]),
-//! the extents. Then [`replay`]: the log from the checkpoint into the caller's memtable, records the tables already
-//! hold skipped; each record comes with a [`Resolver`] that reads the tables, for records relative to a base value
-//! (APPEND) whose base lives only in a table. A manifest older than the log (a later lap of the log in its
-//! checkpoint's slot: a newer half was lost) is refused rather than replayed.
+//! [`recover`]: the manifest, then every table it names (footer checked against the manifest's id, size, counts, LSNs,
+//! expiry range and footer CRC; index and filter decoded and kept in memory, their bytes counted by
+//! [`Engine::table_memory`]), the extents. Then [`replay`]: the log from the checkpoint into the caller's memtable,
+//! records the tables already hold skipped; each record comes with a [`Resolver`] that reads the tables, for records
+//! relative to a base value (APPEND) whose base lives only in a table. A manifest older than the log (a later lap of
+//! the log in its checkpoint's slot: a newer half was lost) is refused rather than replayed.
 //!
 //! No `unsafe`.
 
@@ -96,7 +96,8 @@ mod table;
 
 pub use cache::{BlockCache, CacheAllocError, CacheStats};
 pub use compact::{
-    CLEANUP_DELETES, CleanupProgress, CompactDone, CompactError, CompactStats, CompactStep, Compaction, Pick,
+    CLEANUP_DELETES, CleanupProgress, CompactDone, CompactError, CompactStats, CompactStep, Compaction, ExpiryRule,
+    KeepAll, Pick,
 };
 pub use edit::{
     Bound, Checkpoint, DecodeError, Edit, Extent, MAX_BOUND, MAX_EDIT, MAX_LEVEL, MIN_TABLE_PAGES, OwnedBound, State,

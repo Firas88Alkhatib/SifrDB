@@ -286,6 +286,7 @@ impl<'f> FlushOrder<'f> {
             entries: self.store.table.len() as u64,
             key_bytes: self.key_bytes,
             value_bytes: self.value_bytes,
+            expiring: 0,
             min_lsn,
             max_lsn,
             checkpoint,
@@ -297,7 +298,7 @@ impl<'f> FlushOrder<'f> {
     pub fn entries(&self) -> Option<impl ExactSizeIterator<Item = (&'f [u8], Lookup<'f>)> + '_> {
         let sorted = self.sort.as_ref()?.sorted()?;
         Some(
-            sorted.iter().map(|e| (&*e.key, e.value.as_ref().map_or(Lookup::Deleted, |v| Lookup::Value(v.as_slice())))),
+            sorted.iter().map(|e| (&*e.key, e.value.as_ref().map_or(Lookup::Deleted, |v| Lookup::plain(v.as_slice())))),
         )
     }
 }

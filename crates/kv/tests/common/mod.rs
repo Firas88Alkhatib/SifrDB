@@ -161,11 +161,12 @@ impl Lsm {
             entries: m.len() as u64,
             key_bytes: m.keys().map(|k| k.len() as u64).sum(),
             value_bytes: m.values().map(|v| v.as_ref().map_or(0, |v| v.len() as u64)).sum(),
+            expiring: 0,
             min_lsn: lsn,
             max_lsn: lsn,
             checkpoint,
         };
-        self.write_table(plan, m.iter().map(|(k, v)| (&k[..], v.as_deref().map_or(Lookup::Deleted, Lookup::Value))));
+        self.write_table(plan, m.iter().map(|(k, v)| (&k[..], v.as_deref().map_or(Lookup::Deleted, Lookup::plain))));
     }
 
     /// Flushes a frozen store through its flush order (bounded steps of `budget`) with a synthetic checkpoint.
@@ -197,7 +198,7 @@ impl Lsm {
                     match g.feed(&bytes).unwrap() {
                         None => continue,
                         Some(Found::Deleted) => return Owned::Deleted,
-                        Some(Found::Value(v)) => return Owned::Value(v.to_vec()),
+                        Some(Found::Value { data, .. }) => return Owned::Value(data.to_vec()),
                     }
                 }
             }

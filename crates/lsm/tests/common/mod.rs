@@ -3,12 +3,15 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+};
 
 use lsm::{
     BlockCache, CachedStep, Checkpoint, CommitError, CompactDone, CompactError, CompactStep, Compaction, Config,
-    Engine, Flush, FlushDone, FlushError, FlushPlan, Found, Get, GetStep, Io, LevelConfig, Lookup, ReadDisk,
-    RecoverError, Resolved, StepSort,
+    Engine, ExpiryRule, Flush, FlushDone, FlushError, FlushPlan, Found, Get, GetStep, Io, LevelConfig, Lookup,
+    ReadDisk, RecoverError, Resolved, StepSort,
 };
 use wal::{
     AppendError, Crc32c, Resume, SealError, Writer,
@@ -241,24 +244,68 @@ pub enum Op<'a> {
     /// Appends to the key's value (an absent or deleted key counts as empty): a record relative to its base, like
     /// Redis's APPEND, logged as the suffix only.
     Append(&'a [u8]),
+    /// A value with an expiry (SET with a TTL).
+    PutEx(&'a [u8], u64),
+    /// Changes the key's expiry (0: none; EXPIRE, PERSIST): a record relative to its base, like
+    /// [`Append`](Self::Append); nothing for an absent key.
+    Expire(u64),
 }
 
 impl<'a> Op<'a> {
     pub fn of(value: Option<&'a [u8]>) -> Self {
         value.map_or(Op::Delete, Op::Put)
     }
+
+    /// The op as it is logged at `now`: an expiry already past is a delete (ADR 0013).
+    pub fn at(self, now: u64) -> Self {
+        match self {
+            Op::PutEx(_, e) | Op::Expire(e) if e != 0 && e <= now => Op::Delete,
+            op => op,
+        }
+    }
 }
 
-/// A log record of the test database: `[op][key len u16][key][value]`, op 0 a put, 1 a delete, 2 an append.
+/// A value as stored: its bytes and its expiry (0: none).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Val {
+    pub data: Vec<u8>,
+    pub expiry: u64,
+}
+
+impl Val {
+    pub fn expired(&self, now: u64) -> bool {
+        self.expiry != 0 && self.expiry <= now
+    }
+}
+
+/// `v` as the tables take it (`None`: a tombstone).
+pub fn lookup(v: &Option<Val>) -> Lookup<'_> {
+    v.as_ref().map_or(Lookup::Deleted, |v| Lookup::Value { data: &v.data, expiry: v.expiry })
+}
+
+fn found(f: Found<'_>) -> Option<Val> {
+    match f {
+        Found::Value { data, expiry } => Some(Val { data: data.to_vec(), expiry }),
+        Found::Deleted => None,
+    }
+}
+
+/// A log record of the test database: `[op][key len u16][key][value]`, op 0 a put, 1 a delete, 2 an append, 3 a put
+/// with its expiry (`u64`) before the value, 4 a change of the expiry (`u64`).
 pub fn record(key: &[u8], op: Op<'_>) -> Vec<u8> {
-    let (tag, bytes): (u8, &[u8]) = match op {
-        Op::Put(v) => (0, v),
-        Op::Delete => (1, b""),
-        Op::Append(s) => (2, s),
+    let (tag, expiry, bytes): (u8, Option<u64>, &[u8]) = match op {
+        Op::Put(v) => (0, None, v),
+        Op::Delete => (1, None, b""),
+        Op::Append(s) => (2, None, s),
+        Op::PutEx(v, e) => (3, Some(e), v),
+        Op::Expire(e) => (4, Some(e), b""),
     };
     let mut r = vec![tag];
     r.extend_from_slice(&(key.len() as u16).to_le_bytes());
     r.extend_from_slice(key);
+    if let Some(e) = expiry {
+        r.extend_from_slice(&e.to_le_bytes());
+    }
     r.extend_from_slice(bytes);
     r
 }
@@ -269,30 +316,67 @@ pub fn parse_record(r: &[u8]) -> (&[u8], Op<'_>) {
     let op = match r[0] {
         0 => Op::Put(rest),
         1 => Op::Delete,
-        _ => Op::Append(rest),
+        2 => Op::Append(rest),
+        t => {
+            let (e, v) = rest.split_first_chunk::<8>().expect("an expiry");
+            let e = u64::from_le_bytes(*e);
+            if t == 3 { Op::PutEx(v, e) } else { Op::Expire(e) }
+        }
     };
     (key, op)
 }
 
-/// `base` with `op` applied.
-pub fn apply(base: Option<Vec<u8>>, op: Op<'_>) -> Option<Vec<u8>> {
+/// `base` with `op` applied (an append keeps the base's expiry).
+pub fn apply(base: Option<Val>, op: Op<'_>) -> Option<Val> {
     match op {
-        Op::Put(v) => Some(v.to_vec()),
+        Op::Put(v) => Some(Val { data: v.to_vec(), expiry: 0 }),
+        Op::PutEx(v, expiry) => Some(Val { data: v.to_vec(), expiry }),
         Op::Delete => None,
         Op::Append(s) => {
-            let mut v = base.unwrap_or_default();
-            v.extend_from_slice(s);
+            let mut v = base.unwrap_or(Val { data: Vec::new(), expiry: 0 });
+            v.data.extend_from_slice(s);
             Some(v)
         }
+        Op::Expire(expiry) => base.map(|v| Val { expiry, ..v }),
+    }
+}
+
+/// The compactions' [`ExpiryRule`]: the database's clock; a key goes only if no memtable has it (the active one, the
+/// frozen one of a running flush, the records of a batch being logged), and then only `refuse` asks in 256 aside. It
+/// notes the keys it let go.
+struct Rule<'a> {
+    now: u64,
+    mem: &'a Mem,
+    frozen: &'a BTreeSet<Vec<u8>>,
+    logging: &'a BTreeSet<Vec<u8>>,
+    refuse: u64,
+    rng: &'a Cell<u64>,
+    dropped: &'a RefCell<BTreeSet<Vec<u8>>>,
+}
+
+impl ExpiryRule for Rule<'_> {
+    fn now(&self) -> u64 {
+        self.now
+    }
+
+    fn may_drop(&self, key: &[u8]) -> bool {
+        let mut rng = Rng(self.rng.get());
+        let refuse = rng.below(256) < self.refuse;
+        self.rng.set(rng.0);
+        if refuse || self.mem.contains_key(key) || self.frozen.contains(key) || self.logging.contains(key) {
+            return false;
+        }
+        self.dropped.borrow_mut().insert(key.to_vec());
+        true
     }
 }
 
 /// One entry of a table: its table's index in the version, its level, the key, the value or `None` for a
 /// tombstone.
-pub type TableEntry = (usize, u8, Vec<u8>, Option<Vec<u8>>);
+pub type TableEntry = (usize, u8, Vec<u8>, Option<Val>);
 
 /// The memtable: key to value or tombstone.
-pub type Mem = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+pub type Mem = BTreeMap<Vec<u8>, Option<Val>>;
 
 /// Counters of what a run did.
 #[derive(Clone, Copy, Debug, Default)]
@@ -328,6 +412,8 @@ pub struct Counts {
     pub cleanups_no_room: u64,
     /// Flushes let into the headroom ([`Opts::headroom_flush`]).
     pub headroom_flushes: u64,
+    /// Expired values compactions and cleanups turned into tombstones.
+    pub expired: u64,
 }
 
 /// How a test database runs its engine.
@@ -394,7 +480,7 @@ pub enum Progress {
 /// A read of the tables left open across ops ([`Db::open_get`]).
 pub struct OpenGet {
     pub key: &'static [u8],
-    pub want: Option<Option<Vec<u8>>>,
+    pub want: Option<Option<Val>>,
     pub get: Get<'static>,
 }
 
@@ -430,6 +516,17 @@ pub struct Db {
     pub cleanup_keep: Option<u64>,
     /// Reads left open across ops.
     pub gets: Vec<OpenGet>,
+    /// The clock commands and compactions judge expiries by ([`Model::advance`]).
+    pub now: u64,
+    /// The keys of a flush's frozen memtable until its table is durable, and of a batch being logged.
+    frozen: BTreeSet<Vec<u8>>,
+    logging: BTreeSet<Vec<u8>>,
+    /// How many in 256 of the expired keys the rule refuses although no memtable has them (as while a FLUSHALL
+    /// waits), and its random state.
+    pub refuse: u64,
+    rng: Cell<u64>,
+    /// Keys the rule let go since their last acknowledged write.
+    pub dropped: RefCell<BTreeSet<Vec<u8>>>,
 }
 
 impl Drop for Db {
@@ -507,6 +604,12 @@ impl Db {
             headroom_once: false,
             cleanup_keep: None,
             gets: Vec::new(),
+            now: 0,
+            frozen: BTreeSet::new(),
+            logging: BTreeSet::new(),
+            refuse: 0,
+            rng: Cell::new(7),
+            dropped: RefCell::default(),
         }
     }
 
@@ -523,13 +626,16 @@ impl Db {
             }
             // A relative record's base: the memtable, else the tables.
             let base = match (op, mem.get(k)) {
-                (Op::Append(_), Some(v)) => v.clone(),
-                (Op::Append(_), None) => match tables.get(k)? {
-                    Resolved::Value(v) => Some(v.to_vec()),
+                (Op::Append(_) | Op::Expire(_), Some(v)) => v.clone(),
+                (Op::Append(_) | Op::Expire(_), None) => match tables.get(k)? {
+                    Resolved::Value { data, expiry } => Some(Val { data: data.to_vec(), expiry }),
                     Resolved::Deleted | Resolved::Absent => None,
                 },
                 _ => None,
             };
+            // An expiry is logged only for a key that has a value, and nothing may take that value away before the
+            // record is in a table.
+            assert!(base.is_some() || !matches!(op, Op::Expire(_)), "replay lost the base of {k:?}");
             mem.insert(k.to_vec(), apply(base, op));
             Ok(())
         })?;
@@ -554,6 +660,12 @@ impl Db {
             headroom_once: false,
             cleanup_keep: None,
             gets: Vec::new(),
+            now: 0,
+            frozen: BTreeSet::new(),
+            logging: BTreeSet::new(),
+            refuse: 0,
+            rng: Cell::new(7),
+            dropped: RefCell::default(),
         })
     }
 
@@ -565,12 +677,29 @@ impl Db {
     /// Writes `ops` as one group-commit batch (several when they do not fit one, or the log asks for a flush in
     /// between) and waits until it is durable: acknowledged on `Ok`. The memtable takes a batch's entries once it is durable.
     pub fn write_batch(&mut self, ops: &[(&[u8], Op<'_>)]) -> Result<(), Dead> {
-        let mut staged: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        let mut staged: Vec<(Vec<u8>, Option<Val>)> = Vec::new();
         let mut first = None;
         self.appended = 0;
         self.sealed.clear();
         for (key, op) in ops {
-            let rec = record(key, *op);
+            let mut op = op.at(self.now);
+            // The base is judged by the clock now: an expired one is absent, and a write over it is absolute (an
+            // append relative to it would bring it back at replay).
+            let stored = match staged.iter().rev().find(|e| e.0 == *key) {
+                Some(e) => e.1.clone(),
+                None => self.raw(key),
+            };
+            let base = stored.clone().filter(|v| !v.expired(self.now));
+            match op {
+                Op::Append(s) if stored.is_some() && base.is_none() => op = Op::Put(s),
+                Op::Expire(_) if base.is_none() => {
+                    self.appended += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            self.logging.insert(key.to_vec());
+            let rec = record(key, op);
             loop {
                 match self.wal.append(&rec) {
                     Ok(lsn) => {
@@ -587,21 +716,13 @@ impl Db {
                     Err(e) => panic!("append: {e:?}"),
                 }
             }
-            let base = match staged.iter().rev().find(|e| e.0 == *key) {
-                Some(e) => e.1.clone(),
-                None => self.get(key),
-            };
-            staged.push((key.to_vec(), apply(base, *op)));
+            staged.push((key.to_vec(), apply(base, op)));
         }
         self.commit_batch(&mut staged, &mut first)
     }
 
     /// Seals the records appended so far as one batch, writes it durably, then puts `staged` into the memtable.
-    fn commit_batch(
-        &mut self,
-        staged: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
-        first: &mut Option<u64>,
-    ) -> Result<(), Dead> {
+    fn commit_batch(&mut self, staged: &mut Vec<(Vec<u8>, Option<Val>)>, first: &mut Option<u64>) -> Result<(), Dead> {
         if staged.is_empty() {
             return Ok(());
         }
@@ -633,6 +754,7 @@ impl Db {
         }
         *first = None;
         for (k, v) in staged.drain(..) {
+            self.logging.remove(&k);
             self.mem.insert(k, v);
         }
         Ok(())
@@ -642,9 +764,10 @@ impl Db {
     pub fn flush(&mut self) -> Result<FlushDone, Dead> {
         let frozen = std::mem::take(&mut self.mem);
         let min = std::mem::replace(&mut self.mem_min, 0);
-        let entries: Vec<(&Vec<u8>, &Option<Vec<u8>>)> = if self.step_sort {
+        self.frozen = frozen.keys().cloned().collect();
+        let entries: Vec<(&Vec<u8>, &Option<Val>)> = if self.step_sort {
             // The kernel's path: the frozen hash store's entries in any order, sorted in bounded steps.
-            let mut items: Vec<(&Vec<u8>, &Option<Vec<u8>>)> = frozen.iter().collect();
+            let mut items: Vec<(&Vec<u8>, &Option<Val>)> = frozen.iter().collect();
             items.reverse();
             let n = items.len();
             for i in 0..n / 2 {
@@ -660,7 +783,8 @@ impl Db {
         let plan = FlushPlan {
             entries: entries.len() as u64,
             key_bytes: entries.iter().map(|e| e.0.len() as u64).sum(),
-            value_bytes: entries.iter().map(|e| e.1.as_ref().map_or(0, |v| v.len() as u64)).sum(),
+            value_bytes: entries.iter().map(|e| e.1.as_ref().map_or(0, |v| v.data.len() as u64)).sum(),
+            expiring: entries.iter().filter(|e| e.1.as_ref().is_some_and(|v| v.expiry != 0)).count() as u64,
             min_lsn: if min == 0 { checkpoint.lsn } else { min },
             max_lsn: checkpoint.lsn,
             checkpoint,
@@ -671,15 +795,12 @@ impl Db {
             // Not flushed: the frozen memtable is still the data (a crash follows in these tests).
             self.mem = frozen;
             self.mem_min = min;
+            self.frozen.clear();
         }
         r
     }
 
-    pub fn flush_entries(
-        &mut self,
-        plan: FlushPlan,
-        entries: &[(&Vec<u8>, &Option<Vec<u8>>)],
-    ) -> Result<FlushDone, Dead> {
+    pub fn flush_entries(&mut self, plan: FlushPlan, entries: &[(&Vec<u8>, &Option<Val>)]) -> Result<FlushDone, Dead> {
         // The stall the kernel applies at `l0_stop`: no flush begins until compactions caught up (before the flush,
         // as the kernel does, so L0 never passes the stop; a stall checked after the flush let a power cut in its
         // compaction leave `l0_stop + 1` tables and the next op see them).
@@ -708,6 +829,7 @@ impl Db {
             };
             match self.build(&mut f, entries) {
                 Ok(Some(done)) => {
+                    self.frozen.clear();
                     self.wal.release(done.checkpoint.position).unwrap();
                     self.counts.flushes += 1;
                     self.counts.tables += u64::from(done.table.is_some());
@@ -737,7 +859,7 @@ impl Db {
             return Ok(());
         }
         // The fallback the kernel takes: a cleanup, one bottom table at a time (when deletes make it worth it).
-        if self.opts.compact && self.engine.cleanup_worth(0) && self.cleanup()?.is_some() {
+        if self.opts.compact && self.engine.cleanup_worth(0, self.now) && self.cleanup()?.is_some() {
             self.counts.forced += 1;
             return Ok(());
         }
@@ -761,10 +883,10 @@ impl Db {
 
     /// Adds the entries (again from the first after a restart into a larger extent), writes the table and commits
     /// it. `Ok(None)`: a restart found no room.
-    fn build(&mut self, f: &mut Flush, entries: &[(&Vec<u8>, &Option<Vec<u8>>)]) -> Result<Option<FlushDone>, Dead> {
+    fn build(&mut self, f: &mut Flush, entries: &[(&Vec<u8>, &Option<Val>)]) -> Result<Option<FlushDone>, Dead> {
         'build: loop {
             for (k, v) in entries {
-                let value = v.as_deref().map_or(Lookup::Deleted, Lookup::Value);
+                let value = lookup(v);
                 loop {
                     let added = match f.add(k, value) {
                         Ok(()) => true,
@@ -858,7 +980,16 @@ impl Db {
         let mut n = 0;
         while steps.is_none_or(|s| n < s) {
             n += 1;
-            match c.step(&mut self.engine, budget) {
+            let rule = Rule {
+                now: self.now,
+                mem: &self.mem,
+                frozen: &self.frozen,
+                logging: &self.logging,
+                refuse: self.refuse,
+                rng: &self.rng,
+                dropped: &self.dropped,
+            };
+            match c.step(&mut self.engine, budget, &rule) {
                 Ok(CompactStep::Read { lba, blocks }) => {
                     buf.resize(blocks as usize * BLOCK, 0);
                     self.disk.read(lba, &mut buf)?;
@@ -875,12 +1006,14 @@ impl Db {
                 Ok(CompactStep::Committed(d)) => {
                     assert!(d.cleanup.is_some(), "a step commit outside a cleanup");
                     self.counts.cleanup_steps += 1;
+                    self.counts.expired += d.stats.expired;
                 }
                 Ok(CompactStep::Done(d)) => {
                     if d.cleanup.is_some_and(|c| c.dropped) {
                         self.counts.cleanups_done += 1;
                     }
                     self.counts.compactions += 1;
+                    self.counts.expired += d.stats.expired;
                     self.counts.into[d.out_level] += 1;
                     return Ok(Progress::Done(d));
                 }
@@ -1090,10 +1223,8 @@ impl Db {
                     GetStep::Read { lba, blocks } => {
                         buf.resize(blocks as usize * BLOCK, 0);
                         self.disk.read(lba, &mut buf).unwrap();
-                        match g.get.feed(&buf).expect("feed") {
-                            Some(Found::Value(v)) => break Some(Some(v.to_vec())),
-                            Some(Found::Deleted) => break Some(None),
-                            None => {}
+                        if let Some(f) = g.get.feed(&buf).expect("feed") {
+                            break Some(found(f));
                         }
                     }
                 }
@@ -1104,7 +1235,7 @@ impl Db {
     }
 
     /// The tables' answer for `key` (no memtable).
-    pub fn get_tables(&mut self, key: &[u8]) -> Option<Option<Vec<u8>>> {
+    pub fn get_tables(&mut self, key: &[u8]) -> Option<Option<Val>> {
         if self.opts.cache > 0 {
             return self.get_cached(key);
         }
@@ -1116,10 +1247,8 @@ impl Db {
                 GetStep::Read { lba, blocks } => {
                     buf.resize(blocks as usize * BLOCK, 0);
                     self.disk.read(lba, &mut buf).unwrap();
-                    match g.feed(&buf).expect("feed") {
-                        Some(Found::Value(v)) => return Some(Some(v.to_vec())),
-                        Some(Found::Deleted) => return Some(None),
-                        None => {}
+                    if let Some(f) = g.feed(&buf).expect("feed") {
+                        return Some(found(f));
                     }
                 }
             }
@@ -1127,21 +1256,18 @@ impl Db {
     }
 
     /// The tables' answer for `key` through the engine's block cache.
-    pub fn get_cached(&mut self, key: &[u8]) -> Option<Option<Vec<u8>>> {
+    pub fn get_cached(&mut self, key: &[u8]) -> Option<Option<Val>> {
         let mut g = self.engine.get(key);
         let mut buf = Vec::new();
         loop {
             match g.step_cached(self.engine.cache()).expect("step_cached") {
                 CachedStep::Absent => return None,
-                CachedStep::Found(Found::Value(v)) => return Some(Some(v.to_vec())),
-                CachedStep::Found(Found::Deleted) => return Some(None),
+                CachedStep::Found(f) => return Some(found(f)),
                 CachedStep::Read { lba, blocks } => {
                     buf.resize(blocks as usize * BLOCK, 0);
                     self.disk.read(lba, &mut buf).unwrap();
-                    match g.feed_cached(self.engine.cache_mut(), &buf).expect("feed") {
-                        Some(Found::Value(v)) => return Some(Some(v.to_vec())),
-                        Some(Found::Deleted) => return Some(None),
-                        None => {}
+                    if let Some(f) = g.feed_cached(self.engine.cache_mut(), &buf).expect("feed") {
+                        return Some(found(f));
                     }
                 }
             }
@@ -1161,7 +1287,7 @@ impl Db {
                 self.disk.read(lba, &mut buf).unwrap();
                 v.for_each_entry(t, b, &buf, |k, val| {
                     let val = match val {
-                        Lookup::Value(x) => Some(x.to_vec()),
+                        Lookup::Value { data, expiry } => Some(Val { data: data.to_vec(), expiry }),
                         Lookup::Deleted => None,
                     };
                     out.push((t, level, k.to_vec(), val));
@@ -1173,13 +1299,14 @@ impl Db {
     }
 
     /// A full merge scan: the memtable over the tables, newest first (the first table in read order that has a key
-    /// decides); the live keys and values.
+    /// decides); the live keys and values (expired ones left out).
     pub fn scan(&mut self) -> BTreeMap<Vec<u8>, Vec<u8>> {
-        let mut seen: BTreeMap<Vec<u8>, Option<Vec<u8>>> = self.mem.clone();
+        let mut seen = self.mem.clone();
         for (_, _, k, v) in self.table_entries() {
             seen.entry(k).or_insert(v);
         }
-        seen.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect()
+        let now = self.now;
+        seen.into_iter().filter_map(|(k, v)| v.filter(|v| !v.expired(now)).map(|v| (k, v.data))).collect()
     }
 
     /// Levels below L0 hold tables apart and sorted by key (their actual first and last keys), and every table's
@@ -1210,12 +1337,26 @@ impl Db {
         }
     }
 
-    /// The value of `key`: memtable, then tables.
+    /// The value of `key` (`None` once it expired): memtable, then tables.
     pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        let now = self.now;
+        self.raw(key).filter(|v| !v.expired(now)).map(|v| v.data)
+    }
+
+    /// The value of `key` as stored, expired or not.
+    pub fn raw(&mut self, key: &[u8]) -> Option<Val> {
         if let Some(v) = self.mem.get(key) {
             return v.clone();
         }
         self.get_tables(key).flatten()
+    }
+
+    /// Goes on where `db` was, after a crash: its clock, and what its compactions' rule did.
+    pub fn inherit(&mut self, db: &Db) {
+        self.now = db.now;
+        self.refuse = db.refuse;
+        self.rng.set(db.rng.get());
+        self.dropped = db.dropped.clone();
     }
 
     /// The allocator agrees with the live tables, the removed ones reads still hold and the running compaction's
@@ -1245,6 +1386,8 @@ pub enum OwnedOp {
     Put(Vec<u8>),
     Delete,
     Append(Vec<u8>),
+    PutEx(Vec<u8>, u64),
+    Expire(u64),
 }
 
 impl OwnedOp {
@@ -1253,6 +1396,8 @@ impl OwnedOp {
             Op::Put(v) => OwnedOp::Put(v.to_vec()),
             Op::Delete => OwnedOp::Delete,
             Op::Append(s) => OwnedOp::Append(s.to_vec()),
+            Op::PutEx(v, e) => OwnedOp::PutEx(v.to_vec(), e),
+            Op::Expire(e) => OwnedOp::Expire(e),
         }
     }
 
@@ -1261,6 +1406,8 @@ impl OwnedOp {
             OwnedOp::Put(v) => Op::Put(v),
             OwnedOp::Delete => Op::Delete,
             OwnedOp::Append(s) => Op::Append(s),
+            OwnedOp::PutEx(v, e) => Op::PutEx(v, *e),
+            OwnedOp::Expire(e) => Op::Expire(*e),
         }
     }
 }
@@ -1268,13 +1415,18 @@ impl OwnedOp {
 /// The acknowledged state, and the writes in flight at a crash.
 #[derive(Clone, Debug, Default)]
 pub struct Model {
+    /// The live keys' values: what every read must answer.
     pub acked: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Of those, the expiries (keys without one are not here).
+    pub ttl: BTreeMap<Vec<u8>, u64>,
+    /// Keys whose last value expired, and that value: it reads as absent, and stays stored until the rule lets it go.
+    pub dead: BTreeMap<Vec<u8>, Val>,
     /// The ops of the write in flight, in order.
     pub pending: Vec<(Vec<u8>, OwnedOp)>,
     /// Prefixes of `pending` (op counts) that may be durable: the ends of the batches the write sealed.
     pub sealed: Vec<usize>,
     /// Every key ever written.
-    pub keys: std::collections::BTreeSet<Vec<u8>>,
+    pub keys: BTreeSet<Vec<u8>>,
 }
 
 impl Model {
@@ -1285,7 +1437,7 @@ impl Model {
 
     /// Writes `ops` as one group commit through `db`, keeping the model.
     pub fn write_batch(&mut self, db: &mut Db, ops: &[(&[u8], Op<'_>)]) -> Result<(), Dead> {
-        self.pending = ops.iter().map(|(k, op)| (k.to_vec(), OwnedOp::of(*op))).collect();
+        self.pending = ops.iter().map(|(k, op)| (k.to_vec(), OwnedOp::of(op.at(db.now)))).collect();
         for (k, _) in ops {
             self.keys.insert(k.to_vec());
         }
@@ -1294,54 +1446,133 @@ impl Model {
         r?;
         // Acknowledged: applied in place (no copy of the whole map per write).
         for (k, op) in std::mem::take(&mut self.pending) {
-            match apply(self.acked.remove(&k), op.as_op()) {
-                Some(v) => self.acked.insert(k, v),
-                None => None,
-            };
+            self.apply(db, k, op.as_op());
         }
         Ok(())
     }
 
-    fn with(acked: &BTreeMap<Vec<u8>, Vec<u8>>, ops: &[(Vec<u8>, OwnedOp)]) -> BTreeMap<Vec<u8>, Vec<u8>> {
-        let mut m = acked.clone();
-        for (k, op) in ops {
-            match apply(m.get(k).cloned(), op.as_op()) {
-                Some(v) => m.insert(k.clone(), v),
-                None => m.remove(k),
-            };
+    /// Applies one op that is durable.
+    fn apply(&mut self, db: &Db, k: Vec<u8>, op: Op<'_>) {
+        let base = self.acked.remove(&k).map(|data| Val { data, expiry: self.ttl.remove(&k).unwrap_or(0) });
+        if matches!(op, Op::Expire(_)) && base.is_none() {
+            return;
         }
-        m
+        // The new value or tombstone hides an expired one from now on.
+        self.dead.remove(&k);
+        db.dropped.borrow_mut().remove(&k);
+        if let Some(v) = apply(base, op) {
+            if v.expiry != 0 {
+                self.ttl.insert(k.clone(), v.expiry);
+            }
+            self.acked.insert(k, v.data);
+        }
+    }
+
+    /// Moves the clock on to `now`: keys whose expiry it reaches read as absent.
+    pub fn advance(&mut self, db: &mut Db, now: u64) {
+        assert!(now >= db.now, "the clock never goes back");
+        db.now = now;
+        let gone: Vec<Vec<u8>> = self.ttl.iter().filter(|e| *e.1 <= now).map(|e| e.0.clone()).collect();
+        for k in gone {
+            let expiry = self.ttl.remove(&k).unwrap();
+            if let Some(data) = self.acked.remove(&k) {
+                self.dead.insert(k, Val { data, expiry });
+            }
+        }
+    }
+
+    /// Forgets every key (FLUSHALL).
+    pub fn clear(&mut self) {
+        self.acked.clear();
+        self.ttl.clear();
+        self.dead.clear();
+        self.pending.clear();
+    }
+
+    /// What is stored for every key ever written is its last value and expiry; for an expired one nothing if (and
+    /// only if) the rule let it go; for a deleted one nothing. So nothing live or refused is lost, and no older copy
+    /// comes back, not even an expired one.
+    pub fn check_raw(&self, db: &mut Db) {
+        if let Err(e) = self.raw_differs(db) {
+            panic!("{e}");
+        }
+    }
+
+    fn raw_differs(&self, db: &mut Db) -> Result<(), String> {
+        for k in &self.keys {
+            let got = db.raw(k);
+            let let_go = db.dropped.borrow().contains(k);
+            let live = self.acked.get(k).map(|v| (v, self.ttl.get(k).copied().unwrap_or(0)));
+            let (ok, what) = match (live, self.dead.get(k)) {
+                (Some((v, e)), _) => {
+                    (got.as_ref().is_some_and(|g| g.data == *v && g.expiry == e), "a live value or its expiry differs")
+                }
+                (None, Some(v)) => {
+                    (got.as_ref() == Some(v) || (got.is_none() && let_go), "an expired value was lost or replaced")
+                }
+                (None, None) => (got.is_none(), "an old copy came back"),
+            };
+            if !ok {
+                return Err(format!(
+                    "{:?} at {}: {what} (stored {:?}, let go: {let_go})",
+                    String::from_utf8_lossy(&k[..k.len().min(40)]),
+                    db.now,
+                    got.map(|v| (v.data.len(), v.expiry))
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// After a recovery: every key reads as acknowledged, or the write in flight landed up to the end of one of its
     /// batches (all of a batch's records or none). The model then takes what landed.
     pub fn verify(&mut self, db: &mut Db) {
-        let got: BTreeMap<Vec<u8>, Vec<u8>> =
-            self.keys.clone().into_iter().filter_map(|k| db.get(&k).map(|v| (k, v))).collect();
+        let got: BTreeMap<Vec<u8>, (Vec<u8>, u64)> = self
+            .keys
+            .clone()
+            .into_iter()
+            .filter_map(|k| db.raw(&k).filter(|v| !v.expired(db.now)).map(|v| (k, (v.data, v.expiry))))
+            .collect();
         let pending = std::mem::take(&mut self.pending);
         let mut ends = vec![0];
         ends.extend(self.sealed.iter().copied().filter(|&n| n <= pending.len()));
         for n in ends {
-            let want = Self::with(&self.acked, &pending[..n]);
-            if got == want {
-                self.acked = want;
+            let mut want = self.clone();
+            // The keys the rule let go stay noted until the state is known to be this one.
+            let noted = db.dropped.borrow().clone();
+            for (k, op) in &pending[..n] {
+                want.apply(db, k.clone(), op.as_op());
+            }
+            let same = got.len() == want.acked.len()
+                && want.acked.iter().all(|(k, v)| {
+                    got.get(k).is_some_and(|g| g.0 == *v && g.1 == want.ttl.get(k).copied().unwrap_or(0))
+                });
+            // Two prefixes may read alike and differ in what is stored (a delete of an expired key).
+            if same && want.raw_differs(db).is_ok() {
+                *self = want;
                 return;
             }
+            *db.dropped.borrow_mut() = noted;
         }
         let diff: Vec<String> = self
             .keys
             .iter()
-            .filter(|k| got.get(*k) != self.acked.get(*k))
+            .filter(|k| got.get(*k).map(|g| &g.0) != self.acked.get(*k))
             .map(|k| {
                 format!(
                     "{:?}: got {:?}, acked {:?}",
                     String::from_utf8_lossy(&k[..k.len().min(40)]),
-                    got.get(k).map(Vec::len),
+                    got.get(k).map(|g| g.0.len()),
                     self.acked.get(k).map(Vec::len)
                 )
             })
             .collect();
-        panic!("no batch prefix matches (pending {} ops, sealed at {:?}): {diff:?}", pending.len(), self.sealed);
+        panic!(
+            "no batch prefix matches (pending {} ops, sealed at {:?}): {diff:?}; {:?}",
+            pending.len(),
+            self.sealed,
+            self.raw_differs(db)
+        );
     }
 }
 

@@ -54,7 +54,7 @@ fn build_and_read() {
         let t = Instant::now();
         let mut b = Builder::new(Options::new(1, n, crc)).unwrap();
         for k in &keys {
-            b.add(&mut out, k, Lookup::Value(&value)).unwrap();
+            b.add(&mut out, k, Lookup::plain(&value)).unwrap();
         }
         let f = b.finish(&mut out, 1, n).unwrap();
         let s = t.elapsed().as_secs_f64();
@@ -137,7 +137,7 @@ fn build_and_read() {
         let t = Instant::now();
         let mut hits = 0;
         for k in &present {
-            hits += matches!(table.get(black_box(k)).unwrap(), Some(Lookup::Value(_))) as usize;
+            hits += matches!(table.get(black_box(k)).unwrap(), Some(Lookup::Value { .. })) as usize;
         }
         println!("  table get, present: {:.0} ns", ns(t, n as usize));
         assert_eq!(hits, n as usize);
@@ -172,7 +172,7 @@ fn space() {
         let mut out = Vec::new();
         let mut b = Builder::new(Options::new(1, n, crc)).unwrap();
         for i in 0..n {
-            b.add(&mut out, &key(i), Lookup::Value(&value)).unwrap();
+            b.add(&mut out, &key(i), Lookup::plain(&value)).unwrap();
         }
         let f = b.finish(&mut out, 1, n).unwrap();
         let raw = n as f64 * (16 + vlen) as f64;

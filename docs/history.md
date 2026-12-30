@@ -2155,3 +2155,29 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     so `remove_tables_now` flushes the device first. `lsm_a_replayed_flushall_removes_the_tables_at_boot` runs that path
     (nothing did before) but not the power loss itself, which QEMU cannot cut.
   - Follow-up: the crash loop of `e2e` runs no FLUSHALL.
+
+### 8.2a-i Expiry in tables
+
+- [x] **8.2a-i Expiry in tables** (host crates; the kernel passes `KeepAll` and no clock until 8.2b).
+  - Formats ([ADR 0013](decisions/0013-key-expiry-data-model.md)): table version 2 (an entry's tag carries a flag, 8
+    expiry bytes after the key), the number of expiring entries and their smallest and largest expiry in the footer and
+    the manifest's add-table edit, superblock version 3. Older images are refused.
+  - Drop rule (`crates/lsm/src/compact.rs`, `ExpiryRule`): the merge judges the newest version of a key only; an expired
+    one the caller lets go becomes a tombstone, then the tombstone rule applies. An output split forgets the decision
+    and judges again.
+  - Speed without expiries (host benches, old and new alternating, old as control): the first version cost 5 % in
+    merges and 25 % in a cached hit: `decode_entry` was no longer inlined, and the merge built whole values to compare
+    keys. After the fixes a cached hit is 65 ns (old 72) and mixed keys 77 (85), a merge 112 ms (113), a flush 1-3 %
+    slower (values of 63 to 126 bytes need a two-byte tag).
+  - In the kernel (`bench --wal on`, old and new alternating, two rounds): every case within the runs' scatter. GET P16
+    with 12 clients over 500k keys, the case that reads tables: old 165 and 178, new 160 and 160 thousand/s; two rounds
+    cannot tell that from noise.
+  - Tests: `crates/lsm/tests/expiry.rs` and `expiry_merge.rs` (random merges under a moving clock and a rule that
+    changes its answer, both cleanup modes, resume, splits), crash sweeps, the format's literal bytes. The old golden
+    test checked a CRC that did not change with the format; it now compares bytes and a hash.
+  - Not caught by any test: size bounds in `emit` and split flushes that forget the 8 bytes (hidden by the varint
+    allowance; `entry_pages` itself is pinned).
+  - Follow-ups for 8.2b: `cleanup_worth` counts entries that expire after a shadow-mode cleanup ran against them as new
+    (a wasted pass per table, more after a compaction lowers `cleaned`): key the baseline on table ids. A compactor
+    stuck on a full core waits for a change event, but expiry makes a cleanup worthwhile by time alone: it needs a
+    timer.

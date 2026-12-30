@@ -185,3 +185,5 @@ these issues are fixed before review instead of after it. Add an item when a rev
   that never ends (tested with the longest one).
 - A commit that makes older log or table data unnecessary waits until the record that justifies it is durable on the
   device, while running and in recovery (reading a record back does not prove that).
+- A condition that becomes true by time alone needs a timer as its waker, not only change events; and a baseline
+  subtracted from a counter ("already handled") is wrong once the counter also moves with time: key it on identity.

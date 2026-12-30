@@ -79,7 +79,8 @@ impl OwnedIndex {
 pub enum OpenError {
     /// A part failed to decode (CRC, structure).
     Table(sstable::Error),
-    /// The footer on disk is not the table the manifest names (id, size, counts, LSNs or footer CRC differ).
+    /// The footer on disk is not the table the manifest names (id, size, counts, LSNs, expiry range or footer CRC
+    /// differ).
     Mismatch,
     OutOfMemory,
 }
@@ -105,6 +106,7 @@ impl OpenTable {
             || f.tombstones != meta.tombstones
             || f.min_lsn != meta.min_lsn
             || f.max_lsn != meta.max_lsn
+            || (f.expiring, f.min_expiry, f.max_expiry) != (meta.expiring, meta.min_expiry, meta.max_expiry)
             || stored != Some(meta.footer_crc)
         {
             return Err(OpenError::Mismatch);
@@ -314,8 +316,9 @@ pub enum GetStep {
 /// A key's state in the tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Found<'b> {
-    /// The value, a slice of the bytes fed.
-    Value(&'b [u8]),
+    /// The value, a slice of the bytes fed, and its expiry (0: none), which the caller judges: an expired value reads
+    /// as absent (ADR 0013).
+    Value { data: &'b [u8], expiry: u64 },
     /// A tombstone: the key was deleted (older tables are not looked at).
     Deleted,
 }
@@ -387,7 +390,7 @@ pub struct Get<'k> {
 
 /// A lookup in a decoded block, as offsets (so a cached block's borrow ends before the cache is used again).
 enum Hit {
-    Value(core::ops::Range<usize>),
+    Value { data: core::ops::Range<usize>, expiry: u64 },
     Deleted,
     Miss,
 }
@@ -396,9 +399,9 @@ fn lookup(block: &[u8], key: &[u8], id: u64) -> Result<Hit, GetError> {
     let b = Block::parse(block).map_err(|err| GetError::Corrupt { table: id, err })?;
     Ok(match b.get(key).map_err(|err| GetError::Corrupt { table: id, err })? {
         // The value is a slice of `block`: its offset is the distance between the two starts.
-        Some(Lookup::Value(v)) => {
-            let at = v.as_ptr() as usize - block.as_ptr() as usize;
-            Hit::Value(at..at + v.len())
+        Some(Lookup::Value { data, expiry }) => {
+            let at = data.as_ptr() as usize - block.as_ptr() as usize;
+            Hit::Value { data: at..at + data.len(), expiry }
         }
         Some(Lookup::Deleted) => Hit::Deleted,
         None => Hit::Miss,
@@ -514,7 +517,9 @@ impl<'k> Get<'k> {
             };
             self.stats.cached += 1;
             match lookup(bytes, self.key, id)? {
-                Hit::Value(r) => return Ok(CachedStep::Found(Found::Value(&bytes[r]))),
+                Hit::Value { data, expiry } => {
+                    return Ok(CachedStep::Found(Found::Value { data: &bytes[data], expiry }));
+                }
                 Hit::Deleted => return Ok(CachedStep::Found(Found::Deleted)),
                 Hit::Miss => {}
             }
@@ -549,7 +554,7 @@ impl<'k> Get<'k> {
             c.insert(id, handle.page, block);
         }
         match b.get(self.key).map_err(|err| GetError::Corrupt { table: id, err })? {
-            Some(Lookup::Value(v)) => Ok(Some(Found::Value(v))),
+            Some(Lookup::Value { data, expiry }) => Ok(Some(Found::Value { data, expiry })),
             Some(Lookup::Deleted) => Ok(Some(Found::Deleted)),
             None => Ok(None),
         }
@@ -571,7 +576,7 @@ mod tests {
         let mut b = Builder::new(Options::new(id, keys.len() as u64, crc)).unwrap();
         let mut out: Vec<u8> = Vec::new();
         for k in keys {
-            b.add(&mut out, k, Lookup::Value(b"v")).unwrap();
+            b.add(&mut out, k, Lookup::plain(b"v")).unwrap();
         }
         let f = b.finish(&mut out, 1, 1).unwrap();
         let part = |h: BlockHandle| &out[h.page as usize * PAGE..(h.page + h.pages) as usize * PAGE];
@@ -589,6 +594,9 @@ mod tests {
             tombstones: 0,
             min_lsn: 1,
             max_lsn: 1,
+            expiring: 0,
+            min_expiry: 0,
+            max_expiry: 0,
             footer_crc: u32::from_le_bytes(foot[PAGE - 4..].try_into().unwrap()),
             smallest: smallest.as_bound(),
             largest: largest.as_bound(),

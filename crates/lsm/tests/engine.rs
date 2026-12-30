@@ -12,7 +12,15 @@ use wal::Position;
 
 fn plan(entries: u64, lsn: u64) -> FlushPlan {
     let checkpoint = Checkpoint { position: Position { seq: 0, next_lsn: lsn + 1, chain: 0 }, lsn };
-    FlushPlan { entries, key_bytes: entries * 8, value_bytes: entries * 8, min_lsn: 1, max_lsn: lsn, checkpoint }
+    FlushPlan {
+        entries,
+        key_bytes: entries * 8,
+        value_bytes: entries * 8,
+        expiring: 0,
+        min_lsn: 1,
+        max_lsn: lsn,
+        checkpoint,
+    }
 }
 
 /// Drives a flush's I/O to the end on `disk`.
@@ -56,14 +64,14 @@ fn flush_refusals_change_nothing() {
     let mut f = e.begin_flush(plan(3, 5)).unwrap();
     assert_eq!(e.begin_flush(plan(1, 5)).err(), Some(FlushError::Busy));
     assert!(e.begin_remove(&[1]).is_err());
-    f.add(b"b", Lookup::Value(b"1")).unwrap();
-    assert_eq!(f.add(b"a", Lookup::Value(b"0")), Err(FlushError::OutOfOrder));
+    f.add(b"b", Lookup::plain(b"1")).unwrap();
+    assert_eq!(f.add(b"a", Lookup::plain(b"0")), Err(FlushError::OutOfOrder));
     assert_eq!(f.add(b"b", Lookup::Deleted), Err(FlushError::OutOfOrder));
     f.add(b"c", Lookup::Deleted).unwrap();
     // A large value fills a block: its predecessor's block is staged and must go out before the next add.
-    f.add(b"d", Lookup::Value(&[7; 6000])).unwrap();
+    f.add(b"d", Lookup::plain(&[7; 6000])).unwrap();
     assert!(f.io(&e).is_some());
-    assert_eq!(f.add(b"e", Lookup::Value(b"x")), Err(FlushError::Pending));
+    assert_eq!(f.add(b"e", Lookup::plain(b"x")), Err(FlushError::Pending));
     assert_eq!(f.finish(&mut e), Err(FlushError::Pending));
     drain(&mut f, &mut e, &mut disk);
     let d = finish(&mut f, &mut e, &mut disk);
@@ -86,7 +94,7 @@ fn abandoned_flushes_free_their_extent_until_the_commit_is_staged() {
         let mut f = e.begin_flush(plan(50, 60)).unwrap();
         assert!(e.extents().free_pages() < total);
         for i in 0..50u32 {
-            f.add(format!("k{i:04}").as_bytes(), Lookup::Value(&[1; 100])).unwrap();
+            f.add(format!("k{i:04}").as_bytes(), Lookup::plain(&[1; 100])).unwrap();
             drain(&mut f, &mut e, &mut disk);
         }
         if stop >= 1 {
@@ -104,7 +112,7 @@ fn abandoned_flushes_free_their_extent_until_the_commit_is_staged() {
     }
     // Abandoned with its commit staged: poisoned, the extent stays in use (the commit may be on disk).
     let mut f = e.begin_flush(plan(1, 60)).unwrap();
-    f.add(b"k", Lookup::Value(b"v")).unwrap();
+    f.add(b"k", Lookup::plain(b"v")).unwrap();
     f.finish(&mut e).unwrap();
     loop {
         match f.io(&e).unwrap() {
@@ -140,7 +148,7 @@ fn no_space_is_an_error_only_when_no_run_holds_the_table() {
     let mut f = e.begin_flush(p).unwrap();
     assert_eq!(f.extent().pages, 40);
     for i in 0..200u32 {
-        f.add(format!("k{i:05}").as_bytes(), Lookup::Value(&[3; 300])).unwrap();
+        f.add(format!("k{i:05}").as_bytes(), Lookup::plain(&[3; 300])).unwrap();
         drain(&mut f, &mut e, &mut disk);
     }
     finish(&mut f, &mut e, &mut disk);
@@ -161,10 +169,10 @@ fn no_space_is_an_error_only_when_no_run_holds_the_table() {
     let mut restarts = 0;
     'outer: loop {
         for i in 0..10_000u32 {
-            match f.add(format!("z{i:05}").as_bytes(), Lookup::Value(&[3; 300])) {
+            match f.add(format!("z{i:05}").as_bytes(), Lookup::plain(&[3; 300])) {
                 Ok(()) => drain(&mut f, &mut e, &mut disk),
                 Err(FlushError::Outgrown) => {
-                    assert_eq!(f.add(b"zz", Lookup::Value(b"v")), Err(FlushError::State), "only restart or abandon");
+                    assert_eq!(f.add(b"zz", Lookup::plain(b"v")), Err(FlushError::State), "only restart or abandon");
                     match f.restart(&mut e) {
                         Ok(()) => {
                             restarts += 1;
@@ -192,10 +200,10 @@ fn a_table_that_outgrows_its_extent_restarts_in_a_larger_one() {
     let mut db = Db::format(cfg);
     // The log's own durable position: the database releases the log up to the checkpoint.
     let checkpoint = lsm::Checkpoint { position: db.wal.durable_position(), lsn: db.wal.durable_lsn() };
-    let p = FlushPlan { entries: 1, key_bytes: 1, value_bytes: 1, min_lsn: 0, max_lsn: 0, checkpoint };
+    let p = FlushPlan { entries: 1, key_bytes: 1, value_bytes: 1, expiring: 0, min_lsn: 0, max_lsn: 0, checkpoint };
     let keys: Vec<Vec<u8>> = (0..400u32).map(|i| format!("r{i:05}").into_bytes()).collect();
-    let vals: Vec<Option<Vec<u8>>> = (0..400usize).map(|i| Some(value(i as u64, 1, 300))).collect();
-    let entries: Vec<(&Vec<u8>, &Option<Vec<u8>>)> = keys.iter().zip(vals.iter()).collect();
+    let vals: Vec<Option<Val>> = (0..400u64).map(|i| Some(Val { data: value(i, 1, 300), expiry: 0 })).collect();
+    let entries: Vec<(&Vec<u8>, &Option<Val>)> = keys.iter().zip(vals.iter()).collect();
     let (_, max) = p.page_bounds(10);
     let done = db.flush_entries(p, &entries).unwrap();
     assert!(db.counts.restarts >= 1, "the flush never restarted");
@@ -207,7 +215,7 @@ fn a_table_that_outgrows_its_extent_restarts_in_a_larger_one() {
     let mut db = Db::recover(cfg, db.disk.crash(CrashMode::LoseAll)).unwrap();
     db.check_extents();
     for (k, v) in &entries {
-        assert_eq!(db.get(k).as_ref(), v.as_ref());
+        assert_eq!(db.raw(k).as_ref(), v.as_ref());
     }
 }
 
@@ -392,7 +400,7 @@ fn the_log_wraps_many_times_through_checkpoints() {
 
 /// Builds a table of `entries` (keys ascending) in a fresh engine, the writes discarded; returns its pages and the
 /// plan's bounds.
-fn table_pages(entries: &[(Vec<u8>, Option<Vec<u8>>)]) -> (u64, (u64, u64)) {
+fn table_pages(entries: &[(Vec<u8>, Option<Val>)]) -> (u64, (u64, u64)) {
     let cfg = config(layout(8, 64, 4096));
     let mut e = Engine::format(cfg).unwrap();
     let lsn = 10;
@@ -400,7 +408,8 @@ fn table_pages(entries: &[(Vec<u8>, Option<Vec<u8>>)]) -> (u64, (u64, u64)) {
     let plan = FlushPlan {
         entries: entries.len() as u64,
         key_bytes: entries.iter().map(|x| x.0.len() as u64).sum(),
-        value_bytes: entries.iter().map(|x| x.1.as_ref().map_or(0, |v| v.len() as u64)).sum(),
+        value_bytes: entries.iter().map(|x| x.1.as_ref().map_or(0, |v| v.data.len() as u64)).sum(),
+        expiring: entries.iter().filter(|x| x.1.as_ref().is_some_and(|v| v.expiry != 0)).count() as u64,
         min_lsn: 1,
         max_lsn: lsn,
         checkpoint,
@@ -409,7 +418,7 @@ fn table_pages(entries: &[(Vec<u8>, Option<Vec<u8>>)]) -> (u64, (u64, u64)) {
     let mut f = e.begin_flush(plan).unwrap();
     assert_eq!(f.extent().pages, bounds.1, "the extent asked for is the upper bound");
     for (k, v) in entries {
-        let r = f.add(k, v.as_deref().map_or(Lookup::Deleted, Lookup::Value));
+        let r = f.add(k, lookup(v));
         assert_eq!(r, Ok(()), "the table outgrew its upper bound {bounds:?}");
         while f.io(&e).is_some() {
             f.io_done(&mut e).unwrap();
@@ -438,19 +447,24 @@ mod bounds {
     use super::*;
     use proptest::prelude::*;
 
-    /// Entry shapes around the builder's edges: values just over half a page (one per page), of a page plus a
-    /// byte (two pages each), 1-byte keys, many tiny entries and tombstones, and a mix.
-    fn entries() -> impl Strategy<Value = Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+    /// Entry shapes around the builder's edges: with and without expiries: values just over half a page (one per page),
+    /// of a page plus a byte (two pages each), 1-byte keys, many tiny entries and tombstones, and a mix.
+    fn entries() -> impl Strategy<Value = Vec<(Vec<u8>, Option<Val>)>> {
         let vals = |n: std::ops::Range<usize>, len: std::ops::RangeInclusive<usize>, klen: usize, dels: bool| {
-            prop::collection::vec((len, any::<bool>()), n).prop_map(move |v| {
+            // All without an expiry, all with one, or mixed.
+            let expiry = prop::sample::select(vec![(0u64, 0u64), (1, u64::MAX), (0, u64::MAX)]);
+            (prop::collection::vec((len, any::<bool>(), any::<bool>()), n), expiry).prop_map(move |(v, (even, odd))| {
                 v.into_iter()
                     .enumerate()
-                    .map(|(i, (l, del))| (sized_key(i, klen), (!(dels && del)).then(|| vec![0xA5; l])))
+                    .map(|(i, (l, del, e))| {
+                        let v = Val { data: vec![0xA5; l], expiry: if e { odd } else { even } };
+                        (sized_key(i, klen), (!(dels && del)).then_some(v))
+                    })
                     .collect()
             })
         };
         prop_oneof![
-            vals(1..200, 2049..=2100, 16, false),
+            vals(1..200, 2020..=2100, 16, false),
             vals(1..120, 4097..=4097, 16, false),
             vals(1..256, 0..=64, 1, true),
             vals(1..6000, 0..=2, 4, true),

@@ -22,7 +22,8 @@ reads, recovery from manifest + WAL; 7.3b-ii) and the compaction and block cache
 (`bench --wal on`, 7.4b-ii), the durable path diagnosis (7.5a) and the shared log flush (`crates/flushgroup`, ADR 0011;
 7.5b) are done: M7 is complete; in M8, holds across cores for multi-key writes (`kernel/src/kv/jobs.rs`, ADR 0012;
 8.1a), MSET, MSETNX (8.1b), MGET (8.1c), fair table reads (8.1d), resumable request parsing (8.1e) and FLUSHALL's
-durability fix (8.1f) are done; next: roadmap 8.2a (expiry formats and rules, ADR 0013).
+durability fix (8.1f) and expiry in tables (`crates/sstable`, `crates/lsm`, ADR 0013; 8.2a-i) are done; next: roadmap
+8.2a-ii (expiry in the store).
 Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work

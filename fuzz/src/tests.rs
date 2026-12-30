@@ -15,9 +15,10 @@ fn page_images_round_trip() {
 
 #[test]
 fn entries_round_trip() {
-    let e: [(&[u8], Option<&[u8]>); 3] = [(b"a", Some(b"1")), (b"b", None), (b"c", Some(b""))];
+    let e: [(&[u8], ValRef<'_>); 4] =
+        [(b"a", Some((b"1", None))), (b"b", None), (b"c", Some((b"", Some(u64::MAX)))), (b"d", Some((b"2", Some(1))))];
     let got = split_entries(&mut Reader::new(&join_entries(&e)), 100);
-    let want: Entries = e.iter().map(|(k, v)| (k.to_vec(), v.map(<[u8]>::to_vec))).collect();
+    let want: Entries = e.iter().map(|(k, v)| (k.to_vec(), v.map(|(v, e)| (v.to_vec(), e)))).collect();
     assert_eq!(got, want);
 }
 
@@ -28,11 +29,11 @@ fn seed_table() -> Vec<u8> {
     let mut b = Builder::new(Options { restart_interval: 2, ..Options::new(7, 8, Crc32c::SOFTWARE) }).unwrap();
     let big = vec![b'v'; 5000];
     let entries: [(&[u8], Lookup<'_>); 5] = [
-        (b"apple", Lookup::Value(b"red")),
+        (b"apple", Lookup::Value { data: b"red", expiry: 1_800_000_000_000 }),
         (b"apricot", Lookup::Deleted),
-        (b"banana", Lookup::Value(b"")),
-        (b"bandana", Lookup::Value(&big)),
-        (b"cherry", Lookup::Value(b"dark")),
+        (b"banana", Lookup::plain(b"")),
+        (b"bandana", Lookup::Value { data: &big, expiry: 1 }),
+        (b"cherry", Lookup::plain(b"dark")),
     ];
     for (k, v) in entries {
         b.add(&mut out, k, v).unwrap();
@@ -74,10 +75,13 @@ fn seed_manifest() -> Vec<Vec<u8>> {
         id: 1,
         level: 0,
         extent: Extent { page: 0, pages: 4 },
-        entries: 2,
+        entries: 3,
         tombstones: 1,
         min_lsn: 1,
         max_lsn: 2,
+        expiring: 2,
+        min_expiry: 5,
+        max_expiry: 1_800_000_000_000,
         footer_crc: 0x1234_5678,
         smallest: Bound::of(b"apple"),
         largest: Bound::of(b"pear"),
@@ -173,7 +177,12 @@ fn seeds() -> Vec<(&'static str, Vec<Vec<u8>>)> {
     let wal = seed_wal(region);
     // wal_recover: 512-byte sectors, `region` slots, batch 2, every fix-up, then the region.
     let recover_header = [0u8, region as u8 - 1, 1, 0x0F];
-    let entries = join_entries(&[(b"a", Some(b"1")), (b"ab", None), (b"b", Some(b"xyz")), (b"c", Some(b""))]);
+    let entries = join_entries(&[
+        (b"a", Some((b"1", None))),
+        (b"ab", None),
+        (b"b", Some((b"xyz", Some(1_800_000_000_000)))),
+        (b"c", Some((b"", Some(1)))),
+    ]);
     let mut big = entries.clone();
     big.extend_from_slice(&[0, 1, b'd', 255, 0x20, 0x10]);
 

@@ -5,20 +5,20 @@
 //! # Steps
 //!
 //! The inputs form *runs*, newest first: each L0 table on its own (L0 tables overlap), then the level-`n` table, then
-//! the output level's overlapping tables as one run (they do not overlap: read one after the other). Each run reads
-//! up to [`LevelConfig::read_pages`](crate::LevelConfig) pages of whole blocks at once ([`CompactStep::Read`], fed
-//! back with [`Compaction::feed`]; CRCs checked), and its entries are copied into the run's buffer. The merge takes
-//! the smallest key; for a key in several runs the newest wins and the others are dropped (shadowed); a tombstone is
+//! the output level's overlapping tables as one run (they do not overlap: read one after the other). Each run reads up
+//! to [`LevelConfig::read_pages`](crate::LevelConfig) pages of whole blocks at once ([`CompactStep::Read`], fed back
+//! with [`Compaction::feed`]; CRCs checked), and its entries are copied into the run's buffer. The merge takes the
+//! smallest key; for a key in several runs the newest wins and the others are dropped (shadowed); a tombstone is
 //! dropped too when no level below the output level may hold the key (its bounds, conservatively), so it shadows
-//! nothing any more. Entries go to an [`sstable::Builder`] per output table, each in its own extent; an output ends
-//! at the target table size, at the key count its bloom filter is sized for, where it would overlap more than
-//! `ratio` target tables' pages of the level below the output level (the grandparents), or earlier when its extent
-//! may not hold the next entry (an extent is sized for the target, or for the one entry that starts it if larger: a
-//! table never outgrows it). Pages go out as blocks fill
-//! ([`CompactStep::Io`]: [`Compaction::io`] and [`Compaction::io_done`]), then a device flush, then one manifest
-//! commit: the next table id, every output added, every input removed (a snapshot into the other half when it does
-//! not fit; [`CommitError::Full`] if even that does not), then a device flush. Once durable the outputs replace the
-//! inputs in the [`Version`]; an input's extent is reused once no read holds it ([`Engine::reclaim`]), and its
+//! nothing any more. A value whose expiry has passed may count as a tombstone here ("Expiry" below). Entries go to an
+//! [`sstable::Builder`] per output table, each in its own extent; an output ends at the target table size, at the key
+//! count its bloom filter is sized for, where it would overlap more than `ratio` target tables' pages of the level
+//! below the output level (the grandparents), or earlier when its extent may not hold the next entry (an extent is
+//! sized for the target, or for the one entry that starts it if larger: a table never outgrows it). Pages go out as
+//! blocks fill ([`CompactStep::Io`]: [`Compaction::io`] and [`Compaction::io_done`]), then a device flush, then one
+//! manifest commit: the next table id, every output added, every input removed (a snapshot into the other half when it
+//! does not fit; [`CommitError::Full`] if even that does not), then a device flush. Once durable the outputs replace
+//! the inputs in the [`Version`]; an input's extent is reused once no read holds it ([`Engine::reclaim`]), and its
 //! cached blocks are dropped.
 //!
 //! A compaction runs alongside a flush (only one of each): the merge needs no lock on the engine, and the two
@@ -26,17 +26,33 @@
 //! compaction's is staged gets `CommitError::Busy`, which it retries). A crash at any step before the commit is
 //! durable leaves the outputs unnamed by the manifest: recovery frees their extents, the inputs stay.
 //!
+//! # Expiry
+//!
+//! An expired value reads as absent but still hides older copies, so a merge may turn it into a tombstone (ADR 0013).
+//! Only the caller knows when: it passes an [`ExpiryRule`] to every [`Compaction::step`], its clock and, per key,
+//! whether the entry may go now (log records not yet in a table may build on it).
+//!
+//! - The rule is asked about the *winning* copy of a key only, once the older ones are skipped, and only when its
+//!   expiry is at or before the clock ([`sstable::Lookup::is_expired`]). An older copy is dropped because it is
+//!   shadowed, never because of its expiry, and never comes back because the newer one expired: the winner becomes a
+//!   tombstone, kept like any other while a deeper level may hold the key.
+//! - The decision holds for the one step that writes or drops the entry. When the current output must be finished
+//!   first, nothing of the entry was written, the decision is forgotten, and the step that takes the entry up again
+//!   judges it again, with the clock and the rule of that moment (either answer is right then; the sizes are computed
+//!   from the same answer that is written).
+//! - A step reads the clock once.
+//!
 //! # Cleanup
 //!
-//! A compaction writes its outputs before its inputs go, so it needs free pages about the size of what it reads.
-//! When the bottom level holds most of the area and newer tables above it delete keys spread over all of it, the
-//! only pick that frees space (all of L0 and every bottom table it overlaps) needs about the whole area free: no pick
-//! fits, yet most of the data is dead. A *cleanup* ([`Engine::begin_cleanup`]) frees that space one bottom table at a
-//! time. The caller starts one only as the fallback, when no compaction of a pick fits (refused
-//! [`CompactError::NoSpace`] at its begin or mid-way) or none can drop what the deletes free, and only when it is
-//! worth it ([`Engine::cleanup_worth`]: the tables above hold tombstones for at least one in [`CLEANUP_DELETES`] of
-//! the bottom level's entries; without deletes a cleanup only rewrites). It does not apply when no level below L0
-//! holds tables or no table lies above the deepest one that does (the *bottom* level here).
+//! A compaction writes its outputs before its inputs go, so it needs free pages about the size of what it reads. When
+//! the bottom level holds most of the area and newer tables above it delete keys spread over all of it, the only pick
+//! that frees space (all of L0 and every bottom table it overlaps) needs about the whole area free: no pick fits, yet
+//! most of the data is dead. A *cleanup* ([`Engine::begin_cleanup`]) frees that space one bottom table at a time. The
+//! caller starts one only as the fallback, when no compaction of a pick fits (refused [`CompactError::NoSpace`] at its
+//! begin or mid-way) or none can drop what the deletes free, and only when it is worth it ([`Engine::cleanup_worth`]:
+//! the tables above hold tombstones, or tables of expired entries, for at least one in [`CLEANUP_DELETES`] of the
+//! bottom level's entries; without deletes a cleanup only rewrites). It does not apply when no level below L0 holds
+//! tables or no table lies above the deepest one that does (the *bottom* level here).
 //!
 //! - **Snapshot** (in memory only): the set `S` of every table above the bottom level, and a partition of the key
 //!   space by the bottom tables `T_0..T_n` in key order: `T_i` owns the keys above `T_{i-1}`'s largest key up to its
@@ -48,26 +64,29 @@
 //!   for the range (split as usual); one commit replaces `T_i` with them ([`CompactStep::Committed`]); `S` stays.
 //!   `T_i`'s extent comes back once no read holds it, for the next step. A range no table of `S` may hold a key of
 //!   (by its bounds) is skipped: nothing to drop there. Two modes, chosen at the begin:
-//!   - *merge*: the outputs take the newest version of every key of the range, `S`'s included, and drop
-//!     tombstones (nothing lies below the bottom level); once every range is done, a final commit removes all of
-//!     `S`, writing nothing. It may add up to `S`'s live entries before that drop, so it is taken only when the free
-//!     pages (less the caller's `keep`) hold [`room_for`](crate::LevelConfig::room_for)`(pages(S) + largest T_i)`.
-//!   - *shadow*: the outputs keep only `T_i`'s entries whose key no table of `S` holds (newer values and tombstones
-//!     shadow alike); `S` stays for good (later compactions move it down as usual). A step never writes more than
-//!     `T_i`, so it frees what the deletes free and needs room for that much only.
+//!   - *merge*: the outputs take the newest version of every key of the range, `S`'s included, and drop tombstones and
+//!     expired values the rule lets go (nothing lies below the bottom level); once every range is done, a final commit
+//!     removes all of `S`, writing nothing. It may add up to `S`'s live entries before that drop, so it is taken only
+//!     when the free pages (less the caller's `keep`) hold [`room_for`](crate::LevelConfig::room_for)`(pages(S) +
+//!     largest T_i)`.
+//!   - *shadow*: the outputs keep only `T_i`'s entries whose key no table of `S` holds (newer values, expired or not,
+//!     and tombstones shadow alike), less the expired ones the rule lets go; `S` stays for good (later compactions move
+//!     it down as usual). A step never writes more than `T_i`, so it frees what the deletes free and needs room for
+//!     that much only.
 //! - **Resume**: one abandoned partway (out of room) leaves its done ranges committed; the caller may start the next
 //!   one over the same `S` after the last done range ([`Compaction::cleanup_resume`], `after`), which skips them and
 //!   takes the shadow mode (a done shadow range lacks `S`'s keys, which a merge mode's final drop would lose).
 //!
 //! Why it is right:
 //! - Between steps a read sees `S` above the bottom level unchanged; in range `i` the outputs hold, for a key `S`
-//!   holds, its version in `S` (merge) or nothing (shadow), and for the others what `T_i` held: `S` answers first,
-//!   so answers do not change. After the merge mode's final drop the outputs answer alone, with the same versions.
-//! - A crash or restart leaves some ranges rewritten and `S` in place; nothing of a cleanup is persisted, so the
-//!   next one starts over from a new snapshot, and redoing a range gives the same result (merging `S` into an output
-//!   that already holds its versions, or dropping keys already gone: idempotent). A compaction of a pick that later
-//!   merges a table of `S` with such an output is right too: `S` is newer, and its versions equal the output's or
-//!   the output lacks the key.
+//!   holds, its version in `S` (merge) or nothing (shadow), and for the others what `T_i` held: `S` answers first, so
+//!   answers do not change (a dropped expired value read as absent already). After the merge mode's final drop the
+//!   outputs answer alone, with the same versions (or none for one that expired: its older copies went with it).
+//! - A crash or restart leaves some ranges rewritten and `S` in place; nothing of a cleanup is persisted, so the next
+//!   one starts over from a new snapshot, and redoing a range gives the same result (merging `S` into an output that
+//!   already holds its versions, or dropping keys already gone: idempotent, but for values that expired since). A
+//!   compaction of a pick that later merges a table of `S` with such an output is right too: `S` is newer, and its
+//!   versions equal the output's or the output lacks the key.
 //! - Flushes during a cleanup add L0 tables that are not in `S`: they stay above everything it writes or drops.
 //!   Only one compaction runs at a time: the engine stays `compacting` from the begin to the end (or an abandon). A
 //!   FLUSHALL that removes a table of `S` or the next bottom table makes the cleanup stale: the next step or commit
@@ -83,11 +102,11 @@
 
 use alloc::{rc::Rc, vec::Vec};
 
-use sstable::{Block, BuildError, Builder, Footer, Lookup, Options, PAGE};
+use sstable::{Block, BuildError, Builder, EXPIRY_BYTES, Footer, Lookup, Options, PAGE};
 
 use crate::{
     Edit, Engine, Extent, Io, OwnedBound,
-    flush::{FlushError, SinkError, Staging, open_staged, set_bound},
+    flush::{FlushError, SinkError, Staging, entry_pages, filter_pages, index_pages, open_staged, set_bound},
     levels::{LevelSizes, MAX_LEVEL, overlaps},
     manifest::CommitError,
     table::{OpenError, OpenTable, Version},
@@ -150,6 +169,33 @@ pub enum CompactStep {
     Done(CompactDone),
 }
 
+/// When a compaction may turn an expired value into a tombstone (ADR 0013; module docs, "Expiry").
+pub trait ExpiryRule {
+    /// The time, in milliseconds since the Unix epoch: the clock the owning core's commands judge by, which never
+    /// goes back while running. Read once per step.
+    fn now(&self) -> u64;
+
+    /// Whether the value of `key`, expired by [`now`](Self::now), may go now: no memtable has an entry for the key
+    /// (a log record not yet in a table may be relative to this value; one logged but not yet applied counts too), and
+    /// no FLUSHALL waits for its table removal to be durable. Asked only about expired values, while
+    /// [`Compaction::step`] borrows the engine: it must not reach for the engine again.
+    fn may_drop(&self, key: &[u8]) -> bool;
+}
+
+/// Nothing expires: every value stays.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeepAll;
+
+impl ExpiryRule for KeepAll {
+    fn now(&self) -> u64 {
+        0
+    }
+
+    fn may_drop(&self, _: &[u8]) -> bool {
+        false
+    }
+}
+
 /// Counters of one compaction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompactStats {
@@ -159,8 +205,10 @@ pub struct CompactStats {
     pub entries_written: u64,
     /// Older copies of a key a newer run has.
     pub shadowed: u64,
-    /// Tombstones dropped: nothing below the output level may hold their key.
+    /// Tombstones dropped: nothing below the output level may hold their key. Those made of expired values included.
     pub tombstones_dropped: u64,
+    /// Expired values turned into tombstones (written as such, or dropped).
+    pub expired: u64,
     pub pages_written: u64,
 }
 
@@ -232,13 +280,22 @@ impl Cleanup {
     }
 }
 
-/// One entry of a run's buffer: the key is `arena[start..key_end]` (start: the previous entry's `end`), the value
-/// `arena[key_end..end]`.
+/// What a run's buffer holds after an entry's key.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Tombstone,
+    Value,
+    /// The expiry (8 bytes, little-endian), then the value.
+    Expiring,
+}
+
+/// One entry of a run's buffer: the key is `arena[start..key_end]` (start: the previous entry's `end`), what `kind`
+/// says `arena[key_end..end]`.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     key_end: u32,
     end: u32,
-    tombstone: bool,
+    kind: Kind,
 }
 
 /// Inputs read one after the other, keys ascending (one L0 table, or tables of a level `>= 1` in key order).
@@ -264,17 +321,28 @@ impl Run {
         self.pos >= self.entries.len() && self.t < self.tables.len()
     }
 
+    fn key_of(&self, i: usize, e: &Entry) -> &[u8] {
+        let start = if i == 0 { 0 } else { self.entries[i - 1].end as usize };
+        &self.arena[start..e.key_end as usize]
+    }
+
     fn entry(&self, i: usize) -> Option<(&[u8], Lookup<'_>)> {
         let e = self.entries.get(i)?;
-        let start = if i == 0 { 0 } else { self.entries[i - 1].end as usize };
-        let key = &self.arena[start..e.key_end as usize];
-        let value =
-            if e.tombstone { Lookup::Deleted } else { Lookup::Value(&self.arena[e.key_end as usize..e.end as usize]) };
+        let key = self.key_of(i, e);
+        let body = &self.arena[e.key_end as usize..e.end as usize];
+        let value = match e.kind {
+            Kind::Tombstone => Lookup::Deleted,
+            Kind::Value => Lookup::plain(body),
+            Kind::Expiring => {
+                let (expiry, data) = body.split_first_chunk::<EXPIRY_BYTES>()?;
+                Lookup::Value { data, expiry: u64::from_le_bytes(*expiry) }
+            }
+        };
         Some((key, value))
     }
 
     fn key(&self) -> Option<&[u8]> {
-        self.entry(self.pos).map(|e| e.0)
+        self.entries.get(self.pos).map(|e| self.key_of(self.pos, e))
     }
 
     /// The next read: whole blocks of the current table from `block`, up to `read_pages` (at least one block).
@@ -314,18 +382,25 @@ impl Run {
             let mut it = b.iter();
             it.seek_to_first().map_err(corrupt)?;
             while let Some(val) = it.value() {
-                let (vb, tombstone) = match val {
-                    Lookup::Value(x) => (x, false),
-                    Lookup::Deleted => (&[][..], true),
-                };
-                let need = it.key().len() + vb.len();
+                let need = it.key().len() + val.stored_len();
                 self.arena.try_reserve(need).map_err(|_| CompactError::OutOfMemory)?;
                 self.entries.try_reserve(1).map_err(|_| CompactError::OutOfMemory)?;
                 self.arena.extend_from_slice(it.key());
                 let key_end = u32::try_from(self.arena.len()).map_err(|_| CompactError::OutOfMemory)?;
-                self.arena.extend_from_slice(vb);
+                let kind = match val {
+                    Lookup::Deleted => Kind::Tombstone,
+                    Lookup::Value { data, expiry: 0 } => {
+                        self.arena.extend_from_slice(data);
+                        Kind::Value
+                    }
+                    Lookup::Value { data, expiry } => {
+                        self.arena.extend_from_slice(&expiry.to_le_bytes());
+                        self.arena.extend_from_slice(data);
+                        Kind::Expiring
+                    }
+                };
                 let end = u32::try_from(self.arena.len()).map_err(|_| CompactError::OutOfMemory)?;
-                self.entries.push(Entry { key_end, end, tombstone });
+                self.entries.push(Entry { key_end, end, kind });
                 it.next().map_err(corrupt)?;
             }
         }
@@ -358,29 +433,11 @@ struct Output {
     expected: u64,
 }
 
-/// Pages of an entry's block if it is alone in one (entry, restart, trailer, varints).
-fn entry_pages(key: usize, value: usize) -> u64 {
-    (15 + key + value + 4 + 12).div_ceil(PAGE) as u64
-}
-
-/// Pages of a filter for `keys` keys at `bits` bits per key (as `sstable` sizes it).
-fn filter_pages(keys: u64, bits: u8) -> u64 {
-    let blocks = keys.saturating_mul(u64::from(bits)).div_ceil(512).max(1);
-    blocks.saturating_mul(64).saturating_add(4).div_ceil(PAGE as u64)
-}
-
-/// Pages of an index over at most `data` data pages whose keys are at most `max_key` bytes.
-fn index_pages(data: u64, max_key: usize) -> u64 {
-    // One entry per block (a block is at least a page): separator of at most the key plus a byte, three varints, a
-    // handle of two varints, a restart; then the trailer.
-    data.saturating_mul(max_key as u64 + 1 + 15 + 10 + 4).saturating_add(12).div_ceil(PAGE as u64).max(1)
-}
-
 impl Output {
-    /// Whether the extent holds the table if the entry is added now and the table finished right after (data, index,
-    /// filter and the footer page).
-    fn fits(&self, key: usize, value: usize) -> bool {
-        let data = u64::from(self.builder.pages_written()) + self.open_block + entry_pages(key, value);
+    /// Whether the extent holds the table if the entry (`stored`: [`Lookup::stored_len`]) is added now and the table
+    /// finished right after (data, index, filter and the footer page).
+    fn fits(&self, key: usize, stored: usize) -> bool {
+        let data = u64::from(self.builder.pages_written()) + self.open_block + entry_pages(key, stored);
         let index = index_pages(data, self.max_key.max(key));
         data + index + self.filter_pages < self.extent.pages
     }
@@ -443,7 +500,8 @@ pub struct Compaction {
     cleanup: Option<Cleanup>,
 }
 
-/// [`Engine::cleanup_worth`]: tombstones above the bottom level for at least one in `CLEANUP_DELETES` of its entries.
+/// [`Engine::cleanup_worth`]: deletes (tombstones, and expired entries as counted there) above the bottom level for at
+/// least one in `CLEANUP_DELETES` of its entries.
 pub const CLEANUP_DELETES: u64 = 16;
 
 /// The new tables' sizing and LSNs from the tables a merge reads: the entries (bounds the filters), the expected keys
@@ -604,30 +662,36 @@ impl Engine {
         }))
     }
 
-    /// The tombstones of the tables above the deepest level holding tables, and that level's entries (0, 0 when no
-    /// level below L0 holds tables).
-    pub fn cleanup_counts(&self) -> (u64, u64) {
+    /// The deletes in the tables above the deepest level holding tables, and that level's entries (0, 0 when no
+    /// level below L0 holds tables). Deletes are the tombstones and, of a table whose every expiry is at or before
+    /// `now` ([`ExpiryRule::now`]; 0: count none), the entries with one (a table with later expiries counts none of
+    /// them: how many passed is not known).
+    pub fn cleanup_counts(&self, now: u64) -> (u64, u64) {
         let v = &self.version;
         let Some(bottom) = (1..crate::LEVELS).rev().find(|&l| !v.level(l).is_empty()) else { return (0, 0) };
-        let tombstones: u64 = v.tables[..v.starts[bottom]].iter().map(|t| t.meta.tombstones).sum();
-        (tombstones, v.level(bottom).iter().map(|t| t.meta.entries).sum())
+        // No overflow per table: `tombstones + expiring <= entries` (`sstable::expiry_counts_ok`).
+        let expired = |t: &crate::TableMeta| if t.max_expiry <= now { t.expiring } else { 0 };
+        let deletes: u64 = v.tables[..v.starts[bottom]].iter().map(|t| t.meta.tombstones + expired(&t.meta)).sum();
+        (deletes, v.level(bottom).iter().map(|t| t.meta.entries).sum())
     }
 
     /// Whether a cleanup is worth it (module docs, "Cleanup"): the tables above the deepest level holding tables hold
-    /// more than `cleaned` tombstones (those a shadow-mode cleanup already ran against; 0 for none), and the rest are
-    /// at least one in [`CLEANUP_DELETES`] of its entries (what a cleanup frees comes from deletes: while full only
-    /// deletes come in).
-    pub fn cleanup_worth(&self, cleaned: u64) -> bool {
-        let (tombstones, entries) = self.cleanup_counts();
-        let new = tombstones.saturating_sub(cleaned);
+    /// more than `cleaned` deletes ([`cleanup_counts`](Self::cleanup_counts) at `now`; `cleaned`: those a shadow-mode
+    /// cleanup already ran against, 0 for none), and the rest are at least one in [`CLEANUP_DELETES`] of its entries
+    /// (what a cleanup frees comes from deletes: while full only deletes come in). Limit: entries that expire after a
+    /// shadow-mode cleanup ran against them count as new, though a second one frees nothing for them.
+    pub fn cleanup_worth(&self, cleaned: u64, now: u64) -> bool {
+        let (deletes, entries) = self.cleanup_counts(now);
+        let new = deletes.saturating_sub(cleaned);
         new > 0 && new.saturating_mul(CLEANUP_DELETES) >= entries
     }
 
     /// Starts a cleanup (module docs, "Cleanup"): the fallback when no compaction of a pick fits; its outputs leave
-    /// `keep` pages free (an output that would take them fails [`CompactError::NoSpace`]). With `after`, it resumes
-    /// one abandoned over the same tables above the bottom level ([`Compaction::cleanup_resume`]: the caller checks
-    /// they are the same): ranges ending at or below that key are done, and it takes the shadow mode. `Ok(None)` when it does not apply: no level
-    /// below L0 holds tables, no table lies above the deepest one that does, or nothing is left to do.
+    /// `keep` pages free (an output that would take them fails [`CompactError::NoSpace`]). With `after`, it resumes one
+    /// abandoned over the same tables above the bottom level ([`Compaction::cleanup_resume`]: the caller checks they
+    /// are the same): ranges ending at or below that key are done, and it takes the shadow mode. `Ok(None)` when it
+    /// does not apply: no level below L0 holds tables, no table lies above the deepest one that does, or nothing is
+    /// left to do.
     pub fn begin_cleanup(&mut self, keep: u64, after: Option<&[u8]>) -> Result<Option<Compaction>, CompactError> {
         if self.manifest.is_poisoned() {
             return Err(CompactError::Commit(CommitError::Poisoned));
@@ -896,18 +960,29 @@ impl Compaction {
         &self.taken
     }
 
-    /// The next thing to do, merging up to `budget` entries (at least one) first.
-    pub fn step(&mut self, engine: &mut Engine, budget: usize) -> Result<CompactStep, CompactError> {
-        let r = self.step_inner(engine, budget.max(1));
+    /// The next thing to do, merging up to `budget` entries (at least one) first; `expiry` says which expired values
+    /// go (module docs, "Expiry").
+    pub fn step(
+        &mut self,
+        engine: &mut Engine,
+        budget: usize,
+        expiry: &dyn ExpiryRule,
+    ) -> Result<CompactStep, CompactError> {
+        let r = self.step_inner(engine, budget.max(1), expiry);
         if r.is_err() {
             self.phase = Phase::Failed;
         }
         r
     }
 
-    fn step_inner(&mut self, engine: &mut Engine, budget: usize) -> Result<CompactStep, CompactError> {
+    fn step_inner(
+        &mut self,
+        engine: &mut Engine,
+        budget: usize,
+        expiry: &dyn ExpiryRule,
+    ) -> Result<CompactStep, CompactError> {
         match self.phase {
-            Phase::Merging => self.merge(engine, budget),
+            Phase::Merging => self.merge(engine, budget, expiry),
             Phase::Writing | Phase::TableFlush | Phase::Commit => Ok(CompactStep::Io),
             Phase::Stage => self.stage(engine),
             Phase::Installed => {
@@ -967,7 +1042,13 @@ impl Compaction {
         }
     }
 
-    fn merge(&mut self, engine: &mut Engine, budget: usize) -> Result<CompactStep, CompactError> {
+    fn merge(
+        &mut self,
+        engine: &mut Engine,
+        budget: usize,
+        expiry: &dyn ExpiryRule,
+    ) -> Result<CompactStep, CompactError> {
+        let now = expiry.now();
         let mut n = 0;
         loop {
             if !self.sink.buf.is_empty() {
@@ -1028,17 +1109,22 @@ impl Compaction {
                 continue;
             }
             let Some((_, value)) = runs[w].entry(runs[w].pos) else { return Err(CompactError::State) };
-            if value == Lookup::Deleted && !version.deeper_may_hold(*out_level, cur) {
+            // The newest copy of the key, its older ones skipped above: an expired one counts as a tombstone if the
+            // rule lets it go. Forgotten when `emit` splits: judged again then (module docs, "Expiry").
+            let expired = value.is_expired(now) && expiry.may_drop(cur);
+            if (expired || value == Lookup::Deleted) && !version.deeper_may_hold(*out_level, cur) {
                 runs[w].pos += 1;
                 stats.tombstones_dropped += 1;
+                stats.expired += u64::from(expired);
                 *remaining = remaining.saturating_sub(1);
                 n += 1;
                 continue;
             }
-            match self.emit(engine, w)? {
+            match self.emit(engine, w, expired)? {
                 Emitted::Added => {
                     self.runs[w].pos += 1;
                     self.remaining = self.remaining.saturating_sub(1);
+                    self.stats.expired += u64::from(expired);
                     n += 1;
                 }
                 Emitted::Split => {}
@@ -1046,13 +1132,12 @@ impl Compaction {
         }
     }
 
-    /// Adds the head of run `w` (its key is `cur`) to the current output, starting one if needed; or finishes the
-    /// current output first when it reached the target size or its extent may not hold the entry.
-    fn emit(&mut self, engine: &mut Engine, w: usize) -> Result<Emitted, CompactError> {
-        let vlen = match self.runs[w].entry(self.runs[w].pos) {
-            Some((_, Lookup::Value(v))) => v.len(),
-            _ => 0,
-        };
+    /// Adds the head of run `w` (its key is `cur`), or a tombstone in its place if it `expired`, to the current
+    /// output, starting one if needed; or finishes the current output first when it reached the target size or its
+    /// extent may not hold the entry.
+    fn emit(&mut self, engine: &mut Engine, w: usize, expired: bool) -> Result<Emitted, CompactError> {
+        let head = |run: &Run| run.entry(run.pos).map(|(_, v)| if expired { 0 } else { v.stored_len() });
+        let stored = head(&self.runs[w]).ok_or(CompactError::State)?;
         let klen = self.cur.len();
         let cfg = engine.levels;
         let gp_full = self.passed_grandparents(cfg.ratio.saturating_mul(cfg.target_table_pages));
@@ -1061,17 +1146,18 @@ impl Compaction {
             && (u64::from(o.builder.pages_written()) >= cfg.target_table_pages
                 || o.builder.entries() >= o.expected
                 || gp_full
-                || !o.fits(klen, vlen))
+                || !o.fits(klen, stored))
         {
             self.finish_output(engine)?;
             return Ok(Emitted::Split);
         }
         if self.out.is_none() {
-            self.start_output(engine, klen, vlen)?;
+            self.start_output(engine, klen, stored)?;
         }
         let Compaction { runs, out, sink, cur, stats, .. } = self;
         let Some(o) = out.as_mut() else { return Err(CompactError::State) };
         let Some((_, value)) = runs[w].entry(runs[w].pos) else { return Err(CompactError::State) };
+        let value = if expired { Lookup::Deleted } else { value };
         let first = o.builder.entries() == 0;
         match o.builder.add(sink, cur, value) {
             Ok(()) => {}
@@ -1083,7 +1169,7 @@ impl Compaction {
             set_bound(&mut o.smallest, cur);
         }
         o.max_key = o.max_key.max(klen);
-        let pages = entry_pages(klen, vlen);
+        let pages = entry_pages(klen, stored);
         o.open_block = if pages > 1 { pages } else { sstable::MAX_SMALL_PAGES as u64 };
         stats.entries_written += 1;
         Ok(Emitted::Added)
@@ -1111,14 +1197,14 @@ impl Compaction {
         false
     }
 
-    /// A new output for an entry of `klen` and `vlen` bytes: an id, a builder, an extent sized for the target table
-    /// (or for this entry if larger).
-    fn start_output(&mut self, engine: &mut Engine, klen: usize, vlen: usize) -> Result<(), CompactError> {
+    /// A new output for an entry of `klen` and `stored` bytes ([`Lookup::stored_len`]): an id, a builder, an extent
+    /// sized for the target table (or for this entry if larger).
+    fn start_output(&mut self, engine: &mut Engine, klen: usize, stored: usize) -> Result<(), CompactError> {
         let id = engine.next_id.max(engine.manifest.state().next_table_id);
         let c = engine.cfg;
         let bits = c.bits_per_key;
         let full = self.per_output.min(self.remaining.max(1));
-        let entry = entry_pages(klen, vlen);
+        let entry = entry_pages(klen, stored);
         let data = engine.levels.target_table_pages.max(entry) + 2 * sstable::MAX_SMALL_PAGES as u64;
         let want = data + index_pages(data, klen.max(64)) + filter_pages(full, bits) + 1;
         // The least that holds this entry alone: its block (and an open one), an index, a one-page filter, a footer.
@@ -1356,6 +1442,8 @@ impl Drop for Compaction {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
 
     #[test]
@@ -1365,7 +1453,7 @@ mod tests {
             let b = sstable::Builder::new(Options::new(1, keys, sstable::Crc32c::SOFTWARE)).unwrap();
             let mut sink = Vec::new();
             let mut b = b;
-            b.add(&mut sink, b"k", Lookup::Value(b"v")).unwrap();
+            b.add(&mut sink, b"k", Lookup::plain(b"v")).unwrap();
             let f = b.finish(&mut sink, 0, 0).unwrap();
             assert_eq!(u64::from(f.filter.pages), filter_pages(keys, sstable::DEFAULT_BITS_PER_KEY), "{keys}");
         }
@@ -1373,5 +1461,41 @@ mod tests {
         assert_eq!(entry_pages(10, 4000), 1);
         assert_eq!(entry_pages(10, 10), 1);
         assert!(index_pages(0, 0) >= 1);
+        // An entry alone in its block, with and without an expiry, around every page edge up to three pages and with
+        // each tag length: never more pages than `entry_pages` says (and at most the slack of its bound less).
+        let data = vec![7u8; 3 * PAGE];
+        for klen in [0usize, 1, 100, 127, 128, 300] {
+            let key = vec![b'k'; klen];
+            let edges = (1..=3).flat_map(|p| (p * PAGE - klen - 60)..=(p * PAGE - klen).min(3 * PAGE));
+            for len in (0..200).chain(edges) {
+                for expiry in [0, 1, u64::MAX] {
+                    let v = Lookup::Value { data: &data[..len], expiry };
+                    let mut b = Builder::new(Options::new(1, 1, sstable::Crc32c::SOFTWARE)).unwrap();
+                    let mut sink = Vec::new();
+                    b.add(&mut sink, &key, v).unwrap();
+                    let f = b.finish(&mut sink, 0, 0).unwrap();
+                    let (real, bound) = (u64::from(f.data_pages), entry_pages(klen, v.stored_len()));
+                    assert!(real <= bound, "key {klen}, value {len}, expiry {expiry}: {real} pages, bound {bound}");
+                    assert!(entry_pages(klen, v.stored_len() - v.stored_len().min(12)) <= real, "a loose bound");
+                    assert!(u64::from(f.index.pages) <= index_pages(real, klen));
+                }
+            }
+        }
+        // Varints of 1, 3 and 4 bytes leave less than the expiry's 8 bytes of slack: a block one byte over a page edge
+        // takes the page the bound has only because it counts the expiry.
+        let (key, len) = (vec![b'k'; 1 << 14], 261 * PAGE + 1 - 32 - (1 << 14));
+        assert!(len >= 1 << 20);
+        let big = vec![7u8; len];
+        let v = Lookup::Value { data: &big, expiry: 1 };
+        let mut b = Builder::new(Options::new(1, 1, sstable::Crc32c::SOFTWARE)).unwrap();
+        let mut sink = Vec::new();
+        b.add(&mut sink, &key, v).unwrap();
+        assert_eq!(b.finish(&mut sink, 0, 0).unwrap().data_pages, 262);
+        assert_eq!((entry_pages(key.len(), v.stored_len()), entry_pages(key.len(), len)), (262, 261));
+        // The expiry's bytes count in the bound itself, not only in its slack for varints.
+        let full = PAGE - 15 - 16 - 10;
+        assert_eq!(entry_pages(10, Lookup::plain(&data[..full]).stored_len()), 1);
+        assert_eq!(entry_pages(10, Lookup::Value { data: &data[..full], expiry: 1 }.stored_len()), 2);
+        assert_eq!(entry_pages(10, Lookup::Value { data: &data[..full - EXPIRY_BYTES], expiry: 1 }.stored_len()), 1);
     }
 }

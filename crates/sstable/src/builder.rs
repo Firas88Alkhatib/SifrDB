@@ -130,6 +130,10 @@ pub struct Builder {
     data_blocks: u32,
     entries: u64,
     tombstones: u64,
+    /// Entries with an expiry, and their smallest and largest (0 without any).
+    expiring: u64,
+    min_expiry: u64,
+    max_expiry: u64,
     poisoned: bool,
 }
 
@@ -182,6 +186,9 @@ impl Builder {
             data_blocks: 0,
             entries: 0,
             tombstones: 0,
+            expiring: 0,
+            min_expiry: 0,
+            max_expiry: 0,
             poisoned: false,
         })
     }
@@ -196,15 +203,15 @@ impl Builder {
         self.next_page
     }
 
-    /// Adds `key` with its value or tombstone. `key` must be above every key added before. May write the previous
-    /// data block to `sink` (when this entry starts a new one).
+    /// Adds `key` with its value (and expiry, 0 for none) or tombstone. `key` must be above every key added before. May
+    /// write the previous data block to `sink` (when this entry starts a new one).
     pub fn add<S: Sink>(&mut self, sink: &mut S, key: &[u8], value: Lookup<'_>) -> Result<(), BuildError<S::Error>> {
         self.usable()?;
         if self.entries > 0 && key <= self.last_key.as_slice() {
             return Err(BuildError::OutOfOrder);
         }
         let vlen = match value {
-            Lookup::Value(v) => v.len(),
+            Lookup::Value { data, .. } => data.len(),
             Lookup::Deleted => 0,
         };
         if key.len().checked_add(vlen).is_none_or(|n| n > MAX_ENTRY) {
@@ -270,7 +277,15 @@ impl Builder {
         self.last_key.extend_from_slice(key);
         self.filter.add(key);
         self.entries += 1;
-        self.tombstones += matches!(value, Lookup::Deleted) as u64;
+        match value {
+            Lookup::Deleted => self.tombstones += 1,
+            Lookup::Value { expiry: 0, .. } => {}
+            Lookup::Value { expiry, .. } => {
+                self.min_expiry = if self.expiring == 0 { expiry } else { self.min_expiry.min(expiry) };
+                self.max_expiry = self.max_expiry.max(expiry);
+                self.expiring += 1;
+            }
+        }
     }
 
     /// Room for one index entry (separator at most the last key plus one byte, a handle of two varints).
@@ -299,7 +314,7 @@ impl Builder {
             tmp.put(pages);
             tmp.len
         };
-        self.index.add(0, &self.sep, Lookup::Value(&h[..hlen]), true);
+        self.index.add(0, &self.sep, Lookup::plain(&h[..hlen]), true);
         if let Err(e) = sink.write(bytes) {
             self.poisoned = true;
             return Err(BuildError::Sink(e));
@@ -372,6 +387,9 @@ impl Builder {
             min_lsn,
             max_lsn,
             hash_seed: self.opts.hash_seed,
+            expiring: self.expiring,
+            min_expiry: self.min_expiry,
+            max_expiry: self.max_expiry,
         };
         debug_assert_eq!(footer.validate(), Ok(()));
         let mut page = [0u8; PAGE];

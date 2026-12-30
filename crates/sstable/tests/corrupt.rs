@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{CRC, build, exercise, handles, key, lookup, model, options, reseal};
+use common::{CRC, build, exercise, expiry, handles, key, lookup, model, options, reseal};
 use proptest::prelude::*;
 use sstable::{Block, Error, Filter, Footer, Index, PAGE, Table};
 
@@ -116,7 +116,7 @@ proptest! {
     fn unusual_valid_blocks_agree(
         entries in prop::collection::btree_map(
             key(),
-            prop::option::of(prop::collection::vec(any::<u8>(), 0..20)),
+            prop::option::of((prop::collection::vec(any::<u8>(), 0..20), expiry())),
             1..60,
         ),
         restart_picks in prop::collection::vec(any::<bool>(), 60),
@@ -133,7 +133,7 @@ proptest! {
             if restart {
                 restarts.push(data.len() as u32);
             }
-            let tag = v.as_ref().map_or(0, |v| v.len() + 1);
+            let tag = v.as_ref().map_or(0, |(v, e)| (v.len() * 2 + usize::from(*e != 0)) + 1);
             for x in [shared, k.len() - shared, tag] {
                 let mut x = x as u32;
                 while x >= 0x80 {
@@ -143,7 +143,10 @@ proptest! {
                 data.push(x as u8);
             }
             data.extend_from_slice(&k[shared..]);
-            if let Some(v) = v {
+            if let Some((v, e)) = v {
+                if *e != 0 {
+                    data.extend_from_slice(&e.to_le_bytes());
+                }
                 data.extend_from_slice(v);
             }
             prev = k;
@@ -160,8 +163,7 @@ proptest! {
         let block = Block::parse(&b).unwrap();
         prop_assert_eq!(block.validate(), Ok(entries.len()));
         for (k, v) in &entries {
-            let want = v.as_deref().map_or(sstable::Lookup::Deleted, sstable::Lookup::Value);
-            prop_assert_eq!(block.get(k), Ok(Some(want)));
+            prop_assert_eq!(block.get(k), Ok(Some(lookup(v))));
         }
         get_agrees_with_seek(&b, &probes)?;
     }
@@ -171,7 +173,7 @@ proptest! {
     #[test]
     fn structured_random_footers_never_panic(
         (data, blocks, index, bloom, k) in (1u32..5, 1u32..5, 1u32..3, 1u32..130, 1u8..=24),
-        noise in prop::collection::vec((0usize..104, any::<u8>()), 0..3),
+        noise in prop::collection::vec((0usize..128, any::<u8>()), 0..3),
         body in prop::collection::vec(any::<u8>(), 0..64),
     ) {
         let filter = (bloom * 64 + 4).div_ceil(PAGE as u32);
@@ -191,6 +193,9 @@ proptest! {
             min_lsn: 1,
             max_lsn: 5,
             hash_seed: 3,
+            expiring: 7,
+            min_expiry: 1,
+            max_expiry: u64::MAX,
         };
         let mut p = [0u8; PAGE];
         f.encode(CRC, &mut p);

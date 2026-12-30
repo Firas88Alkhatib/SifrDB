@@ -1,5 +1,7 @@
 //! The whole engine against a `BTreeMap` model: random puts, deletes and appends (a record relative to its base,
-//! which replay may find only in a table), group-commit batches of several records, long overwrite runs, flushes,
+//! which replay may find only in a table), puts with an expiry, changes of an expiry (relative too) under a clock
+//! that moves and a rule that refuses some expired keys (compactions drop the others: nothing live or refused is
+//! lost, no older copy comes back), group-commit batches of several records, long overwrite runs, flushes,
 //! compactions (after every flush, and forced ones), power cuts at random writes (inside flushes and compactions
 //! too) under every crash mode, recoveries; every read and a full merge scan must match the model (a batch in flight
 //! at a crash all there or all absent), the extents the tables, and the levels below L0 must hold tables apart and
@@ -24,7 +26,23 @@ enum Op {
         k: u8,
         len: u16,
     },
-    /// One group commit of several puts, deletes and appends (`len` 0: a delete; odd: an append).
+    /// A put that expires `ttl` after the clock.
+    PutEx {
+        k: u8,
+        len: u16,
+        ttl: u8,
+    },
+    /// A new expiry `ttl` after the clock (0: none) for the key, if it is there.
+    Expire {
+        k: u8,
+        ttl: u8,
+    },
+    /// The clock moves on.
+    Advance {
+        by: u8,
+    },
+    /// One group commit of several puts, deletes and appends (`len` 0: a delete; odd: an append), puts with an
+    /// expiry (2 modulo 8) and changes of an expiry (4 modulo 8).
     Batch(Vec<(u8, u16)>),
     Get {
         k: u8,
@@ -71,6 +89,10 @@ fn op() -> impl Strategy<Value = Op> {
         8 => (0u8..48, prop_oneof![0u16..64, 0u16..3000, 4000u16..9000]).prop_map(|(k, len)| Op::Put { k, len }),
         2 => (0u8..48).prop_map(|k| Op::Del { k }),
         2 => (0u8..48, 0u16..200).prop_map(|(k, len)| Op::Append { k, len }),
+        3 => (0u8..48, prop_oneof![0u16..64, 0u16..3000, 4000u16..9000], 0u8..20)
+            .prop_map(|(k, len, ttl)| Op::PutEx { k, len, ttl }),
+        2 => (0u8..48, 0u8..20).prop_map(|(k, ttl)| Op::Expire { k, ttl }),
+        2 => (0u8..12).prop_map(|by| Op::Advance { by }),
         2 => prop::collection::vec((0u8..48, prop_oneof![0u16..64, 0u16..3000]), 2..8).prop_map(Op::Batch),
         3 => (0u8..48).prop_map(|k| Op::Get { k }),
         1 => (0u8..48, 1u8..40).prop_map(|(k, n)| Op::Overwrite { k, n }),
@@ -128,6 +150,9 @@ struct Ran {
     cleanups_done: u64,
     /// Stepped cleanups that ran out of room.
     cleanups_no_room: u64,
+    /// Expired values merges turned into tombstones, and keys found expired but still stored at a check.
+    expired: u64,
+    dead_kept: u64,
 }
 
 /// How a run compacts.
@@ -168,6 +193,9 @@ fn run(ops: &[Op], step_sort: bool, wal_sectors: u64, how: Mode, interleave: boo
     let compact = how != Mode::L0Only;
     let mut db = Db::format_with(cfg, opts);
     db.step_sort = step_sort;
+    // A clock that starts past 0, and a rule that refuses an expired key now and then.
+    db.now = 1000;
+    db.refuse = 64;
     let mut m = Model::default();
     let mut cut: Option<CrashMode> = None;
     let mut ran = Ran::default();
@@ -178,7 +206,21 @@ fn run(ops: &[Op], step_sort: bool, wal_sectors: u64, how: Mode, interleave: boo
             Op::Append { k, len } => {
                 m.write_batch(&mut db, &[(&mkey(k), common::Op::Append(&value(k.into(), i as u64, len.into())))])
             }
+            Op::PutEx { k, len, ttl } => {
+                let e = db.now + u64::from(ttl);
+                m.write_batch(&mut db, &[(&mkey(k), common::Op::PutEx(&value(k.into(), i as u64, len.into()), e))])
+            }
+            Op::Expire { k, ttl } => {
+                let e = if ttl == 0 { 0 } else { db.now + u64::from(ttl) };
+                m.write_batch(&mut db, &[(&mkey(k), common::Op::Expire(e))])
+            }
+            Op::Advance { by } => {
+                let now = db.now + u64::from(by);
+                m.advance(&mut db, now);
+                Ok(())
+            }
             Op::Batch(ref ops) => {
+                let now = db.now;
                 let keys: Vec<Vec<u8>> = ops.iter().map(|&(k, _)| mkey(k)).collect();
                 let values: Vec<Vec<u8>> = ops
                     .iter()
@@ -192,6 +234,9 @@ fn run(ops: &[Op], step_sort: bool, wal_sectors: u64, how: Mode, interleave: boo
                         let op = match len {
                             0 => common::Op::Delete,
                             l if l % 2 == 1 => common::Op::Append(&values[j][..usize::from(l).min(100)]),
+                            l if l % 8 == 2 => common::Op::PutEx(&values[j], now + u64::from(l % 19) + 1),
+                            l if l % 16 == 4 => common::Op::Expire(0),
+                            l if l % 8 == 4 => common::Op::Expire(now + u64::from(l % 19) + 1),
                             _ => common::Op::Put(&values[j]),
                         };
                         (keys[j].as_slice(), op)
@@ -215,6 +260,8 @@ fn run(ops: &[Op], step_sort: bool, wal_sectors: u64, how: Mode, interleave: boo
                 let got = db.scan();
                 assert_eq!(got.len(), m.acked.len(), "op {i}: scan count");
                 assert!(got == m.acked, "op {i}: scan differs from the model");
+                m.check_raw(&mut db);
+                ran.dead_kept += m.dead.keys().filter(|k| db.raw(k).is_some()).count() as u64;
                 Ok(())
             }
             Op::Compact if compact => db.compact(true).map(|_| ()),
@@ -233,14 +280,13 @@ fn run(ops: &[Op], step_sort: bool, wal_sectors: u64, how: Mode, interleave: boo
             Op::FlushAll => (|| {
                 db.flush()?;
                 // Durable or not at a power cut: every key gone, or the tables as they were.
-                m.pending = m.acked.keys().map(|k| (k.clone(), OwnedOp::Delete)).collect();
+                m.pending = m.acked.keys().chain(m.dead.keys()).map(|k| (k.clone(), OwnedOp::Delete)).collect();
                 m.sealed = vec![m.pending.len()];
                 let ids: Vec<u64> = db.engine.version().tables().iter().map(|t| t.id()).collect();
                 if !ids.is_empty() {
                     db.remove(&ids)?;
                 }
-                m.acked.clear();
-                m.pending.clear();
+                m.clear();
                 Ok(())
             })(),
             Op::Flush => db.flush().map(|_| ()),
@@ -270,6 +316,7 @@ fn run(ops: &[Op], step_sort: bool, wal_sectors: u64, how: Mode, interleave: boo
         ran.cleanup_steps += db.counts.cleanup_steps;
         ran.cleanups_done += db.counts.cleanups_done;
         ran.cleanups_no_room += db.counts.cleanups_no_room;
+        ran.expired += db.counts.expired;
         ran.ties += ties(&db.engine.version());
         for (a, b) in ran.into.iter_mut().zip(db.counts.into) {
             *a += b;
@@ -282,8 +329,10 @@ fn run(ops: &[Op], step_sort: bool, wal_sectors: u64, how: Mode, interleave: boo
         } else {
             let crash = if db.disk.is_dead() { cut.take().unwrap_or(CrashMode::LoseAll) } else { CrashMode::LoseAll };
             let image = db.disk.crash(crash);
-            db = Db::recover_with(cfg, image, opts)
+            let mut back = Db::recover_with(cfg, image, opts)
                 .unwrap_or_else(|e| panic!("op {i}: recovery under {crash:?}: {e:?}"));
+            back.inherit(&db);
+            db = back;
             db.step_sort = step_sort;
             ran.recoveries += 1;
             db.check_extents();
@@ -302,7 +351,9 @@ fn run(ops: &[Op], step_sort: bool, wal_sectors: u64, how: Mode, interleave: boo
     }
     // The end: a restart, then every key, and the merge scan.
     let image = db.disk.crash(CrashMode::LoseAll);
-    let mut db = Db::recover_with(cfg, image, opts).unwrap();
+    let mut back = Db::recover_with(cfg, image, opts).unwrap();
+    back.inherit(&db);
+    let mut db = back;
     db.check_extents();
     db.check_levels();
     m.verify(&mut db);
@@ -345,10 +396,29 @@ fn long_ops(seed: u64) -> Vec<Op> {
         .collect()
 }
 
+/// Puts with an expiry, changes of expiries and steps of the clock between `ops`.
+fn with_expiries(ops: Vec<Op>, seed: u64) -> Vec<Op> {
+    let mut rng = Rng(seed);
+    let mut out = Vec::new();
+    for op in ops {
+        out.push(op);
+        match rng.below(12) {
+            0..=2 => {
+                let (k, len, ttl) = (rng.below(200) as u8, rng.below(1500) as u16, rng.below(60) as u8);
+                out.push(Op::PutEx { k, len, ttl });
+            }
+            3 => out.push(Op::Expire { k: rng.below(200) as u8, ttl: rng.below(40) as u8 }),
+            4..=6 => out.push(Op::Advance { by: rng.below(5) as u8 }),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// A long fixed run without compaction: many tables, many flushes forced by the log, many crashes.
 #[test]
 fn long_run_with_many_tables() {
-    let r = run(&long_ops(0x7AB1E5), true, 32, Mode::L0Only, false);
+    let r = run(&with_expiries(long_ops(0x7AB1E5), 1), true, 32, Mode::L0Only, false);
     eprintln!("{r:?}");
     assert!(r.flushes > 100 && r.recoveries > 100 && r.most > 50, "{r:?}");
 }
@@ -357,7 +427,7 @@ fn long_run_with_many_tables() {
 /// tables of a level whose cut bounds tie occur.
 #[test]
 fn long_run_with_compaction() {
-    let mut ops = long_ops(0x7AB1E5);
+    let mut ops = with_expiries(long_ops(0x7AB1E5), 2);
     // Scans now and then.
     for i in (0..ops.len()).step_by(97) {
         ops.insert(i, Op::Scan);
@@ -371,8 +441,10 @@ fn long_run_with_compaction() {
     assert!(r.flushes > 100 && r.recoveries > 100 && r.compactions > 30, "{r:?}");
     assert!(r.most_l0 <= 5 && r.most < 30, "{r:?}");
     // Tiny levels: compactions into at least three levels.
+    assert!(r.expired > 50 && r.dead_kept > 0, "{r:?}");
     let r = run(&ops, true, 32, Mode::Tiny, false);
     eprintln!("{r:?}");
+    assert!(r.expired > 50 && r.dead_kept > 0, "{r:?}");
     assert!(r.compactions > 100 && r.into.iter().filter(|&&n| n > 0).count() >= 3, "{r:?}");
     assert!(r.cleanups_done > 0 && r.cleanup_steps > 0, "{r:?}");
     assert!(r.most_l0 <= 3 && r.ties > 0, "{r:?}");
@@ -382,7 +454,7 @@ fn long_run_with_compaction() {
 /// commits wait for compaction commits, removals make running compactions stale, open reads keep their tables.
 #[test]
 fn long_run_with_interleaved_compaction() {
-    let mut ops = long_ops(0x1E7E4);
+    let mut ops = with_expiries(long_ops(0x1E7E4), 3);
     let mut rng = Rng(0x57E9);
     let mut i = 0;
     while i < ops.len() {
@@ -405,7 +477,7 @@ fn long_run_with_interleaved_compaction() {
         let r = run(&ops, true, 32, how, true);
         eprintln!("{how:?}: {r:?}");
         assert!(r.flushes > 100 && r.recoveries > 100 && r.compactions > 20, "{r:?}");
-        assert!(r.open_reads > 100, "{r:?}");
+        assert!(r.open_reads > 100 && r.expired > 50, "{r:?}");
         busy += r.commit_busy;
         stale += r.stale;
         steps += r.cleanup_steps;

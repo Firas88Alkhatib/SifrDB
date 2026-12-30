@@ -6,17 +6,10 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use sifrdb_fuzz::{PAGE, Reader, crc, fix_sst_table, pages};
-use sstable::{Lookup, Table};
+use sifrdb_fuzz::{PAGE, Reader, Val, crc, fix_sst_table, owned, pages};
+use sstable::Table;
 
-type Entry = (Vec<u8>, Option<Vec<u8>>);
-
-fn owned(v: Lookup<'_>) -> Option<Vec<u8>> {
-    match v {
-        Lookup::Value(v) => Some(v.to_vec()),
-        Lookup::Deleted => None,
-    }
-}
+type Entry = (Vec<u8>, Val);
 
 fuzz_target!(|data: &[u8]| {
     let crc = crc();

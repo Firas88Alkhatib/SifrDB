@@ -7,15 +7,8 @@
 use std::collections::BTreeMap;
 
 use libfuzzer_sys::fuzz_target;
-use sifrdb_fuzz::{PAGE, Reader, crc, fix_sst_part, pages};
-use sstable::{Block, BlockHandle, Lookup};
-
-fn owned(v: Lookup<'_>) -> Option<Vec<u8>> {
-    match v {
-        Lookup::Value(v) => Some(v.to_vec()),
-        Lookup::Deleted => None,
-    }
-}
+use sifrdb_fuzz::{PAGE, Reader, Val, crc, fix_sst_part, owned, pages};
+use sstable::{Block, BlockHandle};
 
 fuzz_target!(|data: &[u8]| {
     let crc = crc();
@@ -40,7 +33,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = b.get(&probe);
     // Iteration: at most one entry per 3 bytes (each has 3 varints).
     let mut it = b.iter();
-    let mut entries: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    let mut entries: Vec<(Vec<u8>, Val)> = Vec::new();
     let mut ok = it.seek_to_first().is_ok();
     while ok && it.valid() {
         entries.push((it.key().to_vec(), owned(it.value().expect("valid"))));

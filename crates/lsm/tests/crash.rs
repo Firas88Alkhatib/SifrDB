@@ -1,8 +1,8 @@
 //! Crash at every write and flush of a table flush, a manifest compaction, a log wrap, a table removal and table
 //! compactions (L0 into the bottom level, a level into the next, one whose commit is a manifest snapshot) and cleanups
-//! (every step and the final drop of the merge mode, every step of the shadow mode), under
-//! every crash mode of the simulated disk: recovery gives exactly the acknowledged state (the write in flight all or
-//! nothing), the extents agree with the tables (nothing leaks or overlaps), levels hold tables apart, and the
+//! (every step and the final drop of the merge mode, every step of the shadow mode), with and without expired values,
+//! under every crash mode of the simulated disk: recovery gives exactly the acknowledged state (the write in flight all
+//! or nothing), the extents agree with the tables (nothing leaks or overlaps), levels hold tables apart, and the
 //! recovered database keeps working.
 
 mod common;
@@ -50,6 +50,7 @@ fn sweep_with(
                 Ok(d) => d,
                 Err(e) => panic!("cut {n}, {mode:?}: recovery failed: {e:?}"),
             };
+            db2.inherit(&db);
             db2.check_extents();
             db2.check_levels();
             let mut m = model.clone();
@@ -65,6 +66,7 @@ fn sweep_with(
             m.write(&mut db2, &key(1), None).unwrap();
             db2.check_extents();
             let mut db3 = Db::recover_with(cfg, db2.disk.crash(CrashMode::LoseAll), opts).unwrap();
+            db3.inherit(&db2);
             db3.check_extents();
             db3.check_levels();
             m.verify(&mut db3);
@@ -456,8 +458,15 @@ fn generation_claims_cannot_overflow() {
         db.flush().unwrap();
     }
     let cp = db.engine.checkpoint();
-    let plan =
-        lsm::FlushPlan { entries: 0, key_bytes: 0, value_bytes: 0, min_lsn: cp.lsn, max_lsn: cp.lsn, checkpoint: cp };
+    let plan = lsm::FlushPlan {
+        entries: 0,
+        key_bytes: 0,
+        value_bytes: 0,
+        expiring: 0,
+        min_lsn: cp.lsn,
+        max_lsn: cp.lsn,
+        checkpoint: cp,
+    };
     let mut f = db.engine.begin_flush(plan).unwrap();
     assert_eq!(f.finish(&mut db.engine), Err(lsm::FlushError::Commit(lsm::CommitError::Full)));
     f.abandon(&mut db.engine);
@@ -506,14 +515,15 @@ fn a_checkpoint_inside_a_batch_skips_and_replays() {
     m.write_batch(&mut db, &ops).unwrap();
     assert_eq!(db.sealed, vec![5], "one batch");
     let last = db.wal.durable_lsn();
-    let frozen: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+    let frozen: Vec<(Vec<u8>, Option<Val>)> =
         keys[..3].iter().map(|k| (k.clone(), db.mem.remove(k).unwrap())).collect();
-    let entries: Vec<(&Vec<u8>, &Option<Vec<u8>>)> = frozen.iter().map(|(k, v)| (k, v)).collect();
+    let entries: Vec<(&Vec<u8>, &Option<Val>)> = frozen.iter().map(|(k, v)| (k, v)).collect();
     let checkpoint = lsm::Checkpoint { position: start, lsn: last - 2 };
     let plan = lsm::FlushPlan {
         entries: 3,
         key_bytes: entries.iter().map(|e| e.0.len() as u64).sum(),
         value_bytes: 600,
+        expiring: 0,
         min_lsn: last - 4,
         max_lsn: last - 2,
         checkpoint,
@@ -709,4 +719,88 @@ fn crash_at_every_write_of_a_shadow_cleanup() {
     };
     let cuts = sweep_with(cfg, Opts::tiny(), cleanup_setup, phase);
     assert!(cuts >= 12, "{cuts}");
+}
+
+/// Keys with expiries in every state a merge meets, under `cleanup_setup`'s tables or fresh ones (`from`: the first
+/// key; ten keys each): expired in the tables with an older live copy below, expired but persisted, given a new
+/// expiry or appended to in time (the log record is relative to the table's copy, which the merge must keep), written
+/// anew after it expired, and not expired yet. The memtable holds the later writes; the clock ends on the expiry
+/// exactly.
+fn expiring_setup(db: &mut Db, m: &mut Model, from: u64) {
+    let compact = std::mem::replace(&mut db.opts.compact, false);
+    db.now = 1000;
+    let k = |i: u64| key(from + i);
+    for i in 0..60 {
+        m.write(db, &k(i), Some(&value(i, 1, 200 + i as usize * 7))).unwrap();
+    }
+    db.flush().unwrap();
+    for i in 0..50 {
+        let v = value(i, 2, (i * 97 % 900) as usize);
+        let e = if i < 40 { 1010 } else { 5000 };
+        m.write_batch(db, &[(&k(i), Op::PutEx(&v, e))]).unwrap();
+    }
+    db.flush().unwrap();
+    // In time: relative records, whose base is only in the tables.
+    for i in 10..15 {
+        m.write_batch(db, &[(&k(i), Op::Expire(0))]).unwrap();
+    }
+    for i in 15..20 {
+        m.write_batch(db, &[(&k(i), Op::Expire(1500))]).unwrap();
+    }
+    for i in 20..25 {
+        m.write_batch(db, &[(&k(i), Op::Append(b"+")), (&k(i), Op::Expire(0))]).unwrap();
+    }
+    m.advance(db, 1010);
+    // Too late: these start anew (and an expiry changes nothing).
+    for i in 25..30 {
+        m.write_batch(db, &[(&k(i), Op::Append(b"new")), (&k(i + 5), Op::Expire(0))]).unwrap();
+    }
+    assert!(m.dead.len() >= 15 && m.acked[&k(12)] == value(12, 2, 12 * 97 % 900), "{} expired", m.dead.len());
+    db.opts.compact = compact;
+}
+
+/// A compaction that drops expired values, cut at every write: an acknowledged PERSIST, EXPIRE or APPEND whose base
+/// is only in a merged table survives, older copies of the expired keys stay hidden.
+#[test]
+fn crash_at_every_write_of_a_compaction_with_expired_entries() {
+    let cfg = config(layout(8, 64, 1024));
+    let phase = |db: &mut Db, _: &mut Model| {
+        let d = db.compact(true)?.expect("a compaction");
+        assert!(d.stats.expired >= 15 && d.stats.shadowed >= 50, "{d:?}");
+        assert!(db.dropped.borrow().len() as u64 >= d.stats.expired);
+        Ok(())
+    };
+    let cuts = sweep_with(cfg, Opts::tiny(), |db, m| expiring_setup(db, m, 0), phase);
+    assert!(cuts >= 6, "{cuts}");
+}
+
+/// Both modes of a cleanup over expired values, at the bottom and above it, cut at every write.
+#[test]
+fn crash_at_every_write_of_a_cleanup_with_expired_entries() {
+    let cfg = config(layout(8, 64, 1024));
+    for merge in [true, false] {
+        // The keys between the bottom's, some at the bottom with an expiry, then the tables above.
+        let setup = |db: &mut Db, m: &mut Model| {
+            db.opts.compact = false;
+            db.now = 1000;
+            for i in 0..80u64 {
+                let v = value(i, 0, 700);
+                let e = if i % 5 == 4 { 1010 } else { 0 };
+                m.write_batch(db, &[(&key(i), Op::PutEx(&v, e))]).unwrap();
+            }
+            db.flush().unwrap();
+            db.compact(true).unwrap().expect("into the bottom level");
+            assert!(db.engine.version().level(lsm::MAX_LEVEL as usize).len() >= 3);
+            expiring_setup(db, m, 20);
+        };
+        let phase = |db: &mut Db, _: &mut Model| {
+            db.cleanup_keep = Some(if merge { 0 } else { db.shadow_keep().expect("room for the shadow mode") });
+            let p = db.cleanup()?.expect("a cleanup").cleanup.unwrap();
+            assert_eq!((p.merge, p.dropped), (merge, merge), "{p:?}");
+            assert!(p.steps >= 2 && db.counts.expired > 0, "{p:?}, {} expired", db.counts.expired);
+            Ok(())
+        };
+        let cuts = sweep_with(cfg, Opts::tiny(), setup, phase);
+        assert!(cuts >= 8, "{cuts}");
+    }
 }

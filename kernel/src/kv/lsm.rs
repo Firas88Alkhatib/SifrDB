@@ -140,7 +140,7 @@ use core::{
 
 use ::lsm::{
     BlockCache, CachedStep, Checkpoint, CommitError, CompactError, CompactStep, Compaction, Engine, FlushError, Found,
-    LevelConfig,
+    KeepAll, LevelConfig,
 };
 use ::wal::superblock::Superblock;
 use kvstore::{
@@ -1800,7 +1800,7 @@ async fn build_table(
         let mut bytes = 0u64;
         let mut outgrown = false;
         'entries: for (n, (k, v)) in entries.enumerate() {
-            bytes += (k.len() + if let ::lsm::Lookup::Value(v) = v { v.len() } else { 0 }) as u64;
+            bytes += (k.len() + v.stored_len()) as u64;
             loop {
                 match flush.add(k, v) {
                     Ok(()) => break,
@@ -1979,7 +1979,7 @@ async fn compact_one(cell: &LsmCell, buf: &mut ReadBuf, pages: &mut Pages) {
     let (level, out_level) = c.levels();
     let cleanup = c.cleanup();
     // The tombstones above the bottom level it runs against: a shadow-mode pass leaves them there.
-    let against = if cleanup.is_some() { cell.with(|l| l.engine.cleanup_counts().0).unwrap_or(0) } else { 0 };
+    let against = if cleanup.is_some() { cell.with(|l| l.engine.cleanup_counts(0).0).unwrap_or(0) } else { 0 };
     let (inputs, in_pages) = cell
         .with(|l| {
             let v = l.engine.version();
@@ -2187,7 +2187,7 @@ fn upper_tables(l: &LsmCore) -> Option<Upper> {
 /// (`Engine::cleanup_worth`, less those the last shadow-mode cleanup ran against). Lowers that baseline when
 /// compactions moved tombstones down meanwhile.
 fn deletes_worth(l: &mut LsmCore, more: u64) -> bool {
-    let (tombstones, entries) = l.engine.cleanup_counts();
+    let (tombstones, entries) = l.engine.cleanup_counts(0);
     l.cleaned = l.cleaned.min(tombstones);
     let new = (tombstones + more).saturating_sub(l.cleaned);
     new > 0 && new.saturating_mul(::lsm::CLEANUP_DELETES) >= entries
@@ -2276,7 +2276,7 @@ async fn run_compaction(
     let mut committing = false;
     let mut t0 = time::now();
     let r = loop {
-        let step = cell.with(|l| c.step(&mut l.engine, COMPACT_STEP)).ok_or(Stop::Stopped)?;
+        let step = cell.with(|l| c.step(&mut l.engine, COMPACT_STEP, &KeepAll)).ok_or(Stop::Stopped)?;
         match step {
             Ok(CompactStep::Read { lba, blocks }) => {
                 #[cfg(test)]
@@ -2471,7 +2471,7 @@ async fn table_state<R>(
                 Ok(CachedStep::Read { lba, blocks }) => Ok(Cached::Read { lba, blocks }),
                 Ok(CachedStep::Absent) => Ok(Cached::Absent),
                 Ok(CachedStep::Found(Found::Deleted)) => Ok(Cached::Deleted),
-                Ok(CachedStep::Found(Found::Value(v))) => {
+                Ok(CachedStep::Found(Found::Value { data: v, .. })) => {
                     hit.clear();
                     hit.try_reserve(v.len()).map_err(|_| (Fail::Oom, "no memory for a cached value"))?;
                     hit.extend_from_slice(v);
@@ -2521,7 +2521,7 @@ async fn table_state<R>(
         match fed {
             Ok(None) => {}
             Ok(Some(Found::Deleted)) => return Ok(f(TableState::Deleted)),
-            Ok(Some(Found::Value(v))) => return Ok(f(TableState::Value(v))),
+            Ok(Some(Found::Value { data, .. })) => return Ok(f(TableState::Value(data))),
             Err(e) => {
                 error!("kv: CPU {}: a table block does not decode ({e:?})", get_cpu_id());
                 return Err(Fail::TableIo);

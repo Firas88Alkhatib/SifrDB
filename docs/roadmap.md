@@ -88,10 +88,12 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
 - [x] **8.1f FLUSHALL waits for its log record** ([notes](history.md#81f-flushall-waits-for-its-log-record)): the
   tables are removed only once the FLUSHALL is durable (a crash in between lost data).
 - **8.2 Expiry data model** ([ADR 0013](decisions/0013-key-expiry-data-model.md)):
-  - [ ] **8.2a Formats and rules** (host): the expiry in values, log records and tables (new versions), replay, and
-    expired entries dropped by flush and compaction under the ADR's rule.
+  - [x] **8.2a-i Tables** ([notes](history.md#82a-i-expiry-in-tables); host: `sstable`, `lsm`, superblock version): expiry in table entries, footer and manifest,
+    size bounds, expired entries dropped by compaction under the ADR's rule (given by the caller).
+  - [ ] **8.2a-ii Store** (host: `kv`): expiry in the value header, the `SetEx` and `Expire` records and their replay,
+    expired keys absent to every command, expired entries dropped by flush.
   - [ ] **8.2b Clock and kernel**: the wall clock (KVM's, else the RTC), the cached time per core, the drop rule's
-    inputs and the new formats in the service.
+    inputs and the new formats in the service (follow-ups for it in the 8.2a-i notes).
 - [ ] **8.3 Expiry commands**: SET EX/PX/EXAT/PXAT/KEEPTTL/NX/XX/GET, SETEX/PSETEX, EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT,
   TTL/PTTL, PERSIST, GETEX; lazy expiry on read.
 - [ ] **8.4 Active expiry**: a background sweep per core, as Redis's active expire cycle.

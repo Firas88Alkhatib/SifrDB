@@ -5,8 +5,8 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::{
-    BlockHandle, Crc32c, Error, Lookup, PAGE, TRAILER, check_crc, get_varint, put_varint, read_u32, seeded_crc,
-    varint_len,
+    BlockHandle, Crc32c, EXPIRY_BYTES, Error, Lookup, PAGE, TRAILER, check_crc, get_varint, put_varint, read_u32,
+    read_u64, seeded_crc, varint_len,
 };
 
 /// A decoded entry: what it takes from the previous key, its own key bytes, its value, and where the next starts.
@@ -17,8 +17,24 @@ pub(crate) struct RawEntry<'a> {
     pub(crate) next: usize,
 }
 
-/// Decodes the entry at `pos` of the entry area `data`; every length is checked against `data`.
+/// The tag of a value of `len` bytes (at most [`MAX_ENTRY`](crate::MAX_ENTRY): no overflow); 0 is a tombstone's.
 #[inline]
+fn value_tag(len: usize, expiry: u64) -> u32 {
+    ((len as u32) << 1 | u32::from(expiry != 0)) + 1
+}
+
+/// The expiry stored at `at`: never 0, which stands for none.
+#[inline]
+fn decode_expiry(data: &[u8], at: usize) -> Result<u64, Error> {
+    match read_u64(data, at) {
+        Some(0) => Err(Error::Malformed("entry with an expiry of 0")),
+        Some(e) => Ok(e),
+        None => Err(Error::Malformed("entry runs past the block's entries")),
+    }
+}
+
+/// Decodes the entry at `pos` of the entry area `data`; every length is checked against `data`.
+#[inline(always)]
 pub(crate) fn decode_entry(data: &[u8], pos: usize) -> Result<RawEntry<'_>, Error> {
     const BAD: Error = Error::Malformed("entry runs past the block's entries");
     let mut p = pos;
@@ -30,8 +46,11 @@ pub(crate) fn decode_entry(data: &[u8], pos: usize) -> Result<RawEntry<'_>, Erro
     let (value, next) = if tag == 0 {
         (Lookup::Deleted, key_end)
     } else {
-        let end = key_end.checked_add(tag - 1).ok_or(BAD)?;
-        (Lookup::Value(data.get(key_end..end).ok_or(BAD)?), end)
+        let len = (tag - 1) >> 1;
+        let (expiry, start) =
+            if (tag - 1) & 1 == 0 { (0, key_end) } else { (decode_expiry(data, key_end)?, key_end + EXPIRY_BYTES) };
+        let end = start.checked_add(len).ok_or(BAD)?;
+        (Lookup::Value { data: data.get(start..end).ok_or(BAD)?, expiry }, end)
     };
     Ok(RawEntry { shared, suffix, value, next })
 }
@@ -372,13 +391,14 @@ impl BlockWriter {
     }
 
     /// Encoded length of an entry.
+    #[inline(always)]
     pub(crate) fn entry_len(shared: usize, key: &[u8], value: Lookup<'_>) -> usize {
         let unshared = key.len() - shared;
-        let (tag, vlen) = match value {
-            Lookup::Deleted => (0, 0),
-            Lookup::Value(v) => (v.len() + 1, v.len()),
+        let tag = match value {
+            Lookup::Deleted => 0,
+            Lookup::Value { data, expiry } => value_tag(data.len(), expiry),
         };
-        varint_len(shared as u32) + varint_len(unshared as u32) + varint_len(tag as u32) + unshared + vlen
+        varint_len(shared as u32) + varint_len(unshared as u32) + varint_len(tag) + unshared + value.stored_len()
     }
 
     /// Finished length (whole pages) of this block with `extra` more entry bytes and `extra_restarts` more restarts.
@@ -414,11 +434,14 @@ impl BlockWriter {
         put_varint(&mut self.buf, (key.len() - shared) as u32);
         match value {
             Lookup::Deleted => put_varint(&mut self.buf, 0),
-            Lookup::Value(v) => put_varint(&mut self.buf, v.len() as u32 + 1),
+            Lookup::Value { data, expiry } => put_varint(&mut self.buf, value_tag(data.len(), expiry)),
         }
         self.buf.extend_from_slice(&key[shared..]);
-        if let Lookup::Value(v) = value {
-            self.buf.extend_from_slice(v);
+        if let Lookup::Value { data, expiry } = value {
+            if expiry != 0 {
+                self.buf.extend_from_slice(&expiry.to_le_bytes());
+            }
+            self.buf.extend_from_slice(data);
         }
     }
 

@@ -9,7 +9,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::*;
-use lsm::{CompactError, CompactStep, Io, MAX_LEVEL};
+use lsm::{CompactError, CompactStep, ExpiryRule, Io, KeepAll, MAX_LEVEL};
 
 const BOTTOM: usize = MAX_LEVEL as usize;
 
@@ -129,7 +129,7 @@ fn the_shadow_mode_drops_what_the_tables_above_shadow() {
     let mut buf = Vec::new();
     let mut committed = 0;
     let done = loop {
-        match c.step(&mut db.engine, 16).unwrap() {
+        match c.step(&mut db.engine, 16, &KeepAll).unwrap() {
             CompactStep::Read { lba, blocks } => {
                 buf.resize(blocks as usize * BLOCK, 0);
                 lsm::ReadDisk::read(&mut db.disk, lba, &mut buf).unwrap();
@@ -223,7 +223,7 @@ fn reads_between_cleanup_steps_match_and_one_compaction_runs() {
     let mut buf = Vec::new();
     let mut steps = 0;
     let done = loop {
-        match c.step(&mut db.engine, 7).unwrap() {
+        match c.step(&mut db.engine, 7, &KeepAll).unwrap() {
             CompactStep::Read { lba, blocks } => {
                 buf.resize(blocks as usize * BLOCK, 0);
                 lsm::ReadDisk::read(&mut db.disk, lba, &mut buf).unwrap();
@@ -277,7 +277,7 @@ fn a_removal_makes_a_cleanup_stale() {
     let mut buf = Vec::new();
     // Up to the first step's commit.
     loop {
-        match c.step(&mut db.engine, 64).unwrap() {
+        match c.step(&mut db.engine, 64, &KeepAll).unwrap() {
             CompactStep::Read { lba, blocks } => {
                 buf.resize(blocks as usize * BLOCK, 0);
                 lsm::ReadDisk::read(&mut db.disk, lba, &mut buf).unwrap();
@@ -298,7 +298,7 @@ fn a_removal_makes_a_cleanup_stale() {
     let l0: Vec<u64> = db.engine.version().level(0).iter().map(|t| t.id()).collect();
     db.remove(&l0).unwrap();
     let r = loop {
-        match c.step(&mut db.engine, 64) {
+        match c.step(&mut db.engine, 64, &KeepAll) {
             Ok(CompactStep::Read { lba, blocks }) => {
                 buf.resize(blocks as usize * BLOCK, 0);
                 lsm::ReadDisk::read(&mut db.disk, lba, &mut buf).unwrap();
@@ -413,10 +413,21 @@ fn step_cleanup(
     commits: usize,
     outputs: &mut Vec<u64>,
 ) -> Result<Option<lsm::CompactDone>, CompactError> {
+    step_cleanup_under(db, c, commits, outputs, &KeepAll)
+}
+
+/// [`step_cleanup`] with an expiry rule.
+fn step_cleanup_under(
+    db: &mut Db,
+    c: &mut lsm::Compaction,
+    commits: usize,
+    outputs: &mut Vec<u64>,
+    rule: &dyn ExpiryRule,
+) -> Result<Option<lsm::CompactDone>, CompactError> {
     let mut buf = Vec::new();
     let mut seen = 0;
     loop {
-        match c.step(&mut db.engine, 16)? {
+        match c.step(&mut db.engine, 16, rule)? {
             CompactStep::Read { lba, blocks } => {
                 buf.resize(blocks as usize * BLOCK, 0);
                 lsm::ReadDisk::read(&mut db.disk, lba, &mut buf).unwrap();
@@ -452,8 +463,15 @@ fn take_free(db: &mut Db) -> lsm::Flush {
     let mut pages = db.engine.extents().largest_free();
     let f = loop {
         let value_bytes = pages * PAGE as u64;
-        let plan =
-            lsm::FlushPlan { entries: 1, key_bytes: 8, value_bytes, min_lsn: cp.lsn, max_lsn: cp.lsn, checkpoint: cp };
+        let plan = lsm::FlushPlan {
+            entries: 1,
+            key_bytes: 8,
+            value_bytes,
+            expiring: 0,
+            min_lsn: cp.lsn,
+            max_lsn: cp.lsn,
+            checkpoint: cp,
+        };
         match db.engine.begin_flush(plan) {
             Ok(f) => break f,
             Err(lsm::FlushError::NoSpace { .. }) if pages > 1 => pages -= 1,
@@ -554,4 +572,132 @@ fn a_merge_cleanup_out_of_room_retries_in_the_shadow_mode() {
     for (k, v) in m.acked.clone() {
         assert_eq!(db.get(&k).as_ref(), Some(&v));
     }
+}
+
+/// Everything expired by this time may go.
+struct At(u64);
+
+impl ExpiryRule for At {
+    fn now(&self) -> u64 {
+        self.0
+    }
+
+    fn may_drop(&self, _: &[u8]) -> bool {
+        true
+    }
+}
+
+/// Every key stored for a read, expired or not.
+fn stored(db: &mut Db) -> BTreeMap<Vec<u8>, Val> {
+    (0..80).filter_map(|i| db.raw(&key(i)).map(|v| (key(i), v))).collect()
+}
+
+/// A bottom level of live values, every other one under a copy above: expiring at 50 (1 modulo 4) or 90 (3 modulo 4).
+fn expiring_above() -> Db {
+    let mut db = Db::format_with(config(layout(8, 64, 1024)), Opts { compact: false, ..Opts::tiny() });
+    for i in 0..80 {
+        // Of the bottom's own, some expire at 90 too.
+        let e = if i % 8 == 6 { 90 } else { 0 };
+        db.write_batch(&[(&key(i), Op::PutEx(&value(i, 0, 900), e))]).unwrap();
+    }
+    db.flush().unwrap();
+    db.compact(true).unwrap().unwrap();
+    assert!(db.engine.version().level(BOTTOM).len() >= 3);
+    for i in (1..80).step_by(2) {
+        let e = if i % 4 == 1 { 50 } else { 90 };
+        db.write_batch(&[(&key(i), Op::PutEx(&value(i, 1, 300), e))]).unwrap();
+    }
+    db.flush().unwrap();
+    db
+}
+
+/// A merge-mode cleanup that dropped expired winners (and the live copies under them) in its first range is abandoned;
+/// the clock moves past more expiries, and the resumed one takes the shadow mode: no copy under an expired value comes
+/// back, then or when a later merge drops the expired values above.
+#[test]
+fn a_merge_cleanup_that_dropped_expired_values_resumes_in_the_shadow_mode() {
+    let mut db = expiring_above();
+    let before = stored(&mut db);
+    let mut c = db.engine.begin_cleanup(0, None).unwrap().unwrap();
+    assert!(c.cleanup().unwrap().merge);
+    let mut outs = Vec::new();
+    assert!(step_cleanup_under(&mut db, &mut c, 1, &mut outs, &At(60)).unwrap().is_none());
+    let after = c.cleanup_resume().expect("a range was done");
+    c.abandon(&mut db.engine);
+    // The done range lost its expired keys at the bottom: only the expired copies above are left of them.
+    let bottom: Vec<Vec<u8>> =
+        db.table_entries().into_iter().filter(|e| usize::from(e.1) == BOTTOM).map(|e| e.2).collect();
+    let gone: Vec<u64> = (0..80).filter(|&i| !bottom.contains(&key(i))).collect();
+    assert!(gone.len() >= 2 && gone.iter().all(|i| i % 4 == 1 && key(*i) <= after), "{gone:?}");
+    assert!(stored(&mut db) == before, "the tables above answer as before");
+
+    let mut c = db.engine.begin_cleanup(0, Some(&after)).unwrap().unwrap();
+    let p = c.cleanup().unwrap();
+    assert!(!p.merge && p.resumed >= 1, "{p:?}");
+    let d = step_cleanup_under(&mut db, &mut c, usize::MAX, &mut outs, &At(100)).unwrap().unwrap();
+    c.abandon(&mut db.engine);
+    assert!(!d.cleanup.unwrap().dropped && !db.engine.version().level(0).is_empty());
+    db.engine.reclaim();
+    db.check_extents();
+    let now = stored(&mut db);
+    for i in 0..80u64 {
+        let (k, was) = (key(i), &before[&key(i)]);
+        // Only the bottom's own expired values may be gone (those of the done range, judged at 60, are still there).
+        match now.get(&k) {
+            Some(v) => assert!(v == was && (i % 8 != 6 || k <= after), "key {i}"),
+            None => assert!(i % 8 == 6 && k > after, "key {i} is lost"),
+        }
+    }
+    // The tables above go down: their expired values with them, and nothing under them shows.
+    let mut c = db.engine.begin_compaction(true).unwrap().unwrap();
+    step_cleanup_under(&mut db, &mut c, usize::MAX, &mut outs, &At(100)).unwrap().unwrap();
+    c.abandon(&mut db.engine);
+    assert!(db.engine.version().level(0).is_empty());
+    let now = stored(&mut db);
+    for i in 0..80u64 {
+        let got = now.get(&key(i));
+        match i {
+            // All of these had expired above: neither they nor the live copies under them.
+            _ if i % 2 == 1 => assert!(got.is_none(), "a copy of key {i} came back"),
+            // The bottom's own expired ones may stay until a merge reaches them.
+            _ if i % 8 == 6 => assert!(got.is_none_or(|v| *v == before[&key(i)]), "key {i}"),
+            _ => assert!(got == before.get(&key(i)), "key {i} is lost"),
+        }
+    }
+    db.check_levels();
+}
+
+/// A shadow pass to its end, then the clock passes every expiry above: a second pass over the same tables reads the
+/// same and loses nothing (whether one is worth it is not checked here).
+#[test]
+fn a_second_shadow_pass_after_the_tables_above_expired_changes_no_read() {
+    let mut db = expiring_above();
+    let mut outs = Vec::new();
+    let mut last = None;
+    for now in [40, 100] {
+        let before = stored(&mut db);
+        assert_eq!(before.len(), 80);
+        let above = db.engine.version().level(0).iter().map(|t| t.meta().max_expiry).max().unwrap();
+        assert_eq!(above <= now, now == 100, "the clock passes the tables' last expiry");
+        let keep = db.shadow_keep().unwrap();
+        let mut c = db.engine.begin_cleanup(keep, None).unwrap().unwrap();
+        assert!(!c.cleanup().unwrap().merge);
+        let d = step_cleanup_under(&mut db, &mut c, usize::MAX, &mut outs, &At(now)).unwrap().unwrap();
+        c.abandon(&mut db.engine);
+        assert!(!d.cleanup.unwrap().dropped);
+        db.engine.reclaim();
+        db.check_extents();
+        db.check_levels();
+        let after = stored(&mut db);
+        for (k, v) in &before {
+            // Only the bottom's own expired values may go.
+            let own = v.expiry == 90 && v.data.len() == 900;
+            assert!(after.get(k) == Some(v) || (now == 100 && own && !after.contains_key(k)), "at {now}");
+        }
+        assert_eq!(after.len(), if now == 100 { 70 } else { 80 });
+        last = Some(after);
+    }
+    let image = db.disk.crash(CrashMode::LoseAll);
+    let mut back = Db::recover_with(*db.engine.config(), image, db.opts).unwrap();
+    assert!(Some(stored(&mut back)) == last, "a restart differs");
 }

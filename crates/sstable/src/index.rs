@@ -14,10 +14,10 @@ pub struct Index<'a> {
     block: Block<'a>,
 }
 
-/// Decodes an index value: `page`, `pages` as varints, nothing else.
+/// Decodes an index value: `page`, `pages` as varints, nothing else (no expiry either).
 fn handle_of(e: &RawEntry<'_>) -> Result<BlockHandle, Error> {
     const BAD: Error = Error::Malformed("index entry is not a block handle");
-    let Lookup::Value(v) = e.value else { return Err(BAD) };
+    let Lookup::Value { data: v, expiry: 0 } = e.value else { return Err(BAD) };
     let mut p = 0;
     let page = get_varint(v, &mut p).ok_or(BAD)?;
     let pages = get_varint(v, &mut p).ok_or(BAD)?;

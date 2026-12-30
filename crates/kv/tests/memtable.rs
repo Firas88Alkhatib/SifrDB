@@ -345,7 +345,7 @@ fn flush_order_sorts_in_steps_and_plans() {
                 (
                     k.to_vec(),
                     match v {
-                        lsm::Lookup::Value(v) => Some(v.to_vec()),
+                        lsm::Lookup::Value { data, .. } => Some(data.to_vec()),
                         lsm::Lookup::Deleted => None,
                     },
                 )

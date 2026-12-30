@@ -34,6 +34,9 @@ fuzz_target!(|data: &[u8]| {
         tombstones: 0,
         min_lsn: 0,
         max_lsn: 0,
+        expiring: 0,
+        min_expiry: 0,
+        max_expiry: 0,
         hash_seed,
     };
     if mode & 1 == 0 {

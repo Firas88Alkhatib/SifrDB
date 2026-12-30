@@ -1,21 +1,15 @@
-//! Differential: entries split from the input (`sifrdb_fuzz::split_entries`), options from its first bytes, built
-//! into a table with `sstable::Builder`, opened and compared with a `BTreeMap`: every key's `get`, absent neighbours
-//! of every key, the full iteration, seeks, smallest and largest, the footer's counts, every block validating.
+//! Differential: entries split from the input (`sifrdb_fuzz::split_entries`), options from its first bytes, built into
+//! a table with `sstable::Builder`, opened and compared with a `BTreeMap`: every key's `get`, absent neighbours of
+//! every key, the full iteration, seeks, smallest and largest, the footer's counts (tombstones, expiries), every block
+//! validating.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use sifrdb_fuzz::{Entries, Reader, crc, split_entries};
+use sifrdb_fuzz::{Entries, Reader, Val, crc, owned, split_entries};
 use sstable::{Builder, Lookup, MAX_BITS_PER_KEY, Options, Table};
 
-fn owned(v: Lookup<'_>) -> Option<Vec<u8>> {
-    match v {
-        Lookup::Value(v) => Some(v.to_vec()),
-        Lookup::Deleted => None,
-    }
-}
-
-fn get(t: &Table<'_>, k: &[u8]) -> Option<Option<Vec<u8>>> {
+fn get(t: &Table<'_>, k: &[u8]) -> Option<Val> {
     t.get(k).unwrap_or_else(|e| panic!("get({k:?}): {e}")).map(owned)
 }
 
@@ -40,7 +34,7 @@ fuzz_target!(|data: &[u8]| {
     let mut b = Builder::new(opts).expect("valid options");
     let mut out = Vec::new();
     for (k, v) in &entries {
-        let v = v.as_deref().map_or(Lookup::Deleted, Lookup::Value);
+        let v = v.as_ref().map_or(Lookup::Deleted, |(d, e)| Lookup::Value { data: d, expiry: e.unwrap_or(0) });
         b.add(&mut out, k, v).expect("keys in order, entries small");
     }
     let f = b.finish(&mut out, 3, 5).expect("a non-empty table");
@@ -48,6 +42,9 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(*t.footer(), f);
     assert_eq!(f.entries, entries.len() as u64);
     assert_eq!(f.tombstones, entries.values().filter(|v| v.is_none()).count() as u64);
+    let expiries: Vec<u64> = entries.values().filter_map(|v| v.as_ref()?.1).collect();
+    let bounds = (expiries.iter().min().copied().unwrap_or(0), expiries.iter().max().copied().unwrap_or(0));
+    assert_eq!((f.expiring, (f.min_expiry, f.max_expiry)), (expiries.len() as u64, bounds));
     assert_eq!((f.table_id, f.min_lsn, f.max_lsn), (table_id, 3, 5));
     for i in 0..t.index().len() {
         t.block(i).expect("a built block decodes").validate().expect("a built block validates");

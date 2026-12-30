@@ -188,19 +188,36 @@ pub fn fix_sst_table(crc: Crc32c, image: &mut [u8]) {
     }
 }
 
-/// An SSTable's entries: key to value (`None`: a tombstone).
-pub type Entries = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+/// An SSTable entry's value: its bytes and its expiry if it has one, or `None`, a tombstone.
+pub type Val = Option<(Vec<u8>, Option<u64>)>;
 
-/// Splits fuzz bytes into entries: per entry, a byte of the previous key to keep (modulo its length plus one), a
-/// suffix length byte and the suffix, then a value byte: 0 a tombstone, 1..=200 a value of that many bytes read from
-/// the input, else a large value (one byte repeated, up to about 3 pages, so large-entry blocks are cheap to reach).
-/// Duplicate keys keep the last value. At most `max` entries.
+/// A borrowed [`Val`].
+pub type ValRef<'a> = Option<(&'a [u8], Option<u64>)>;
+
+/// `v`, owned. An expiry of 0 stands for none in [`sstable::Lookup`]; that the decoders never take a stored 0 for one
+/// is `crates/sstable`'s own test.
+pub fn owned(v: sstable::Lookup<'_>) -> Val {
+    match v {
+        sstable::Lookup::Value { data, expiry } => Some((data.to_vec(), (expiry != 0).then_some(expiry))),
+        sstable::Lookup::Deleted => None,
+    }
+}
+
+/// An SSTable's entries: key to value or tombstone.
+pub type Entries = BTreeMap<Vec<u8>, Val>;
+
+/// Splits fuzz bytes into entries: per entry, a byte of the previous key to keep (modulo its length plus one), a suffix
+/// length byte (bit 7: a value has an expiry) and the suffix, then a value byte: 0 a tombstone, 1..=200 a value of that
+/// many bytes read from the input, else a large value (one byte repeated, up to about 3 pages, so large-entry blocks
+/// are cheap to reach); then the expiry if any (8 bytes; 0 is taken as 1). Duplicate keys keep the last value. At most
+/// `max` entries.
 pub fn split_entries(r: &mut Reader<'_>, max: usize) -> Entries {
     let mut out = Entries::new();
     let mut prev: Vec<u8> = Vec::new();
     while !r.is_empty() && out.len() < max {
         let keep = usize::from(r.u8()) % (prev.len() + 1);
-        let n = usize::from(r.u8() % 24);
+        let n = r.u8();
+        let (has_expiry, n) = (n & 0x80 != 0, usize::from(n & 0x7F) % 24);
         let mut key = prev[..keep].to_vec();
         key.extend_from_slice(r.bytes(n));
         let value = match r.u8() {
@@ -211,6 +228,7 @@ pub fn split_entries(r: &mut Reader<'_>, max: usize) -> Entries {
                 Some(vec![n; len])
             }
         };
+        let value = value.map(|v| (v, has_expiry.then(|| r.u64().max(1))));
         prev.clone_from(&key);
         out.insert(key, value);
     }
@@ -218,19 +236,23 @@ pub fn split_entries(r: &mut Reader<'_>, max: usize) -> Entries {
 }
 
 /// The input bytes `split_entries` reads back as `entries` (each key written with no kept prefix).
-pub fn join_entries(entries: &[(&[u8], Option<&[u8]>)]) -> Vec<u8> {
+pub fn join_entries(entries: &[(&[u8], ValRef<'_>)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (k, v) in entries {
         assert!(k.len() < 24);
-        out.extend_from_slice(&[0, k.len() as u8]);
+        let expiry = v.and_then(|v| v.1);
+        out.extend_from_slice(&[0, k.len() as u8 | if expiry.is_some() { 0x80 } else { 0 }]);
         out.extend_from_slice(k);
         match v {
             None => out.push(0),
-            Some(v) => {
+            Some((v, _)) => {
                 assert!(v.len() < 200);
                 out.push(v.len() as u8 + 1);
                 out.extend_from_slice(v);
             }
+        }
+        if let Some(e) = expiry {
+            out.extend_from_slice(&e.to_le_bytes());
         }
     }
     out

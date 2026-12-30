@@ -1,23 +1,16 @@
-//! The table against a `BTreeMap` model: random sorted sets (shared prefixes, empty keys, tombstones, values around a
-//! page and larger, large keys) under random options; every present key gets its value or tombstone, absent keys
-//! (random ones and the neighbours of present ones) are absent, iteration and seeks (with a few steps after each)
-//! match the model, every block validates, the footer's counts match. Also: the SSE4.2 CRC builds the same bytes.
-//! Skipped under miri (too slow; proptest persists failures to files).
+//! The table against a `BTreeMap` model: random sorted sets (shared prefixes, empty keys, tombstones, expiries, values
+//! around a page and larger, large keys) under random options; every present key gets its value or tombstone, absent
+//! keys (random ones and the neighbours of present ones) are absent, iteration and seeks (with a few steps after each)
+//! match the model, every block validates, the footer's counts and expiry range match. Also: the SSE4.2 CRC builds the
+//! same bytes. Skipped under miri (too slow; proptest persists failures to files).
 
 #![cfg(not(miri))]
 
 mod common;
 
-use common::{CRC, Model, build, key, lookup, model, options};
+use common::{CRC, Model, build, expiry, key, lookup, model, options, owned};
 use proptest::prelude::*;
-use sstable::{Crc32c, Lookup, Options, Table};
-
-fn owned(l: Lookup<'_>) -> Option<Vec<u8>> {
-    match l {
-        Lookup::Value(v) => Some(v.to_vec()),
-        Lookup::Deleted => None,
-    }
-}
+use sstable::{Crc32c, Options, Table};
 
 /// Keys next to present ones: one byte longer or shorter, last byte changed.
 fn neighbours(m: &Model) -> Vec<Vec<u8>> {
@@ -41,6 +34,10 @@ fn check(opts: Options, m: &Model, probes: &[Vec<u8>]) -> Result<(), TestCaseErr
     let t = Table::open(CRC, &bytes).unwrap();
     prop_assert_eq!(f.entries, m.len() as u64);
     prop_assert_eq!(f.tombstones, m.values().filter(|v| v.is_none()).count() as u64);
+    let expiries: Vec<u64> = m.values().flatten().map(|v| v.1).filter(|&e| e != 0).collect();
+    prop_assert_eq!(f.expiring, expiries.len() as u64);
+    prop_assert_eq!(f.min_expiry, expiries.iter().copied().min().unwrap_or(0));
+    prop_assert_eq!(f.max_expiry, expiries.iter().copied().max().unwrap_or(0));
     prop_assert_eq!(t.smallest().unwrap(), m.keys().next().unwrap().as_slice());
     prop_assert_eq!(t.largest().unwrap(), m.keys().next_back().unwrap().as_slice());
     let mut blocks = 0;
@@ -101,7 +98,7 @@ proptest! {
         opts in options(),
         m in prop::collection::btree_map(
             prop::collection::vec(any::<u8>(), 0..6),
-            prop::option::of(prop::collection::vec(any::<u8>(), 0..30)),
+            prop::option::of((prop::collection::vec(any::<u8>(), 0..30), expiry())),
             1..1500,
         ),
         probes in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..6), 0..100),
@@ -118,7 +115,12 @@ fn sse42_builds_the_same_table() {
     // SAFETY: just detected.
     let hw = unsafe { Crc32c::sse42() };
     let m: Model = (0..3000u32)
-        .map(|i| (format!("key{i:06}").into_bytes(), (i % 7 != 0).then(|| vec![i as u8; (i % 300) as usize])))
+        .map(|i| {
+            (
+                format!("key{i:06}").into_bytes(),
+                (i % 7 != 0).then(|| (vec![i as u8; (i % 300) as usize], u64::from(i % 3))),
+            )
+        })
         .collect();
     let (a, _) = build(Options::new(5, 3000, CRC), &m);
     let (b, _) = build(Options::new(5, 3000, hw), &m);

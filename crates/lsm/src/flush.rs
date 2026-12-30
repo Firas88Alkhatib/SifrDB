@@ -9,7 +9,7 @@
 
 use alloc::{rc::Rc, vec::Vec};
 
-use sstable::{BuildError, Builder, Footer, Lookup, Options, PAGE, Sink};
+use sstable::{BuildError, Builder, EXPIRY_BYTES, Footer, Lookup, Options, PAGE, Sink};
 
 use crate::{
     Bound, Checkpoint, Edit, Engine, Extent, Io, OwnedBound, TableEdit, TableMeta,
@@ -22,9 +22,11 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlushPlan {
     pub entries: u64,
-    /// Bytes of all keys, and of all values (tombstones count 0).
+    /// Bytes of all keys, and of all values (tombstones count 0; expiries not included).
     pub key_bytes: u64,
     pub value_bytes: u64,
+    /// Entries with an expiry (8 more bytes each).
+    pub expiring: u64,
     /// The entries' LSN range (stored in the footer; `min_lsn <= max_lsn <= checkpoint.lsn` when there are entries).
     pub min_lsn: u64,
     pub max_lsn: u64,
@@ -40,7 +42,8 @@ impl FlushPlan {
     /// the lower bound.
     pub fn page_bounds(&self, bits_per_key: u8) -> (u64, u64) {
         let page = PAGE as u64;
-        let entry_bytes = self.key_bytes.saturating_add(self.value_bytes);
+        let expiry_bytes = self.expiring.saturating_mul(EXPIRY_BYTES as u64);
+        let entry_bytes = self.key_bytes.saturating_add(self.value_bytes).saturating_add(expiry_bytes);
         let data_max = entry_bytes.saturating_add(24 * self.entries).div_ceil(page).saturating_mul(3).saturating_add(2);
         // One index entry per block: a separator at most the block's last key plus a byte, a handle, varints.
         let index_max = self.key_bytes.saturating_add(data_max.saturating_mul(32)).saturating_add(16).div_ceil(page);
@@ -198,19 +201,23 @@ struct Split {
     filter_pages: u64,
 }
 
-/// Pages of a data block holding one entry of `key` and `value` bytes (as `compact::entry_pages`).
-fn entry_pages(key: usize, value: usize) -> u64 {
-    (15 + key + value + 4 + 12).div_ceil(PAGE) as u64
+/// Pages of an entry's block if it is alone in one: three varints (a tag is at most 5 bytes), `key` bytes, `stored`
+/// bytes ([`Lookup::stored_len`]: the value and its expiry), a restart, the trailer. Never less than `sstable`
+/// writes.
+pub(crate) fn entry_pages(key: usize, stored: usize) -> u64 {
+    (15 + key + stored + 4 + 12).div_ceil(PAGE) as u64
 }
 
-/// Pages of a filter for `keys` keys at `bits` bits per key.
-fn filter_pages(keys: u64, bits: u8) -> u64 {
+/// Pages of a filter for `keys` keys at `bits` bits per key (as `sstable` sizes it).
+pub(crate) fn filter_pages(keys: u64, bits: u8) -> u64 {
     let blocks = keys.saturating_mul(u64::from(bits)).div_ceil(512).max(1);
     blocks.saturating_mul(64).saturating_add(4).div_ceil(PAGE as u64)
 }
 
 /// Pages of an index over at most `data` data pages whose keys are at most `max_key` bytes.
-fn index_pages(data: u64, max_key: usize) -> u64 {
+pub(crate) fn index_pages(data: u64, max_key: usize) -> u64 {
+    // One entry per block (a block is at least a page): separator of at most the key plus a byte, three varints, a
+    // handle of two varints (never an expiry), a restart; then the trailer.
     data.saturating_mul(max_key as u64 + 1 + 15 + 10 + 4).saturating_add(12).div_ceil(PAGE as u64).max(1)
 }
 
@@ -367,12 +374,12 @@ impl Flush {
         if !self.sink.buf.is_empty() {
             return Err(FlushError::Pending);
         }
-        let vlen = if let Lookup::Value(v) = value { v.len() } else { 0 };
+        let stored = value.stored_len();
         if let (Some(sp), Some(b)) = (self.split.as_ref(), self.builder.as_ref())
             && b.entries() == 0
         {
             // A part's first entry: its run must hold it alone.
-            let data = entry_pages(key.len(), vlen) + sstable::MAX_SMALL_PAGES as u64;
+            let data = entry_pages(key.len(), stored) + sstable::MAX_SMALL_PAGES as u64;
             let needed = data + index_pages(data, key.len()) + sp.filter_pages + 1;
             if needed >= self.extent.pages {
                 self.phase = Phase::Failed;
@@ -382,7 +389,7 @@ impl Flush {
         if let (Some(sp), Some(b)) = (self.split.as_ref(), self.builder.as_ref())
             && b.entries() > 0
         {
-            let data = u64::from(b.pages_written()) + sp.open_block + entry_pages(key.len(), vlen);
+            let data = u64::from(b.pages_written()) + sp.open_block + entry_pages(key.len(), stored);
             let index = index_pages(data, sp.max_key.max(key.len()));
             if data + index + sp.filter_pages >= self.extent.pages {
                 // The part ends here: its last pages are staged, and once written (`io_done`) the next part
@@ -433,7 +440,7 @@ impl Flush {
         if let Some(sp) = self.split.as_mut() {
             sp.added += 1;
             sp.max_key = sp.max_key.max(key.len());
-            let pages = entry_pages(key.len(), vlen);
+            let pages = entry_pages(key.len(), stored);
             sp.open_block = if pages > 1 { pages } else { sstable::MAX_SMALL_PAGES as u64 };
         }
         Ok(())
@@ -769,6 +776,9 @@ pub(crate) fn open_staged(
         tombstones: footer.tombstones,
         min_lsn: footer.min_lsn,
         max_lsn: footer.max_lsn,
+        expiring: footer.expiring,
+        min_expiry: footer.min_expiry,
+        max_expiry: footer.max_expiry,
         footer_crc: crc,
         smallest: smallest.as_bound(),
         largest: largest.as_bound(),

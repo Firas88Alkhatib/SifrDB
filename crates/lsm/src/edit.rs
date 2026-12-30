@@ -14,7 +14,7 @@ pub const MAX_LEVEL: u8 = 6;
 pub const MIN_TABLE_PAGES: u64 = 4;
 
 /// Bytes of an encoded [`Edit::AddTable`] before its two bounds.
-const ADD_FIXED: usize = 1 + 8 + 1 + 8 + 8 + 8 + 8 + 8 + 8 + 4;
+const ADD_FIXED: usize = 1 + 8 + 1 + 9 * 8 + 4;
 
 /// Longest encoded edit: an [`Edit::AddTable`] with two full bounds.
 pub const MAX_EDIT: usize = ADD_FIXED + 2 * (3 + MAX_BOUND);
@@ -118,6 +118,11 @@ pub struct TableEdit<'a> {
     pub tombstones: u64,
     pub min_lsn: u64,
     pub max_lsn: u64,
+    /// Entries with an expiry, and their smallest and largest expiry (0 without any), as in the footer
+    /// ([`sstable::expiry_counts_ok`]).
+    pub expiring: u64,
+    pub min_expiry: u64,
+    pub max_expiry: u64,
     /// The footer page's CRC (its last 4 bytes): recovery checks the table on disk is this one.
     pub footer_crc: u32,
     pub smallest: Bound<'a>,
@@ -134,6 +139,9 @@ pub struct TableMeta {
     pub tombstones: u64,
     pub min_lsn: u64,
     pub max_lsn: u64,
+    pub expiring: u64,
+    pub min_expiry: u64,
+    pub max_expiry: u64,
     pub footer_crc: u32,
     pub smallest: OwnedBound,
     pub largest: OwnedBound,
@@ -149,6 +157,9 @@ impl TableMeta {
             tombstones: self.tombstones,
             min_lsn: self.min_lsn,
             max_lsn: self.max_lsn,
+            expiring: self.expiring,
+            min_expiry: self.min_expiry,
+            max_expiry: self.max_expiry,
             footer_crc: self.footer_crc,
             smallest: self.smallest.as_bound(),
             largest: self.largest.as_bound(),
@@ -171,6 +182,9 @@ impl TableMeta {
             tombstones: e.tombstones,
             min_lsn: e.min_lsn,
             max_lsn: e.max_lsn,
+            expiring: e.expiring,
+            min_expiry: e.min_expiry,
+            max_expiry: e.max_expiry,
             footer_crc: e.footer_crc,
             smallest: own(e.smallest)?,
             largest: own(e.largest)?,
@@ -241,7 +255,8 @@ pub fn encode(e: &Edit<'_>, out: &mut Vec<u8>) {
             out.push(TAG_ADD);
             out.extend_from_slice(&t.id.to_le_bytes());
             out.push(t.level);
-            for v in [t.extent.page, t.extent.pages, t.entries, t.tombstones, t.min_lsn, t.max_lsn] {
+            let counts = [t.entries, t.tombstones, t.min_lsn, t.max_lsn, t.expiring, t.min_expiry, t.max_expiry];
+            for v in [t.extent.page, t.extent.pages].into_iter().chain(counts) {
                 out.extend_from_slice(&v.to_le_bytes());
             }
             out.extend_from_slice(&t.footer_crc.to_le_bytes());
@@ -336,6 +351,7 @@ pub fn decode(b: &[u8]) -> Result<Edit<'_>, DecodeError> {
             let level = r.u8()?;
             let extent = Extent { page: r.u64()?, pages: r.u64()? };
             let (entries, tombstones, min_lsn, max_lsn) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+            let (expiring, min_expiry, max_expiry) = (r.u64()?, r.u64()?, r.u64()?);
             let footer_crc = r.u32()?;
             let (smallest, largest) = (r.bound()?, r.bound()?);
             if level > MAX_LEVEL {
@@ -347,8 +363,11 @@ pub fn decode(b: &[u8]) -> Result<Edit<'_>, DecodeError> {
             {
                 return Err(DecodeError::Field("table extent"));
             }
-            if entries == 0 || tombstones > entries || min_lsn > max_lsn {
+            if entries == 0 || min_lsn > max_lsn {
                 return Err(DecodeError::Field("table counts or LSN range"));
+            }
+            if !sstable::expiry_counts_ok(entries, tombstones, expiring, min_expiry, max_expiry) {
+                return Err(DecodeError::Field("table tombstone and expiry counts or expiry range"));
             }
             if largest.is_below(smallest.key) {
                 return Err(DecodeError::Field("smallest key above the largest"));
@@ -361,6 +380,9 @@ pub fn decode(b: &[u8]) -> Result<Edit<'_>, DecodeError> {
                 tombstones,
                 min_lsn,
                 max_lsn,
+                expiring,
+                min_expiry,
+                max_expiry,
                 footer_crc,
                 smallest,
                 largest,
@@ -602,6 +624,9 @@ mod tests {
             tombstones: 3,
             min_lsn: 10,
             max_lsn: 60,
+            expiring: 4,
+            min_expiry: 1_800_000_000_000,
+            max_expiry: u64::MAX,
             footer_crc: 0xDEAD_BEEF,
             smallest,
             largest,
@@ -660,8 +685,15 @@ mod tests {
         bad(Edit::AddTable(TableEdit { extent: Extent { page: 0, pages: 3 }, ..ok }), "too few pages");
         bad(Edit::AddTable(TableEdit { extent: Extent { page: 0, pages: 1 << 32 }, ..ok }), "too many pages");
         bad(Edit::AddTable(TableEdit { extent: Extent { page: u64::MAX - 3, pages: 4 }, ..ok }), "overflow");
-        bad(Edit::AddTable(TableEdit { entries: 0, tombstones: 0, ..ok }), "no entries");
-        bad(Edit::AddTable(TableEdit { tombstones: 51, ..ok }), "tombstones");
+        let plain = TableEdit { expiring: 0, min_expiry: 0, max_expiry: 0, ..ok };
+        bad(Edit::AddTable(TableEdit { entries: 0, tombstones: 0, ..plain }), "no entries");
+        bad(Edit::AddTable(TableEdit { tombstones: 51, ..plain }), "tombstones");
+        bad(Edit::AddTable(TableEdit { tombstones: 47, ..ok }), "tombstones and expiries");
+        bad(Edit::AddTable(TableEdit { tombstones: u64::MAX, ..ok }), "tombstones and expiries overflow");
+        bad(Edit::AddTable(TableEdit { expiring: 0, ..ok }), "an expiry range without expiries");
+        bad(Edit::AddTable(TableEdit { max_expiry: 1, ..plain }), "a largest expiry without expiries");
+        bad(Edit::AddTable(TableEdit { min_expiry: 0, ..ok }), "an expiry of 0");
+        bad(Edit::AddTable(TableEdit { min_expiry: 9, max_expiry: 8, ..ok }), "smallest expiry above the largest");
         bad(Edit::AddTable(TableEdit { min_lsn: 61, ..ok }), "LSN range");
         bad(Edit::AddTable(TableEdit { smallest: Bound::of(b"c"), ..ok }), "smallest above largest");
         bad(Edit::AddTable(TableEdit { smallest: Bound { key: b"a", truncated: true }, ..ok }), "short cut bound");
@@ -676,7 +708,8 @@ mod tests {
         // Valid edge values.
         let edge = TableEdit {
             extent: Extent { page: u64::MAX - u64::from(u32::MAX), pages: u64::from(u32::MAX) },
-            tombstones: 50,
+            tombstones: 46,
+            min_expiry: u64::MAX,
             min_lsn: 60,
             level: MAX_LEVEL,
             ..ok

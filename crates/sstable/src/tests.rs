@@ -19,7 +19,7 @@ fn build(o: Options, entries: &[(&[u8], Option<&[u8]>)]) -> (Vec<u8>, Footer) {
     let mut out = Vec::new();
     let mut b = Builder::new(o).unwrap();
     for (k, v) in entries {
-        b.add(&mut out, k, v.map_or(Lookup::Deleted, Lookup::Value)).unwrap();
+        b.add(&mut out, k, v.map_or(Lookup::Deleted, Lookup::plain)).unwrap();
     }
     let f = b.finish(&mut out, 1, 9).unwrap();
     assert_eq!(out.len(), f.total_pages as usize * PAGE);
@@ -27,7 +27,7 @@ fn build(o: Options, entries: &[(&[u8], Option<&[u8]>)]) -> (Vec<u8>, Footer) {
 }
 
 fn val(b: &[u8]) -> Option<Lookup<'_>> {
-    Some(Lookup::Value(b))
+    Some(Lookup::plain(b))
 }
 
 fn all(t: &Table<'_>) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
@@ -36,7 +36,7 @@ fn all(t: &Table<'_>) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
     let mut v = Vec::new();
     while it.valid() {
         let value = match it.value().unwrap() {
-            Lookup::Value(x) => Some(x.to_vec()),
+            Lookup::Value { data: x, .. } => Some(x.to_vec()),
             Lookup::Deleted => None,
         };
         v.push((it.key().to_vec(), value));
@@ -132,10 +132,10 @@ fn empty_key_empty_value_and_tombstones() {
     assert_eq!(all(&t).len(), 4);
 }
 
-/// A first entry of `key` "k" and `v` value bytes is `3 + (varint of v + 1) + 1 + v` bytes; with one restart and
+/// A first entry of `key` "k" and `v` value bytes is `2 + (varint of 2 v + 1) + 1 + v` bytes; with one restart and
 /// the trailer it takes `entry + 16` of the block.
 fn one_entry_block_len(v: usize) -> usize {
-    3 + varint_len(v as u32 + 1) - 1 + 1 + v + 16
+    3 + varint_len(2 * v as u32 + 1) - 1 + 1 + v + 16
 }
 
 #[test]
@@ -226,11 +226,11 @@ fn large_values_get_their_own_blocks() {
 fn out_of_order_and_duplicates_change_nothing() {
     let mut out = Vec::new();
     let mut b = Builder::new(opts(4)).unwrap();
-    b.add(&mut out, b"b", Lookup::Value(b"1")).unwrap();
-    assert_eq!(b.add(&mut out, b"b", Lookup::Value(b"2")), Err(BuildError::OutOfOrder));
+    b.add(&mut out, b"b", Lookup::plain(b"1")).unwrap();
+    assert_eq!(b.add(&mut out, b"b", Lookup::plain(b"2")), Err(BuildError::OutOfOrder));
     assert_eq!(b.add(&mut out, b"a", Lookup::Deleted), Err(BuildError::OutOfOrder));
     assert_eq!(b.add(&mut out, b"", Lookup::Deleted), Err(BuildError::OutOfOrder));
-    b.add(&mut out, b"c", Lookup::Value(b"3")).unwrap();
+    b.add(&mut out, b"c", Lookup::plain(b"3")).unwrap();
     assert_eq!(b.entries(), 2);
     b.finish(&mut out, 1, 9).unwrap();
     let (reference, _) = build(opts(4), &[(b"b", Some(b"1")), (b"c", Some(b"3"))]);
@@ -244,8 +244,8 @@ fn too_large_entry_is_refused() {
     let huge = vec![0u8; MAX_ENTRY + 1];
     let mut out = Vec::new();
     let mut b = Builder::new(opts(1)).unwrap();
-    assert_eq!(b.add(&mut out, b"k", Lookup::Value(&huge)), Err(BuildError::TooLarge));
-    assert_eq!(b.add(&mut out, &huge[..MAX_ENTRY], Lookup::Value(b"x")), Err(BuildError::TooLarge));
+    assert_eq!(b.add(&mut out, b"k", Lookup::plain(&huge)), Err(BuildError::TooLarge));
+    assert_eq!(b.add(&mut out, &huge[..MAX_ENTRY], Lookup::plain(b"x")), Err(BuildError::TooLarge));
     assert_eq!(b.add(&mut out, &huge, Lookup::Deleted), Err(BuildError::TooLarge));
     assert_eq!(b.entries(), 0);
     assert!(out.is_empty());
@@ -290,17 +290,17 @@ fn a_sink_error_poisons_the_builder() {
     let value = [0u8; 5000];
     let mut sink = FailAt(0, Vec::new());
     let mut b = Builder::new(opts(3)).unwrap();
-    b.add(&mut sink, b"a", Lookup::Value(&value)).unwrap();
+    b.add(&mut sink, b"a", Lookup::plain(&value)).unwrap();
     // The second entry starts a block: the first goes to the sink, which fails.
-    assert_eq!(b.add(&mut sink, b"b", Lookup::Value(&value)), Err(BuildError::Sink("disk on fire")));
-    assert_eq!(b.add(&mut sink, b"c", Lookup::Value(&value)), Err(BuildError::Poisoned));
+    assert_eq!(b.add(&mut sink, b"b", Lookup::plain(&value)), Err(BuildError::Sink("disk on fire")));
+    assert_eq!(b.add(&mut sink, b"c", Lookup::plain(&value)), Err(BuildError::Poisoned));
     assert_eq!(b.finish(&mut sink, 0, 0), Err(BuildError::Poisoned));
     // Each of finish's writes failing.
     for n in 1..=4 {
         let mut sink = FailAt(n, Vec::new());
         let mut b = Builder::new(opts(3)).unwrap();
-        b.add(&mut sink, b"a", Lookup::Value(&value)).unwrap();
-        b.add(&mut sink, b"b", Lookup::Value(&value)).unwrap();
+        b.add(&mut sink, b"a", Lookup::plain(&value)).unwrap();
+        b.add(&mut sink, b"b", Lookup::plain(&value)).unwrap();
         assert_eq!(b.finish(&mut sink, 0, 0), Err(BuildError::Sink("disk on fire")), "{n}");
     }
 }
@@ -311,7 +311,7 @@ fn pages_stream_out_as_blocks_fill() {
     let mut out = Vec::new();
     let mut b = Builder::new(opts(100)).unwrap();
     for i in 0..100u32 {
-        b.add(&mut out, &i.to_be_bytes(), Lookup::Value(&value)).unwrap();
+        b.add(&mut out, &i.to_be_bytes(), Lookup::plain(&value)).unwrap();
         // Four 1200-byte entries don't fit a page: a block per 3 entries, written once the next starts.
         assert_eq!(b.pages_written() as usize, i as usize / 3);
         assert_eq!(out.len(), b.pages_written() as usize * PAGE);
@@ -398,7 +398,9 @@ fn footer_round_trips_and_checks_its_fields() {
         Footer::decode(CRC, &p)
     };
     assert_eq!(reencode(&|p| p[0] ^= 1), Err(Error::Magic));
-    assert_eq!(reencode(&|p| p[8] = 2), Err(Error::Version(2)));
+    for v in [0u8, 1, 3] {
+        assert_eq!(reencode(&|p| p[8] = v), Err(Error::Version(v.into())));
+    }
     assert!(matches!(reencode(&|p| p[12] = 1), Err(Error::Malformed(_))));
     assert!(matches!(reencode(&|p| p[200] = 1), Err(Error::Malformed(_))));
     assert!(matches!(reencode(&|p| p[24] += 1), Err(Error::Malformed(_))));
@@ -458,6 +460,12 @@ fn table_cursor_seeks_across_blocks_and_past_separators() {
     }
 }
 
+/// FNV-1a, to pin a whole table. Not a CRC32C: every part ends with its own, so the CRC32C of the whole table is the
+/// same for any content.
+fn fnv(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3))
+}
+
 /// The small table whose bytes `format_is_pinned` checks.
 fn pinned_table() -> Vec<u8> {
     let big = [0x5Au8; 5000];
@@ -488,12 +496,12 @@ fn format_is_pinned() {
     }
     let t = pinned_table();
     // The first entries spelled out (restart interval 2): `shared`, `unshared`, `tag`, key, value.
-    assert_eq!(&t[..12], b"\x00\x00\x0aempty key");
-    assert_eq!(&t[12..23], b"\x00\x05\x04applered");
+    assert_eq!(&t[..12], b"\x00\x00\x13empty key");
+    assert_eq!(&t[12..23], b"\x00\x05\x07applered");
     assert_eq!(&t[23..33], b"\x00\x07\x00apricot");
-    assert_eq!(&t[33..43], b"\x00\x06\xdd\x0bbanana");
-    // Data pages 0..4 (`cherry` has a block of 2), index, filter, footer; every byte pinned by a CRC.
-    assert_eq!((t.len(), CRC.checksum(&t)), (7 * PAGE, 0xb692_0837));
+    assert_eq!(&t[33..43], b"\x00\x06\xb9\x17banana");
+    // Data pages 0..4 (`cherry` has a block of 2), index, filter, footer; every byte pinned by a hash.
+    assert_eq!((t.len(), fnv(&t)), (7 * PAGE, 0xfe4be00c6c2e57e9));
 }
 
 /// Entries that cross every packing case: small ones filling and spilling pages, a large one, small ones after it.
@@ -530,14 +538,14 @@ fn refused_adds_anywhere_change_no_byte() {
         if i > 0 {
             let prev = &entries[i - 1].0;
             assert_eq!(b.add(&mut out, prev, Lookup::Deleted), Err(BuildError::OutOfOrder), "{i}");
-            assert_eq!(b.add(&mut out, b"", Lookup::Value(b"x")), Err(BuildError::OutOfOrder), "{i}");
+            assert_eq!(b.add(&mut out, b"", Lookup::plain(b"x")), Err(BuildError::OutOfOrder), "{i}");
         }
-        assert_eq!(b.add(&mut out, k, Lookup::Value(&huge)), Err(BuildError::TooLarge), "{i}");
+        assert_eq!(b.add(&mut out, k, Lookup::plain(&huge)), Err(BuildError::TooLarge), "{i}");
         let pages = b.pages_written();
         assert_eq!(out.len(), pages as usize * PAGE);
-        b.add(&mut out, k, v.as_deref().map_or(Lookup::Deleted, Lookup::Value)).unwrap();
+        b.add(&mut out, k, v.as_deref().map_or(Lookup::Deleted, Lookup::plain)).unwrap();
     }
-    assert_eq!(b.add(&mut out, b"zz", Lookup::Value(&huge)), Err(BuildError::TooLarge));
+    assert_eq!(b.add(&mut out, b"zz", Lookup::plain(&huge)), Err(BuildError::TooLarge));
     b.finish(&mut out, 1, 9).unwrap();
     assert_eq!(out, reference);
 }
@@ -547,7 +555,7 @@ fn finish_errors_then_retry() {
     let mut out = Vec::new();
     let mut b = Builder::new(opts(2)).unwrap();
     assert_eq!(b.finish(&mut out, 1, 9), Err(BuildError::Empty));
-    b.add(&mut out, b"a", Lookup::Value(b"1")).unwrap();
+    b.add(&mut out, b"a", Lookup::plain(b"1")).unwrap();
     assert_eq!(b.finish(&mut out, 10, 9), Err(BuildError::LsnRange));
     assert!(out.is_empty());
     b.add(&mut out, b"b", Lookup::Deleted).unwrap();
@@ -575,7 +583,7 @@ fn two_page_block_with_entries_across_the_page_boundary() {
         assert!(n * (700 + 6) > PAGE && n < 40, "{n}");
         for i in 0..80u32 {
             let k = format!("key{i:03}").into_bytes();
-            let want = (i % 2 == 0).then(|| Lookup::Value(&values[i as usize / 2][..]));
+            let want = (i % 2 == 0).then(|| Lookup::plain(&values[i as usize / 2][..]));
             assert_eq!(tt.get(&k).unwrap(), want, "interval {interval} key {i}");
             if (i as usize / 2) < n {
                 assert_eq!(b.get(&k).unwrap(), want);
@@ -585,7 +593,7 @@ fn two_page_block_with_entries_across_the_page_boundary() {
             let next = i.div_ceil(2) as usize;
             if next < n {
                 assert_eq!(it.key(), &keys[next][..]);
-                assert_eq!(it.value(), Some(Lookup::Value(&values[next][..])));
+                assert_eq!(it.value(), Some(Lookup::plain(&values[next][..])));
             } else {
                 assert!(!it.valid());
             }
@@ -599,7 +607,7 @@ fn two_page_block_with_entries_across_the_page_boundary() {
 fn restart_inside_the_last_entry_is_refused() {
     // Entries "apple" = "red" (0..11), "apricot" tombstone (11..19), "banana" = "" (19..28); restarts 0 and 27.
     let mut b = vec![0u8; PAGE];
-    let entries = b"\x00\x05\x04applered\x02\x05\x00ricot\x00\x06\x01banana";
+    let entries = b"\x00\x05\x07applered\x02\x05\x00ricot\x00\x06\x01banana";
     b[..entries.len()].copy_from_slice(entries);
     let tail = PAGE - 12;
     b[tail - 8..tail - 4].copy_from_slice(&0u32.to_le_bytes());
@@ -617,4 +625,249 @@ fn restart_inside_the_last_entry_is_refused() {
     // The same entries with the second restart where an entry starts are fine.
     b[tail - 4..tail].copy_from_slice(&19u32.to_le_bytes());
     assert_eq!(Block::parse(&b).unwrap().validate(), Ok(3));
+}
+
+/// Decoded by hand from the crate docs: the entries of [`pinned_table`] with expiries, one per packing case, and the
+/// footer's fields; every byte pinned by a hash. A change here is a new `FORMAT_VERSION`.
+#[test]
+fn format_with_expiries_is_pinned() {
+    let big = [0x5Au8; 5000];
+    let e = |data, expiry| Lookup::Value { data, expiry };
+    let entries: [(&[u8], Lookup<'_>); 6] = [
+        (b"", e(b"empty key", 1)),
+        (b"apple", e(b"red", 0x0102_0304_0506_0708)),
+        (b"apricot", Lookup::Deleted),
+        (b"banana", e(b"", u64::MAX)),
+        (b"cherry", e(&big, 2)),
+        (b"date", e(b"d", 0)),
+    ];
+    let o = Options { hash_seed: 0x0123_4567_89AB_CDEF, restart_interval: 2, ..Options::new(9, 6, CRC) };
+    let mut t = Vec::new();
+    let mut b = Builder::new(o).unwrap();
+    for (k, v) in entries {
+        b.add(&mut t, k, v).unwrap();
+    }
+    let f = b.finish(&mut t, 1, 9).unwrap();
+    assert_eq!(&t[..20], b"\x00\x00\x14\x01\0\0\0\0\0\0\0empty key");
+    assert_eq!(&t[20..39], b"\x00\x05\x08apple\x08\x07\x06\x05\x04\x03\x02\x01red");
+    assert_eq!(&t[39..49], b"\x00\x07\x00apricot");
+    assert_eq!(&t[49..66], b"\x00\x06\x02banana\xff\xff\xff\xff\xff\xff\xff\xff");
+    assert_eq!(t[66], 0, "padding");
+    // `cherry`: tag 2 * 5000 + 1 + 1 = 0x2712.
+    assert_eq!(&t[PAGE..PAGE + 18], b"\x00\x06\x92\x4echerry\x02\0\0\0\0\0\0\0");
+    let foot = &t[t.len() - PAGE..];
+    assert_eq!(&foot[..12], b"SIFRSST\x01\x02\0\0\0");
+    assert_eq!((read_u64(foot, 104), read_u64(foot, 112), read_u64(foot, 120)), (Some(4), Some(1), Some(u64::MAX)));
+    assert_eq!((f.expiring, f.min_expiry, f.max_expiry, f.entries, f.tombstones), (4, 1, u64::MAX, 6, 1));
+    assert_eq!((t.len(), fnv(&t)), (7 * PAGE, 0xef53c418acc2ddee));
+    let t = Table::open(CRC, &t).unwrap();
+    for (k, v) in entries {
+        assert_eq!(t.get(k), Ok(Some(v)));
+    }
+}
+
+/// Values at every length where the tag or a page count changes, with no expiry, the smallest and the largest: they
+/// read back through `get`, the cursor and `stored_len`, and `entry_len` is what the writer appends.
+#[test]
+fn expiries_round_trip_at_the_tag_edges() {
+    let lens = [0usize, 1, 62, 63, 64, 126, 127, 128, 8190, 8191, 8192, 8193, 1 << 20, (1 << 20) + 1];
+    for len in lens {
+        let data = vec![0xC3u8; len];
+        for expiry in [0, 1, 1 << 40, u64::MAX] {
+            let v = Lookup::Value { data: &data, expiry };
+            assert_eq!(v.stored_len(), len + if expiry == 0 { 0 } else { 8 });
+            let mut w = crate::block::BlockWriter::default();
+            w.reserve(len + 64, 1).unwrap();
+            w.add(0, b"key", v, true);
+            assert_eq!(w.len(), crate::block::BlockWriter::entry_len(0, b"key", v), "{len} {expiry}");
+            // `2 len + 1 (+ 1)` below 128 is one tag byte: up to 63 bytes without an expiry, 62 with one.
+            let tag = varint_len(2 * len as u32 + 1 + u32::from(expiry != 0));
+            assert_eq!(w.len(), 2 + tag + 3 + v.stored_len(), "{len} {expiry}");
+            let mut out = Vec::new();
+            let mut b = Builder::new(opts(3)).unwrap();
+            b.add(&mut out, b"a", Lookup::plain(b"1")).unwrap();
+            b.add(&mut out, b"key", v).unwrap();
+            b.add(&mut out, b"z", Lookup::Deleted).unwrap();
+            let f = b.finish(&mut out, 1, 9).unwrap();
+            assert_eq!((f.expiring, f.min_expiry, f.max_expiry), (u64::from(expiry != 0), expiry, expiry));
+            let t = Table::open(CRC, &out).unwrap();
+            assert_eq!(t.get(b"key"), Ok(Some(v)), "{len} {expiry}");
+            assert_eq!(t.get(b"z"), Ok(Some(Lookup::Deleted)));
+            let mut it = t.iter();
+            it.seek(b"b").unwrap();
+            assert_eq!((it.key(), it.value()), (&b"key"[..], Some(v)));
+            it.next().unwrap();
+            assert_eq!(it.key(), b"z");
+        }
+    }
+}
+
+/// The largest entry the format takes: its tag still fits a `u32`.
+#[test]
+fn the_largest_tag_fits() {
+    let tag = ((MAX_ENTRY as u64) << 1 | 1) + 1;
+    assert!(u32::try_from(tag).is_ok());
+    assert_eq!(varint_len(tag as u32), 5);
+}
+
+#[test]
+fn an_expiry_is_reached_at_its_time() {
+    let v = |expiry| Lookup::Value { data: b"v", expiry };
+    assert!(!v(10).is_expired(9) && v(10).is_expired(10) && v(10).is_expired(11));
+    assert!(!v(0).is_expired(0) && !v(0).is_expired(u64::MAX), "no expiry");
+    assert!(v(u64::MAX).is_expired(u64::MAX) && !v(1).is_expired(0));
+    assert!(!Lookup::Deleted.is_expired(u64::MAX));
+}
+
+/// A one-block page of `entries` (restart 0 only).
+fn raw_block(entries: &[u8]) -> Vec<u8> {
+    let mut b = vec![0u8; PAGE];
+    b[..entries.len()].copy_from_slice(entries);
+    let tail = PAGE - 12;
+    b[tail..tail + 4].copy_from_slice(&1u32.to_le_bytes());
+    b[tail + 4..tail + 8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    b
+}
+
+#[test]
+fn malformed_expiries_are_refused() {
+    let good = raw_block(b"\x00\x01\x04k\x05\0\0\0\0\0\0\0v");
+    let b = Block::parse(&good).unwrap();
+    assert_eq!(b.get(b"k"), Ok(Some(Lookup::Value { data: b"v", expiry: 5 })));
+    assert_eq!(b.validate(), Ok(1));
+    let zero = raw_block(b"\x00\x01\x04k\0\0\0\0\0\0\0\0v");
+    let b = Block::parse(&zero).unwrap();
+    assert_eq!(b.get(b"k"), Err(Error::Malformed("entry with an expiry of 0")));
+    assert_eq!(b.validate(), Err(Error::Malformed("entry with an expiry of 0")));
+    // The entry area ends inside the expiry, or right after it with a value byte missing; a tag past the area.
+    for entry in
+        [&b"\x00\x01\x02k\x05\0\0\0\0\0\0"[..], b"\x00\x01\x04k\x05\0\0\0\0\0\0\0", b"\x00\x01\xff\xff\xff\xff\x0fk"]
+    {
+        let bad = raw_block(entry);
+        let b = Block::parse(&bad).unwrap();
+        assert!(matches!(b.get(b"k"), Err(Error::Malformed(_))), "{entry:?}");
+        assert!(matches!(b.validate(), Err(Error::Malformed(_))), "{entry:?}");
+    }
+}
+
+/// An index entry never has an expiry, even with a well-formed handle behind it.
+#[test]
+fn an_expiry_in_the_index_is_refused() {
+    let (_, f) = build(opts(1), &[(b"k", Some(b"v"))]);
+    let plain = raw_block(b"\x00\x01\x05k\x00\x01");
+    assert_eq!(Index::parse(&f, &plain).unwrap().locate(b"k"), Ok(Some(BlockHandle { page: 0, pages: 1 })));
+    let expiring = raw_block(b"\x00\x01\x06k\x05\0\0\0\0\0\0\0\x00\x01");
+    assert!(Block::parse(&expiring).unwrap().validate().is_ok());
+    assert!(matches!(Index::parse(&f, &expiring), Err(Error::Malformed("index entry is not a block handle"))));
+}
+
+#[test]
+fn footer_expiry_fields_must_agree() {
+    let (_, f) = build(opts(3), &[(b"a", None), (b"b", Some(b"1")), (b"c", None)]);
+    assert_eq!((f.entries, f.tombstones, f.expiring), (3, 2, 0));
+    let check = |tombstones, expiring, min_expiry, max_expiry| {
+        let f = Footer { tombstones, expiring, min_expiry, max_expiry, ..f };
+        let mut p = [0u8; PAGE];
+        f.encode(CRC, &mut p);
+        let r = Footer::decode(CRC, &p);
+        assert!(r == Ok(f) || matches!(r, Err(Error::Malformed(_))), "{r:?}");
+        assert_eq!(r.is_ok(), expiry_counts_ok(3, tombstones, expiring, min_expiry, max_expiry));
+        r.is_ok()
+    };
+    assert!(check(2, 0, 0, 0) && check(2, 1, 1, 1) && check(0, 3, 1, u64::MAX) && check(1, 2, 7, 8));
+    assert!(!check(2, 2, 5, 6), "more tombstones and expiries than entries");
+    assert!(!check(0, 4, 5, 6), "more expiries than entries");
+    assert!(!check(2, u64::MAX, 5, 6) && !check(u64::MAX, 1, 5, 6), "the sum overflows");
+    assert!(!check(0, 0, 1, 1) && !check(0, 0, 0, 1) && !check(0, 0, 1, 0), "a range without expiries");
+    assert!(!check(0, 1, 0, 0) && !check(0, 1, 0, 5), "an expiry of 0");
+    assert!(!check(0, 1, 6, 5), "smallest above largest");
+    // Every combination of small and extreme values against the rule in wide arithmetic.
+    let vals = [0u64, 1, 2, 3, u64::MAX - 1, u64::MAX];
+    let mut ok = 0;
+    for n in 0..vals.len().pow(5) {
+        let v = |i: u32| vals[n / vals.len().pow(i) % vals.len()];
+        let (entries, dead, expiring, min, max) = (v(0), v(1), v(2), v(3), v(4));
+        let counts = u128::from(dead) + u128::from(expiring) <= u128::from(entries);
+        let range = (expiring == 0 && min == 0 && max == 0) || (expiring > 0 && min > 0 && min <= max);
+        assert_eq!(expiry_counts_ok(entries, dead, expiring, min, max), counts && range);
+        ok += u32::from(counts && range);
+    }
+    assert!(ok > 100, "{ok}");
+}
+
+/// The varint decoder before its short paths: the reference for [`get_varint`].
+fn plain_varint(b: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut v = 0u32;
+    let mut shift = 0;
+    loop {
+        let byte = *b.get(*pos)?;
+        *pos += 1;
+        if shift == 28 && byte > 0x0F {
+            return None;
+        }
+        v |= u32::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return Some(v);
+        }
+        shift += 7;
+    }
+}
+
+/// `b` read at `start`, cut at every length: the same value and end as the reference (the end only when it decodes).
+/// Returns how many cuts decoded.
+fn varints_agree(b: &[u8], start: usize) -> usize {
+    let mut good = 0;
+    for len in 0..=b.len() {
+        let (mut p, mut q) = (start, start);
+        let got = get_varint(&b[..len], &mut p);
+        assert_eq!(got, plain_varint(&b[..len], &mut q), "{:x?} at {start}", &b[..len]);
+        if got.is_some() {
+            assert_eq!(p, q, "{:x?} at {start}", &b[..len]);
+            good += 1;
+        }
+    }
+    good
+}
+
+#[test]
+fn varints_of_unusual_forms_match_the_plain_decoder() {
+    // Overlong forms are taken, as before; five bytes at most, the fifth below 0x10.
+    let forms: [(&[u8], Option<u32>); 9] = [
+        (&[0x80, 0], Some(0)),
+        (&[0x80, 0x80, 0], Some(0)),
+        (&[0x81, 0x80, 0x80, 0], Some(1)),
+        (&[0xFF, 0x80, 0x80, 0x80, 0], Some(0x7F)),
+        (&[0x80, 0x80, 0x80, 0x80, 0x80, 0], None),
+        (&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F], Some(u32::MAX)),
+        (&[0xFF, 0xFF, 0xFF, 0xFF, 0x10], None),
+        (&[0x80, 0x80, 0x80, 0x80, 0x8F], None),
+        (&[0xFF, 0x7F], Some(0x3FFF)),
+    ];
+    for (form, want) in forms {
+        for start in 0..4 {
+            let mut b = vec![0xFF; start];
+            b.extend_from_slice(form);
+            let mut p = start;
+            assert_eq!(get_varint(&b, &mut p), want, "{form:x?}");
+            b.push(0x55);
+            assert_eq!(varints_agree(&b, start) > 0, want.is_some(), "{form:x?}");
+        }
+    }
+}
+
+#[cfg(not(miri))]
+mod varint_model {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 2048, ..ProptestConfig::default() })]
+
+        #[test]
+        fn get_varint_matches_the_plain_decoder(
+            b in prop::collection::vec(prop_oneof![any::<u8>(), 0x80u8..=0xFF, Just(0x80), 0u8..0x20], 0..12),
+            start in 0usize..14,
+        ) {
+            varints_agree(&b, start);
+        }
+    }
 }

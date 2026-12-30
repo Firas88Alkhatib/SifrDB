@@ -32,15 +32,27 @@ fn build<'a>(tag: u8, v: [u64; 8], c: u32, a: &'a [u8], b: &'a [u8]) -> Edit<'a>
             let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
             let entries = v[2].max(1);
             let (min, max) = (v[4].min(v[5]), v[4].max(v[5]));
+            let tombstones = v[3] % (entries + 1);
+            // None, all the rest, or some of the other entries expire.
+            let expiring = match c % 3 {
+                0 => 0,
+                1 => entries - tombstones,
+                _ => v[5] % (entries - tombstones).saturating_add(1).max(1),
+            };
+            let (x, y) = (v[6].max(1), v[7].max(1));
+            let (min_expiry, max_expiry) = if expiring == 0 { (0, 0) } else { (x.min(y), x.max(y)) };
             let pages = (v[1] % u64::from(u32::MAX)).max(4);
             Edit::AddTable(TableEdit {
                 id: v[0],
                 level: (v[7] % 7) as u8,
                 extent: Extent { page: v[6] % (u64::MAX - pages), pages },
                 entries,
-                tombstones: v[3] % (entries + 1),
+                tombstones,
                 min_lsn: min,
                 max_lsn: max,
+                expiring,
+                min_expiry,
+                max_expiry,
                 footer_crc: c,
                 smallest: Bound::of(lo),
                 largest: Bound::of(hi),

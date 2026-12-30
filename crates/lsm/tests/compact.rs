@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 
 use common::*;
 use lsm::{
-    CachedStep, CommitError, CompactError, CompactStep, Engine, FlushError, Found, Io, LevelConfig, Lookup, MAX_LEVEL,
+    CachedStep, CommitError, CompactError, CompactStep, Engine, FlushError, Found, Io, KeepAll, LevelConfig, Lookup,
+    MAX_LEVEL,
 };
 
 /// Pages of one table holding exactly `live` (what the data takes without any LSM overhead).
@@ -22,7 +23,7 @@ fn live_pages(live: &BTreeMap<Vec<u8>, Vec<u8>>) -> u64 {
     let mut b = sstable::Builder::new(opts).unwrap();
     let mut out = Vec::new();
     for (k, v) in live {
-        b.add(&mut out, k, Lookup::Value(v)).unwrap();
+        b.add(&mut out, k, Lookup::plain(v)).unwrap();
     }
     b.finish(&mut out, 0, 0).unwrap();
     (out.len() / PAGE) as u64
@@ -137,7 +138,7 @@ fn compactions_keep_room_up_to_the_stated_fill_then_disk_full() {
     let ids: Vec<u64> = db.engine.version().tables().iter().map(|t| t.id()).collect();
     db.remove(&ids).unwrap();
     db.engine.reclaim();
-    m.acked = db.mem.iter().filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v))).collect();
+    m.acked = db.mem.iter().filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v.data))).collect();
     m.pending.clear();
     db.full = false;
     for k in 0..2000 {
@@ -214,7 +215,7 @@ fn the_picker() {
 fn step_until_io(db: &mut Db, c: &mut lsm::Compaction) -> CompactStep {
     let mut buf = Vec::new();
     loop {
-        match c.step(&mut db.engine, 8).unwrap() {
+        match c.step(&mut db.engine, 8, &KeepAll).unwrap() {
             CompactStep::Read { lba, blocks } => {
                 buf.resize(blocks as usize * BLOCK, 0);
                 lsm::ReadDisk::read(&mut db.disk, lba, &mut buf).unwrap();
@@ -269,7 +270,7 @@ fn a_compaction_alongside_flushes() {
     let frozen = std::mem::take(&mut db.mem);
     db.mem_min = 0;
     for (k, v) in &frozen {
-        f.add(k, v.as_deref().map_or(Lookup::Deleted, Lookup::Value)).unwrap();
+        f.add(k, lookup(v)).unwrap();
         while let Some(Io::Write { lba, bytes }) = f.io(&db.engine) {
             db.disk.write(lba, bytes).unwrap();
             f.io_done(&mut db.engine).unwrap();
@@ -323,7 +324,7 @@ fn a_compaction_alongside_flushes() {
     let mut f = db.engine.begin_flush(plan).unwrap();
     let frozen = std::mem::take(&mut db.mem);
     for (k, v) in &frozen {
-        f.add(k, v.as_deref().map_or(Lookup::Deleted, Lookup::Value)).unwrap();
+        f.add(k, lookup(v)).unwrap();
     }
     f.finish(&mut db.engine).unwrap();
     let mut busy = 0;
@@ -335,7 +336,7 @@ fn a_compaction_alongside_flushes() {
                 // Waiting for the manifest: the compaction finishes its commit meanwhile.
                 assert!(busy > 0);
                 loop {
-                    match c.step(&mut db.engine, 8).unwrap() {
+                    match c.step(&mut db.engine, 8, &KeepAll).unwrap() {
                         CompactStep::Io => do_io(&mut db, &mut c),
                         CompactStep::Done(d) => {
                             assert_eq!(d.level, 0);
@@ -374,7 +375,8 @@ fn flush_plan(db: &Db) -> lsm::FlushPlan {
     lsm::FlushPlan {
         entries: db.mem.len() as u64,
         key_bytes: db.mem.keys().map(|k| k.len() as u64).sum(),
-        value_bytes: db.mem.values().map(|v| v.as_ref().map_or(0, |v| v.len() as u64)).sum(),
+        value_bytes: db.mem.values().map(|v| v.as_ref().map_or(0, |v| v.data.len() as u64)).sum(),
+        expiring: 0,
         min_lsn: if db.mem_min == 0 { checkpoint.lsn } else { db.mem_min },
         max_lsn: checkpoint.lsn,
         checkpoint,
@@ -399,7 +401,7 @@ fn a_removal_makes_a_running_compaction_stale() {
     let ids: Vec<u64> = db.engine.version().tables().iter().map(|t| t.id()).collect();
     db.remove(&ids).unwrap();
     let r = loop {
-        match c.step(&mut db.engine, 64) {
+        match c.step(&mut db.engine, 64, &KeepAll) {
             Ok(CompactStep::Read { lba, blocks }) => {
                 let mut buf = vec![0; blocks as usize * BLOCK];
                 lsm::ReadDisk::read(&mut db.disk, lba, &mut buf).unwrap();
@@ -496,7 +498,9 @@ fn reads_through_the_block_cache() {
     let k7 = key(7);
     let mut g = db.engine.get(&k7);
     match g.step_cached(db.engine.cache()).unwrap() {
-        CachedStep::Found(Found::Value(v)) => assert_eq!(Some(v), m.acked.get(&key(7)).map(|v| v.as_slice())),
+        CachedStep::Found(Found::Value { data: v, .. }) => {
+            assert_eq!(Some(v), m.acked.get(&key(7)).map(|v| v.as_slice()))
+        }
         other => panic!("{other:?}"),
     }
     assert_eq!(g.stats().cached, 1);
@@ -656,8 +660,15 @@ fn a_compaction_counts_the_pages_reads_let_go() {
     let cp = db.engine.checkpoint();
     let mut value_bytes = 0u64;
     let f = loop {
-        let plan =
-            lsm::FlushPlan { entries: 1, key_bytes: 8, value_bytes, min_lsn: cp.lsn, max_lsn: cp.lsn, checkpoint: cp };
+        let plan = lsm::FlushPlan {
+            entries: 1,
+            key_bytes: 8,
+            value_bytes,
+            expiring: 0,
+            min_lsn: cp.lsn,
+            max_lsn: cp.lsn,
+            checkpoint: cp,
+        };
         let f = db.engine.begin_flush(plan).unwrap();
         if f.extent().pages >= target {
             break f;
@@ -717,7 +728,7 @@ fn a_read_keeps_its_tables_across_a_compaction() {
     let mut buf = vec![0; blocks as usize * BLOCK];
     lsm::ReadDisk::read(&mut db.disk, lba, &mut buf).unwrap();
     match g.feed(&buf).unwrap() {
-        Some(Found::Value(v)) => assert_eq!(v, want.as_slice()),
+        Some(Found::Value { data: v, .. }) => assert_eq!(v, want.as_slice()),
         other => panic!("{other:?}"),
     }
     assert_eq!(db.engine.reclaim(), 0, "still held");
