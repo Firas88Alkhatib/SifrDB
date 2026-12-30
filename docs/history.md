@@ -2069,8 +2069,7 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     first looked 22 % slower; with both versions pinned to fixed cores and a second VM of the old one as a control,
     every VM alternates between the same two speeds (0.39 and 0.81 ms average), the new code like the old: 27 and 23
     rounds, the controls apart as much as the versions. The cause of the two speeds is not known (M9).
-  - Follow-ups: 8.1d, a cap on the readers multi-key jobs use at once. (The MSET stall the new `e2e` step
-    showed is fixed right after, below.)
+  - The MSET stall the new `e2e` step showed is fixed right after, below.
 - [x] **Receive stall** (a fix after 8.1c). A first request on a connection over 64 KiB with many arguments took 5 s
   (MSET of 500 pairs of 300 B or more). The server left an incomplete request in the receive ring until it was sure not
   to fit (`min_len` past the ring's size). With 44 whole segments queued (64240 bytes) and an argument ending within the
@@ -2083,3 +2082,33 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
   frames can thus get `OutOfMemory` with about 9 % of them still free.
   Follow-up (8.1e): those 10 ms are `linearize` parsing the request from its start for each argument (quadratic; 1000
   arguments hold the core that long); it needs a resumable parser.
+
+### 8.1d Fair table reads
+
+- [x] **8.1d Fair table reads.**
+  - Problem: a core's 8 readers took whole jobs from one queue, and a multi-key job or a scan keeps its reader for all
+    its reads: eight of them held up every one-key table read of the core (GET, INCR, APPEND, ...).
+  - Design (`kernel/src/kv/lsm.rs`, "Fair reads"): two rings, short jobs (one key) and long ones (multi-key parts,
+    scans). The 8 general readers serve both, in turns when both hold jobs; 4 more (`SHORT_READERS`) take only short
+    ones. A push wakes one parked reader that serves the job, a short-only one first. EXISTS, DEL and MSETNX pause every
+    64 keys or 256 KiB as MGET does (`gather::Pace`): with cached blocks one held the core for up to 1023 keys.
+  - Memory: the DMA reserve is 1868 pages (63 PRP lists, 2 x 64 write pages, 13 x 129 read pages) instead of 1352; with
+    two batches of the largest record 5982 of the pool's 6144. A core carves 4 chunks of 2 MiB at boot instead of 3.
+  - Rejected: a cap on the readers long jobs use (idle readers when only long jobs run, and short ones still get only
+    the rest); long jobs that serve short ones between their own reads (a job run inside another one).
+  - Found by the review and a random test alike: an MGET and a GET pushed in one pass could leave the MGET queued with
+    general readers parked (the reader woken for it took the GET, the one woken for the GET serves no long job). A
+    reader that takes a job now wakes the next while a ring still holds one.
+  - Limits: a multi-key command's part counts as long even with one key (`MGET k`). A command on a key a long job holds
+    waits for that job, and so does what queues behind a barrier waiting for it. Long jobs can take all 64 jobs of a core (`MAX_JOBS`: 64 pipelined MGETs of one owner); then a cold GET finds
+    none and waits.
+  - Tests: `readers_*` (13): MGETs, EXISTS, DELs and scans on every general reader, a GET and an INCR answered meanwhile
+    (fails without the short-only readers), both kinds in turns, one wake per job, cached multi-key jobs that let the
+    devices be polled, an engine stopped or broken with both rings filled, random pushes that must leave no job beside
+    a parked reader that serves it, writes, a flush and a FLUSHALL during a pause.
+  - Benchmark (WAL on, 1 MiB memtable and cache per core, 300k keys of 100 B mostly on disk, 4 GET clients, old and new
+    alternating with a second copy of the old one as control, medians of 4 rounds of 1 s): beside 8 clients of 200-key
+    MGETs, GET p99 is 8.4 ms (old: 18.9 and 16.8 ms); with 4 MGETs pipelined per client 7.4 ms (old: 17.0 and 20.6).
+    The worst round's p99 is 10 ms (old: 48). GET p50 (2.9 ms), MGET/s and GETs alone are unchanged. With 1000 B
+    values nothing changes: slirp's throughput limits the MGETs, not the readers.
+  - Follow-up: a reserve of jobs for one-key commands, and the order of stalled remote requests.

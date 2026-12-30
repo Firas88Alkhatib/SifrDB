@@ -131,14 +131,14 @@ fn copy(len: usize) -> usize {
     kvstore::heap_cost(kvstore::Value::footprint_of(len))
 }
 
-fn mget(keys: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn mget(keys: &[Vec<u8>]) -> Vec<u8> {
     let mut args: Vec<&[u8]> = vec![b"MGET"];
     args.extend(keys.iter().map(Vec::as_slice));
     cmd(&args)
 }
 
 /// MGET's reply with these values.
-fn array<'a>(values: impl IntoIterator<Item = Option<&'a [u8]>>) -> Vec<u8> {
+pub(super) fn array<'a>(values: impl IntoIterator<Item = Option<&'a [u8]>>) -> Vec<u8> {
     let (mut n, mut body) = (0, Vec::new());
     for v in values {
         n += 1;
@@ -148,19 +148,19 @@ fn array<'a>(values: impl IntoIterator<Item = Option<&'a [u8]>>) -> Vec<u8> {
 }
 
 /// A connection and what it wrote. Its pipe takes `cap` bytes per pass.
-struct Line {
-    conn: Conn,
+pub(super) struct Line {
+    pub(super) conn: Conn,
     pipe: MemPipe,
-    out: Vec<u8>,
+    pub(super) out: Vec<u8>,
 }
 
 impl Line {
-    fn new(cap: usize) -> Line {
+    pub(super) fn new(cap: usize) -> Line {
         Line { conn: Conn::new(cpu_count()), pipe: MemPipe::new(1 << 16, cap), out: Vec::new() }
     }
 
     /// Feeds `input` and polls until `done`.
-    fn until(&mut self, sh: &mut Shared, input: &[u8], what: &str, done: impl Fn(&Line) -> bool) {
+    pub(super) fn until(&mut self, sh: &mut Shared, input: &[u8], what: &str, done: impl Fn(&Line) -> bool) {
         let deadline = time::now() + Duration::from_secs(20);
         let mut fed = 0;
         block_on(async {
@@ -179,7 +179,7 @@ impl Line {
     }
 
     /// Until it answered `want` (compared), and gave everything back.
-    fn answers(&mut self, sh: &mut Shared, input: &[u8], want: &[u8], what: &str) {
+    pub(super) fn answers(&mut self, sh: &mut Shared, input: &[u8], want: &[u8], what: &str) {
         self.until(sh, input, what, |l| l.out.len() >= want.len() || l.out.starts_with(b"-"));
         assert!(self.out == want, "{what}: got {:?}, want {:?}", head(&self.out), head(want));
         self.until(sh, b"", "releases", |l| l.conn.queued() == 0 && l.conn.parts_held() == 0);
@@ -187,7 +187,7 @@ impl Line {
     }
 }
 
-fn head(o: &[u8]) -> alloc::string::String {
+pub(super) fn head(o: &[u8]) -> alloc::string::String {
     alloc::string::String::from_utf8_lossy(&o[..o.len().min(200)]).into()
 }
 
@@ -202,7 +202,7 @@ fn settle(sh: &mut Shared) {
 }
 
 /// `n` passes of `l` and of this core's reactor (its mesh and tasks), whatever they do.
-fn passes(l: &mut Line, sh: &mut Shared, n: usize) {
+pub(super) fn passes(l: &mut Line, sh: &mut Shared, n: usize) {
     for _ in 0..n {
         block_on(YieldNow(false));
         l.until(sh, b"", "a pass", |_| true);
@@ -210,11 +210,11 @@ fn passes(l: &mut Line, sh: &mut Shared, n: usize) {
 }
 
 /// `input` on a new connection of this core answers `want`.
-fn expect(input: &[u8], want: &[u8], what: &str) {
+pub(super) fn expect(input: &[u8], want: &[u8], what: &str) {
     Line::new(usize::MAX).answers(&mut Shared::new(), input, want, what);
 }
 
-fn no_charge(what: &str) {
+pub(super) fn no_charge(what: &str) {
     for c in 0..cpu_count() {
         assert_eq!(gather::charged(c), 0, "{what}: core {c} keeps a charge");
     }
@@ -650,13 +650,11 @@ fn mget_reset_during_its_table_reads() {
     wait_quiet(&mut [], &mut sh);
 }
 
-/// All blocks in the cache: no read waits for the disk, and still the core goes round its loop, polling its devices
-/// (the network's place) and its mesh, every 64 keys. Turns of other tasks would not show it: they come in the same pass.
-#[test_case]
-fn mget_from_the_cache_lets_the_network_run() {
+/// Passes of core `c` that polled devices (the network's place) while `run`'s jobs were there.
+pub(super) fn polls_during_jobs(c: usize, run: impl FnOnce()) -> u64 {
     static STOP: AtomicBool = AtomicBool::new(false);
     static STOPPED: AtomicBool = AtomicBool::new(false);
-    /// Passes that polled devices, when the job was first and last seen.
+    /// Passes that polled devices, when a job was first and last seen.
     static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     async fn watch(_: usize) {
         while !STOP.load(Ordering::SeqCst) {
@@ -669,6 +667,23 @@ fn mget_from_the_cache_lets_the_network_run() {
         }
         STOPPED.store(true, Ordering::SeqCst);
     }
+    STOP.store(false, Ordering::SeqCst);
+    STOPPED.store(false, Ordering::SeqCst);
+    SEEN.iter().for_each(|s| s.store(0, Ordering::SeqCst));
+    reactor::spawn_on(c, watch, 0).expect("spawn_on");
+    run();
+    STOP.store(true, Ordering::SeqCst);
+    until(&mut [], &mut Shared::new(), "the watcher's end", |_| STOPPED.load(Ordering::SeqCst));
+    let [first, last] = SEEN.each_ref().map(|s| s.load(Ordering::SeqCst));
+    assert!(first > 0, "no job was ever seen");
+    last - first
+}
+
+/// All blocks in the cache: no read waits for the disk, and still the core goes round its loop, polling its devices
+/// (the network's place) and its mesh, every 64 keys. Turns of other tasks would not show it: they come in the same
+/// pass.
+#[test_case]
+fn mget_from_the_cache_lets_the_network_run() {
     let _s = Session::start();
     let c = 1;
     let keys = keys_of(c, 1000, "mget-cached");
@@ -679,18 +694,9 @@ fn mget_from_the_cache_lets_the_network_run() {
     let (input, want) = (mget(&keys), array(keys.iter().map(|_| Some(&[b'c'; 100][..]))));
     expect(&input, &want, "cold");
     let read = lsm_info(c).stats.blocks_read;
-    STOP.store(false, Ordering::SeqCst);
-    STOPPED.store(false, Ordering::SeqCst);
-    SEEN.iter().for_each(|s| s.store(0, Ordering::SeqCst));
-    reactor::spawn_on(c, watch, 0).expect("spawn_on");
-    expect(&input, &want, "cached");
-    STOP.store(true, Ordering::SeqCst);
-    let mut sh = Shared::new();
-    until(&mut [], &mut sh, "the watcher's end", |_| STOPPED.load(Ordering::SeqCst));
+    let polls = polls_during_jobs(c, || expect(&input, &want, "cached"));
     assert_eq!(lsm_info(c).stats.blocks_read, read, "a block was not cached: the test is vacuous");
-    let [first, last] = SEEN.each_ref().map(|s| s.load(Ordering::SeqCst));
-    assert!(first > 0, "the job was never seen");
-    assert!(last - first >= 1000 / 64 - 2, "the devices were polled {} times during 1000 cached reads", last - first);
+    assert!(polls >= 1000 / 64 - 2, "the devices were polled {polls} times during 1000 cached reads");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

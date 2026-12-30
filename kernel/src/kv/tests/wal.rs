@@ -19,7 +19,7 @@ use crate::{
         nvme::{self, group, io::disk, storage},
     },
     kv::{
-        lsm, seed,
+        gather, lsm, seed,
         server::{Conn, Shared},
         wal::{self, FAIL_NEXT, FULL, HOLD, Plan, Prepared, WalInfo},
     },
@@ -73,6 +73,8 @@ impl Drop for Session {
             lsm::STALL_FORCE[c].store(false, Ordering::SeqCst);
             lsm::COMPACT_FAULT[c].store(lsm::FAULT_NONE, Ordering::SeqCst);
             lsm::READ_PAUSE[c].store(false, Ordering::SeqCst);
+            lsm::GENERAL_PAUSE[c].store(false, Ordering::SeqCst);
+            gather::PACE_HOLD[c].store(false, Ordering::SeqCst);
             lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
             lsm::PIECE_FAIL[c].store(false, Ordering::SeqCst);
             dma::CARVE_LIMIT[c].store(0, Ordering::SeqCst);

@@ -79,11 +79,23 @@
 //! *deferred*: it becomes a job of the core (`kv::jobs`, which owns the jobs, the sequencer and the holds of
 //! multi-key writes, log on or off) and its arguments stay lent by the requester until it is answered. A
 //! `kvstore::seq::Sequencer` holds later commands on the job's keys (from any connection and any core) until it is
-//! done; commands on other keys run on. This module only keeps the queue of jobs that wait for a reader and the scan
-//! slots. Reader tasks ([`READERS`] per core) run the table reads (`lsm::Get`, one
-//! data block at a time into the core's DMA pages) and run the command again with what they found; a scan task steps
-//! the merge scan. Replies still wait for durability: a local job's reply carries its log tag; a remote one waits
-//! here until the tag is durable.
+//! done; commands on other keys run on. This module only keeps the jobs that wait for a reader and the scan slots.
+//! Reader tasks run the table reads (`lsm::Get`, one data block at a time into the core's DMA pages) and run the
+//! command again with what they found, or step the merge scan. Replies still wait for durability: a local job's reply
+//! carries its log tag; a remote one waits here until the tag is durable.
+//!
+//! **Fair reads** (roadmap 8.1d). A reader keeps a job to its end, and the keys of one job are read one after another.
+//! So the jobs wait in two rings: *short* ones (one key) and *long* ones (the multi-key commands' parts and the scans;
+//! `jobs::is_long`). [`READERS`] general readers serve both, in turns when both hold jobs, so neither kind keeps the
+//! other from starting; [`SHORT_READERS`] more take short jobs only, so long jobs on every general reader do not hold
+//! up a one-key read. Long jobs alone still use every general reader. A new job wakes one parked reader that serves its
+//! kind (a short one a short-only reader first); a reader parks only when the rings it serves are empty, and takes its
+//! waker back when it takes a job, so a wake never goes to a busy reader while another is parked. A general reader may
+//! take another job than the one it was woken for, so each reader that takes one wakes the next while a ring still holds
+//! jobs. Between its keys a
+//! long job lets the network and the mesh run (`gather::Pace`), also when every block is cached. Limits: a command on a
+//! key that a long job holds waits for that job, and so does what queues behind a barrier waiting for it; long jobs can
+//! take all [`jobs::MAX_JOBS`] jobs of a core, and then a one-key read that misses memory finds none.
 //!
 //! # Compaction
 //!
@@ -112,8 +124,10 @@
 //! frame allocator; a core holds at most `BUDGET` (2 x 24 MiB) of stores, the cache's budget (64 MiB) plus its table
 //! (about 2 % over), its DMA pools (16 MiB of packet and 24 MiB of block buffers), and MGET's parts with the values
 //! read for them (`gather::GATHER_CAP`, 64 MiB): 217 MiB, about 224 with the tables' indexes and filters, 900 MiB for
-//! four cores. On top, while they read, each of the [`READERS`] holds the block and the value at hand (`ReadBuf`), up
-//! to 8 MiB each.
+//! four cores. On top, while they read, each of the 12 readers ([`READERS`] and [`SHORT_READERS`]) holds the block and
+//! the value at hand (`ReadBuf`), up to 8 MiB each; an idle one keeps a DMA page and up to 64 KiB of each. The block
+//! pool's 6144 pages hold two log batches of the largest record (2 x 2057) and the reserve of everything else, 1868
+//! (`wal::POOL_RESERVE`: 63 PRP lists, 2 x 64 write pages, 13 x 129 read pages).
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -179,8 +193,12 @@ const READ_KEEP: usize = 64 << 10;
 /// Log sectors a DEL accepted while the core is full must leave free: a FLUSHALL's record (header, padding, the
 /// pending batch's last sector) always fits, so it can end the full state.
 const FLUSHALL_LOG_RESERVE: u64 = 8;
-/// Reader tasks per core.
+/// General reader tasks per core: they take any job (module docs, "Fair reads").
 pub const READERS: usize = 8;
+/// Reader tasks per core, beside the general ones, that take only short jobs (table reads of one key).
+pub const SHORT_READERS: usize = 4;
+/// Every reader task of a core: the general ones have the slots below [`READERS`].
+const ALL_READERS: usize = READERS + SHORT_READERS;
 /// Scans begun and not yet taken by a reader, per core.
 const SCANS: usize = 4;
 /// Units of the flush sort per step, entries added per step, keys merged per scan step.
@@ -196,7 +214,7 @@ const COMPACT_READ_PAGES: usize = 32;
 const READ_PAGES: usize = 128;
 /// The DMA pages this core's engine holds at most at once (part of `wal::POOL_RESERVE`): the flusher's and the
 /// compactor's write pages, and a one-page buffer plus a piece's pages for each reader and the compactor.
-pub(crate) const DMA_PAGES: usize = 2 * IO_PAGES + (READERS + 1) * (1 + READ_PAGES);
+pub(crate) const DMA_PAGES: usize = 2 * IO_PAGES + (ALL_READERS + 1) * (1 + READ_PAGES);
 /// Bytes of a page.
 const PAGE: usize = ::lsm::PAGE;
 
@@ -378,10 +396,13 @@ struct LsmCore {
     compactor: Option<Waker>,
     /// A table or manifest write failed: no more flushes until a restart.
     broken: bool,
-    /// Jobs for a reader (`jobs`; woken by `wake_reader` when one is pushed).
-    read_q: Ring,
+    /// Jobs for a reader (`jobs`; one is woken by `wake_reader` at each push): table reads of one key, and multi-key
+    /// jobs and scans. A job is in at most one of them, and each has room for every job.
+    short_q: Ring,
+    long_q: Ring,
     scans: [Option<(u16, Scan)>; SCANS],
-    readers: [Option<Waker>; READERS],
+    /// The parked readers, the general ones first.
+    readers: [Option<Waker>; ALL_READERS],
     flusher: Option<Waker>,
     /// What writes may add before `admit` must look again (module docs, "Freezing"): active-store bytes and log
     /// sectors. Zeroed whenever the limits change (a freeze, a FLUSHALL, a test hook).
@@ -515,9 +536,58 @@ impl LsmCore {
         self.fast_sectors = 0;
     }
 
-    fn wake_reader(&mut self) {
-        if let Some(w) = self.readers.iter_mut().find_map(Option::take) {
+    /// Wakes one parked reader for a job just pushed: a short one goes to a short-only reader if one is parked.
+    fn wake_reader(&mut self, long: bool) {
+        let (general, short_only) = self.readers.split_at_mut(READERS);
+        let first = if long { None } else { short_only.iter_mut().find_map(Option::take) };
+        if let Some(w) = first.or_else(|| general.iter_mut().find_map(Option::take)) {
             w.wake();
+        }
+    }
+
+    /// The next job of a reader, and whether it is a long one. A general reader that finds both kinds takes the one
+    /// it did not take last (`last_long`): maybe not the job it was woken for, and the reader woken for the one it took
+    /// may not serve what is left. So whoever takes a job passes the wake on while a ring still holds one.
+    fn next_job(&mut self, general: bool, last_long: bool) -> Option<(u16, bool)> {
+        let job = self.pop_job(general, last_long)?;
+        if !self.short_q.is_empty() {
+            self.wake_reader(false);
+        }
+        if !self.long_q.is_empty() {
+            self.wake_reader(true);
+        }
+        Some(job)
+    }
+
+    fn pop_job(&mut self, general: bool, last_long: bool) -> Option<(u16, bool)> {
+        if !general {
+            return self.short_q.pop().map(|id| (id, false));
+        }
+        #[cfg(test)]
+        let both = !self.short_q.is_empty() && !self.long_q.is_empty();
+        let job = if last_long {
+            self.short_q.pop().map(|id| (id, false)).or_else(|| self.long_q.pop().map(|id| (id, true)))
+        } else {
+            self.long_q.pop().map(|id| (id, true)).or_else(|| self.short_q.pop().map(|id| (id, false)))
+        };
+        #[cfg(test)]
+        if let Some((_, long)) = job
+            && both
+        {
+            TAKEN_OVER[get_cpu_id()][usize::from(long)].fetch_add(1, Ordering::Relaxed);
+        }
+        job
+    }
+
+    /// Test hook: where this core's jobs and readers are.
+    #[cfg(test)]
+    fn readers_info(&self) -> ReadersInfo {
+        let n = |r: &[Option<Waker>]| r.iter().flatten().count() as u8;
+        let (general, short_only) = self.readers.split_at(READERS);
+        ReadersInfo {
+            parked: [n(short_only), n(general)],
+            busy: BUSY[get_cpu_id()].each_ref().map(|b| b.load(Ordering::Relaxed) as u8),
+            queued: [self.short_q.len() as u8, self.long_q.len() as u8],
         }
     }
 
@@ -538,7 +608,7 @@ impl LsmCore {
 struct LsmCell {
     /// `state` is borrowed (a nested borrow would be a bug).
     lent: Cell<bool>,
-    /// Tasks of this core still running (flusher and readers).
+    /// Tasks of this core still running (flusher, compactor and readers).
     tasks: Cell<usize>,
     state: UnsafeCell<Option<LsmCore>>,
 }
@@ -680,6 +750,24 @@ pub(crate) const FAULT_OOM: u8 = 3;
 pub(crate) static READ_PAUSE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 #[cfg(test)]
 pub(crate) static READ_PAUSED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Test hooks: a general reader waits right before each device read (a point lookup's or a scan's) while
+/// `GENERAL_PAUSE` is set; the general readers waiting there now.
+#[cfg(test)]
+pub(crate) static GENERAL_PAUSE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+#[cfg(test)]
+pub(crate) static GENERAL_PAUSED: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+/// Test counters: looks of a core's idle readers for a job (short-only readers, general ones); jobs that general
+/// readers took while the other kind had some waiting too (short ones, long ones).
+#[cfg(test)]
+pub(crate) static READER_LOOKS: [[AtomicUsize; 2]; MAX_CPUS] = [const { [const { AtomicUsize::new(0) }; 2] }; MAX_CPUS];
+#[cfg(test)]
+pub(crate) static TAKEN_OVER: [[AtomicUsize; 2]; MAX_CPUS] = [const { [const { AtomicUsize::new(0) }; 2] }; MAX_CPUS];
+/// Test counters: a core's readers with a job (short-only ones, general ones); looks after which a job was left in a
+/// ring with a reader parked that serves it and none woken for it (`LsmCore::readers_info`).
+#[cfg(test)]
+pub(crate) static BUSY: [[AtomicUsize; 2]; MAX_CPUS] = [const { [const { AtomicUsize::new(0) }; 2] }; MAX_CPUS];
+#[cfg(test)]
+pub(crate) static STRANDED: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 /// Test hooks: the commands of multi-page table reads so far (per core); the next one after a read's first fails.
 #[cfg(test)]
 pub(crate) static PIECES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -906,9 +994,14 @@ pub(crate) fn after_flush_all() {
 
 /// Job `id` (`jobs`) needs a table read or holds a scan: to a reader.
 pub(crate) fn to_reader(id: u16) {
+    let long = jobs::is_long(id);
     with_core(|l| {
-        l.read_q.push(id);
-        l.wake_reader();
+        if long {
+            l.long_q.push(id)
+        } else {
+            l.short_q.push(id)
+        }
+        l.wake_reader(long);
     });
 }
 
@@ -1001,6 +1094,9 @@ struct ReadBuf {
     many: Pages,
     big: Vec<u8>,
     hit: Vec<u8>,
+    /// Test hook: a general reader's (`GENERAL_PAUSE`).
+    #[cfg(test)]
+    general: bool,
 }
 
 impl ReadBuf {
@@ -1010,7 +1106,14 @@ impl ReadBuf {
 
     /// A buffer that keeps up to `keep` DMA pages between multi-page reads (the compactor's).
     fn keeping(keep: usize) -> ReadBuf {
-        ReadBuf { one: [None], many: Pages::new(keep), big: Vec::new(), hit: Vec::new() }
+        ReadBuf {
+            one: [None],
+            many: Pages::new(keep),
+            big: Vec::new(),
+            hit: Vec::new(),
+            #[cfg(test)]
+            general: false,
+        }
     }
 
     /// Gives back the copies a large block or value grew past [`READ_KEEP`] bytes (after each job: a reader holds at
@@ -2221,12 +2324,25 @@ async fn run_compaction(
 // ---------------------------------------------------------------------------------------------------------------------
 // Readers
 
-/// A reader task (module docs, "Reads that miss memory").
+/// A reader task (module docs, "Reads that miss memory"): a general one, or one for short jobs only (from slot
+/// [`READERS`] on).
 async fn reader(cell: &'static LsmCell, slot: usize) {
+    let general = slot < READERS;
     let mut buf = ReadBuf::new();
+    #[cfg(test)]
+    {
+        buf.general = general;
+    }
+    // A general reader begins with a short job if both kinds wait.
+    let mut last_long = true;
     loop {
         let next = poll_fn(|cx| {
             let r = cell.with(|l| {
+                #[cfg(test)]
+                READER_LOOKS[get_cpu_id()][usize::from(general)].fetch_add(1, Ordering::Relaxed);
+                // Not parked while it looks and works, whoever woke it: a wake meant for a parked reader must not be
+                // spent on this one.
+                l.readers[slot] = None;
                 if l.stop {
                     return Some(None);
                 }
@@ -2235,10 +2351,17 @@ async fn reader(cell: &'static LsmCell, slot: usize) {
                     l.readers[slot] = Some(cx.waker().clone());
                     return None;
                 }
-                if let Some(id) = l.read_q.pop() {
-                    return Some(Some(id));
+                if let Some(job) = l.next_job(general, last_long) {
+                    #[cfg(test)]
+                    {
+                        BUSY[get_cpu_id()][usize::from(general)].fetch_add(1, Ordering::Relaxed);
+                        STRANDED[get_cpu_id()].fetch_add(l.readers_info().stranded().into(), Ordering::Relaxed);
+                    }
+                    return Some(Some(job));
                 }
                 l.readers[slot] = Some(cx.waker().clone());
+                #[cfg(test)]
+                STRANDED[get_cpu_id()].fetch_add(l.readers_info().stranded().into(), Ordering::Relaxed);
                 None
             });
             match r {
@@ -2248,7 +2371,8 @@ async fn reader(cell: &'static LsmCell, slot: usize) {
             }
         })
         .await;
-        let Some(id) = next else { break };
+        let Some((id, long)) = next else { break };
+        last_long = long;
         match jobs::state(id) {
             JobState::Scanning => scan_job(cell, id, &mut buf).await,
             JobState::Reading => read_job(cell, id, &mut buf).await,
@@ -2259,8 +2383,23 @@ async fn reader(cell: &'static LsmCell, slot: usize) {
         cell.with(LsmCore::reclaim);
         buf.trim();
         jobs::drain_ready();
+        #[cfg(test)]
+        BUSY[get_cpu_id()][usize::from(general)].fetch_sub(1, Ordering::Relaxed);
     }
     cell.tasks.set(cell.tasks.get() - 1);
+}
+
+/// Test hook: a general reader's device read waits here (`GENERAL_PAUSE`).
+#[cfg(test)]
+async fn general_pause(buf: &ReadBuf) {
+    let me = get_cpu_id();
+    if buf.general && GENERAL_PAUSE[me].load(Ordering::Relaxed) {
+        GENERAL_PAUSED[me].fetch_add(1, Ordering::Relaxed);
+        while GENERAL_PAUSE[me].load(Ordering::Relaxed) {
+            reactor::next_turn().await;
+        }
+        GENERAL_PAUSED[me].fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// What a look into the block cache found (module docs, "Block cache").
@@ -2330,6 +2469,7 @@ async fn table_state<R>(
                 yield_once().await;
             }
             READ_PAUSED[get_cpu_id()].store(false, Ordering::Relaxed);
+            general_pause(buf).await;
         }
         let t0 = time::now();
         let bytes = buf.read(lba, blocks).await.map_err(|e| {
@@ -2384,6 +2524,7 @@ async fn read_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
                 return super::gather::read(id, keys, cores, state).await;
             }
             let me = get_cpu_id();
+            let mut pace = super::gather::Pace::new();
             loop {
                 // Every key of this core that no memtable has and whose state is not known yet.
                 let known = jobs::bits(id);
@@ -2391,13 +2532,21 @@ async fn read_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
                     if shard::owner(k.hash, cores) != me || known.state(i).is_some() {
                         continue;
                     }
+                    pace.key().await;
                     // SAFETY: the key list and its keys are lent by the requester until this job is answered.
                     let key = unsafe { core::slice::from_raw_parts(k.ptr, k.len) };
                     let missing = super::with_store(|m| memtables_miss(m, k.hash, key)).unwrap_or(false);
                     if !missing {
                         continue;
                     }
-                    match table_state(cell, key, buf, |s| matches!(s, TableState::Value(_))).await {
+                    let state = table_state(cell, key, buf, |s| match s {
+                        TableState::Value(v) => {
+                            pace.read(v.len());
+                            true
+                        }
+                        TableState::Absent | TableState::Deleted => false,
+                    });
+                    match state.await {
                         Ok(exists) => jobs::note_known(id, i, exists),
                         Err(f) => {
                             jobs::complete(id, Outcome::Err(f));
@@ -2449,6 +2598,8 @@ async fn scan_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
     let outcome = loop {
         match scan.step(|k| hasher.hash(k), SCAN_STEP) {
             Ok(ScanStep::Read { lba, blocks }) => {
+                #[cfg(test)]
+                general_pause(buf).await;
                 let fed = match buf.read(lba, blocks).await {
                     Ok(bytes) => {
                         cell.with(|l| l.stats.blocks_read += 1);
@@ -2608,9 +2759,10 @@ pub(crate) fn install(mut engine: Engine, sb: Superblock) -> Result<(), &'static
         cleanup_resume: None,
         compactor: None,
         broken: false,
-        read_q: Ring::new(jobs::total()),
+        short_q: Ring::new(jobs::total()),
+        long_q: Ring::new(jobs::total()),
         scans: [const { None }; SCANS],
-        readers: [const { None }; READERS],
+        readers: [const { None }; ALL_READERS],
         flusher: None,
         fast_mem: 0,
         fast_sectors: 0,
@@ -2624,7 +2776,7 @@ pub(crate) fn install(mut engine: Engine, sb: Superblock) -> Result<(), &'static
         cell.tasks.set(0);
         return Err("kv: could not spawn the flusher");
     }
-    for slot in 0..READERS {
+    for slot in 0..ALL_READERS {
         cell.tasks.set(cell.tasks.get() + 1);
         if reactor::spawn(Box::pin(reader(cell, slot))).is_err() {
             cell.tasks.set(cell.tasks.get() - 1);
@@ -2691,6 +2843,35 @@ pub(crate) fn wake_readers_here() {
             w.wake();
         }
     });
+}
+
+/// Test hook: a core's readers (short-only ones, general ones) that are parked and that have a job, and the jobs in
+/// the rings (short, long). A reader that is neither was woken and has not looked yet.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadersInfo {
+    pub parked: [u8; 2],
+    pub busy: [u8; 2],
+    pub queued: [u8; 2],
+}
+
+#[cfg(test)]
+impl ReadersInfo {
+    /// Whether a job waits in a ring while a reader that serves it is parked and none that does is about to look.
+    pub(crate) fn stranded(&self) -> bool {
+        let all = [SHORT_READERS as u8, READERS as u8];
+        let woken = |i: usize| all[i] - self.parked[i] - self.busy[i];
+        let general = self.parked[1] > 0 && woken(1) == 0;
+        let long = self.queued[1] > 0 && general;
+        let short = self.queued[0] > 0 && self.parked != [0, 0] && woken(0) == 0 && woken(1) == 0;
+        long || short
+    }
+}
+
+/// Test hook: this core's readers and rings.
+#[cfg(test)]
+pub(crate) fn readers_here() -> Option<ReadersInfo> {
+    with_core(|l| l.readers_info())
 }
 
 /// Test hook: sets this core's freeze size.

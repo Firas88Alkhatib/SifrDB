@@ -21,7 +21,8 @@ reads, recovery from manifest + WAL; 7.3b-ii) and the compaction and block cache
 7.4a) and the compaction task per core and the block cache in the kernel (7.4b-i) and the durable path benchmark
 (`bench --wal on`, 7.4b-ii), the durable path diagnosis (7.5a) and the shared log flush (`crates/flushgroup`, ADR 0011;
 7.5b) are done: M7 is complete; in M8, holds across cores for multi-key writes (`kernel/src/kv/jobs.rs`, ADR 0012;
-8.1a), MSET, MSETNX (8.1b) and MGET (8.1c) are done; next: roadmap 8.1d (fair table reads).
+8.1a), MSET, MSETNX (8.1b), MGET (8.1c) and fair table reads (8.1d) are done; next: roadmap 8.1e (resumable request
+parsing).
 Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work

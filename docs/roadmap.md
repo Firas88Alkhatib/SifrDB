@@ -81,8 +81,8 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
   pass, then an apply pass by the jobs that hold the keys).
 - [x] **8.1c MGET** ([notes](history.md#81c-mget)): a part per core at once, values gathered in key order (copied if small, else lent), table reads
   that keep each key's value.
-- [ ] **8.1d Fair table reads**: a cap on the readers multi-key jobs (MGET, EXISTS, DEL, MSETNX) use at once, so a few
-  long ones cannot hold up every single-key table read of a core.
+- [x] **8.1d Fair table reads** ([notes](history.md#81d-fair-table-reads)): four more readers per core that take only
+  one-key reads, so multi-key jobs (MGET, EXISTS, DEL, MSETNX) and scans on the eight general ones cannot hold them up.
 - [ ] **8.1e Resumable request parsing**: a request too large for the receive ring is parsed once, not again from its start
   for each argument (1000 arguments hold a core about 10 ms today).
 - [ ] **8.2 Expiry data model**: an expiry time in the memtable, SSTable and WAL records, a wall-clock source,

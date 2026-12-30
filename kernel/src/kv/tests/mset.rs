@@ -48,7 +48,7 @@ fn pairs(name: &[u8], kv: &[(&[u8], &[u8])]) -> Vec<u8> {
 }
 
 /// MSETNX of every key to `v`.
-fn msetnx(keys: &[Vec<u8>], v: &[u8]) -> Vec<u8> {
+pub(super) fn msetnx(keys: &[Vec<u8>], v: &[u8]) -> Vec<u8> {
     pairs(b"MSETNX", &keys.iter().map(|k| (&k[..], v)).collect::<Vec<_>>())
 }
 
@@ -1464,7 +1464,7 @@ fn mset_nx_check_sees_a_failed_log_and_a_broken_engine() {
     }
 }
 
-fn break_engine_here(_: usize) -> u64 {
+pub(super) fn break_engine_here(_: usize) -> u64 {
     lsm::break_here();
     1
 }
@@ -1501,7 +1501,7 @@ fn mset_table_blocks_read_in_pieces() {
         }
         let used = run_on(c, pages_in_use_here, 0);
         // More failures than readers.
-        for _ in 0..lsm::READERS + 1 {
+        for _ in 0..lsm::READERS + lsm::SHORT_READERS + 1 {
             lsm::PIECE_FAIL[c].store(true, Ordering::SeqCst);
             assert_eq!(get(&keys[2]), TABLE_IO, "core {c}");
             assert!(!lsm::PIECE_FAIL[c].load(Ordering::SeqCst));
@@ -1520,7 +1520,7 @@ fn mset_a_record_the_pool_cannot_grow_for_is_refused() {
     let c = 1;
     let k = keys_of(c, 2, "mset-noframe");
     let other = keys_of(2, 1, "mset-noframe-o").remove(0);
-    let limit = 3 * SizeClass::Block.per_chunk();
+    let limit = wal::POOL_RESERVE.next_multiple_of(SizeClass::Block.per_chunk());
     let most = (limit - wal::POOL_RESERVE - wal::KEEP_PAGES) * (4096 - ::wal::SECTOR_HEADER_LEN);
     dma::CARVE_LIMIT[c].store(limit, Ordering::SeqCst);
     assert_eq!(run(cmd(&[b"SET", &k[0], &vec![b'f'; most - 256]])), OK);

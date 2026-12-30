@@ -179,3 +179,5 @@ these issues are fixed before review instead of after it. Add an item when a rev
   handler), and those matches are exhaustive: no catch-all arm that would drop the loan.
 - A yield meant to let the network or the mesh run crosses a reactor turn (`reactor::next_turn`): a self-waking one is
   polled again in the same turn. Its test counts mesh or device polls, not other tasks' turns.
+- A woken task that may take other work than it was woken for passes the wake on while work is left (else that work waits
+  beside a parked task that could do it).

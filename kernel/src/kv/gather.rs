@@ -17,6 +17,8 @@
 //! written. A part that would go past the budget, also one made only from memory, answers `-OOM` ([`Fail::GatherOom`])
 //! and gives everything back: waiting for room with keys and memory held could deadlock.
 
+#[cfg(test)]
+use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use kvstore::{
@@ -35,9 +37,57 @@ use crate::{
 /// Bytes that one core's parts may hold in blocks and in values read from tables (module docs): seven of the largest
 /// values (8 MiB each on the heap) and their blocks.
 pub const GATHER_CAP: usize = 64 << 20;
-/// A part's reads let the rest of the core run after this many keys or bytes, also when every block is cached.
+/// A multi-key job's reads let the rest of the core run after this many keys or bytes ([`Pace`]).
 const YIELD_KEYS: usize = 64;
 const YIELD_BYTES: usize = 256 << 10;
+
+/// The pauses of a multi-key job between its keys (MGET's part, and `lsm`'s other jobs), also when every block is
+/// cached and no read would wait.
+pub(super) struct Pace {
+    keys: usize,
+    bytes: usize,
+}
+
+impl Pace {
+    pub(super) fn new() -> Pace {
+        Pace { keys: 0, bytes: 0 }
+    }
+
+    /// Before each key: a pause once enough keys or bytes went by. Not `yield_once`: this core's network and mesh must
+    /// get their turn too.
+    pub(super) async fn key(&mut self) {
+        self.keys += 1;
+        if self.keys >= YIELD_KEYS || self.bytes >= YIELD_BYTES {
+            *self = Pace::new();
+            reactor::next_turn().await;
+            #[cfg(test)]
+            pace_hold().await;
+        }
+    }
+
+    /// A value of `bytes` was read.
+    pub(super) fn read(&mut self, bytes: usize) {
+        self.bytes += bytes;
+    }
+}
+
+/// Test hooks: a multi-key job's pauses ([`Pace`]) last while `PACE_HOLD` is set; the jobs in one now.
+#[cfg(test)]
+pub(crate) static PACE_HOLD: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+#[cfg(test)]
+pub(crate) static PACE_HELD: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+
+#[cfg(test)]
+async fn pace_hold() {
+    let me = get_cpu_id();
+    if PACE_HOLD[me].load(Ordering::Relaxed) {
+        PACE_HELD[me].fetch_add(1, Ordering::Relaxed);
+        while PACE_HOLD[me].load(Ordering::Relaxed) {
+            reactor::next_turn().await;
+        }
+        PACE_HELD[me].fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// One core's budget: written by that core only.
 #[repr(align(128))]
@@ -140,19 +190,14 @@ pub(super) async fn read(
     let owned = OwnedKeys { keys, values: &[], cores, me: get_cpu_id() };
     let (mut reads, mut charge) = (Reads::new(), Charge(0));
     let Ok(mentions) = Mentions::new(&owned) else { return jobs::complete(id, Outcome::Err(Fail::Oom)) };
-    let (mut seen, mut bytes) = (0, 0);
+    let mut pace = Pace::new();
     loop {
         for i in 0..keys.len() {
             let Some((hash, key)) = owned.key(i) else { continue };
             if reads.has(i) {
                 continue;
             }
-            seen += 1;
-            if seen >= YIELD_KEYS || bytes >= YIELD_BYTES {
-                (seen, bytes) = (0, 0);
-                // Not `yield_once`: this core's network and mesh must get their turn too.
-                reactor::next_turn().await;
-            }
+            pace.key().await;
             if !with_store(|m| super::lsm::memtables_miss(m, hash, key)).unwrap_or(false) {
                 continue;
             }
@@ -164,7 +209,7 @@ pub(super) async fn read(
             let mut value = Ok(None);
             let found = state(key, &mut |s| {
                 if let TableState::Value(v) = s {
-                    bytes += v.len();
+                    pace.read(v.len());
                     // Charged first: refused before any memory is taken.
                     value = charge
                         .add(heap_cost(Value::footprint_of(v.len())))

@@ -265,6 +265,15 @@ impl Ring {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
     pub(crate) fn pop(&mut self) -> Option<u16> {
         if self.len == 0 {
             return None;
@@ -760,6 +769,18 @@ pub(crate) fn state(id: u16) -> JobState {
     with(|j| j.jobs.get(usize::from(id)).map(|j| j.state)).flatten().unwrap_or(JobState::Free)
 }
 
+/// Whether job `id` may keep a reader for more than one key's table read (`lsm`, "Fair reads"): a scan (looked at
+/// first: KEYS carries its pattern as one key), or a multi-key command's part, also one with a single key of this core
+/// (counting them would walk the key list).
+pub(crate) fn is_long(id: u16) -> bool {
+    with(|j| {
+        j.jobs.get(usize::from(id)).is_some_and(|job| {
+            job.state == JobState::Scanning || matches!(super::request_keys(&job.msg), super::ReqKeys::Many { .. })
+        })
+    })
+    .unwrap_or(false)
+}
+
 /// Job `id` ran to its outcome: its keys are released (a part's success keeps them: module docs, "Holds") and its
 /// answer goes out (local: kept for [`take`]; remote: once its tag is durable, a part at once).
 pub(crate) fn complete(id: u16, outcome: Outcome) {
@@ -1031,6 +1052,16 @@ async fn retrier(cell: &'static JobsCell) {
         // A round that freed jobs (or met a full ring again) flagged another: the rest of this pass runs first
         // (the ring's reader among it).
         wal::yield_once().await;
+    }
+}
+
+/// Test hook: jobs left behind by an engine stopped with jobs waiting for a reader go to the new engine's readers.
+#[cfg(test)]
+pub(crate) fn read_again_here() {
+    for id in 0..total() as u16 {
+        if matches!(state(id), JobState::Reading | JobState::Scanning) {
+            lsm::to_reader(id);
+        }
     }
 }
 

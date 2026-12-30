@@ -22,6 +22,7 @@ mod holds;
 mod lsm;
 mod mget;
 mod mset;
+mod readers;
 mod wal;
 
 use super::{
