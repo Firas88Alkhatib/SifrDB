@@ -183,3 +183,5 @@ these issues are fixed before review instead of after it. Add an item when a rev
   beside a parked task that could do it).
 - Incremental parsing: the bytes scanned again per arrival are bounded as well as the items parsed again, also for a token
   that never ends (tested with the longest one).
+- A commit that makes older log or table data unnecessary waits until the record that justifies it is durable on the
+  device, while running and in recovery (reading a record back does not prove that).

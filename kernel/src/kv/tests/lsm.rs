@@ -11,13 +11,14 @@ use kvstore::mem::MAX_FROZEN;
 
 use super::{
     MemPipe, YieldNow, bulk, cmd, keys_of, serve, setup,
-    wal::{Client, Session, drive, drive_until, info, pump, recover},
+    wal::{Client, Session, drive, drive_until, info, kick_here, pump, recover},
 };
 use crate::{
     cpu::{cpu_count, get_cpu_id},
     kv::{
-        lsm::{self, COMPACT_HOLD, FLUSH_HOLD, LsmInfo, TABLE_LIMIT},
+        lsm::{self, COMPACT_HOLD, DROP_HOLD, FLUSH_HOLD, LsmInfo, TABLE_LIMIT},
         server::Shared,
+        wal::{FAIL_NEXT, HOLD},
     },
     reactor::block_on,
     run_on,
@@ -1255,6 +1256,102 @@ fn lsm_flushall_during_a_flush_commit() {
     restart_all();
     check_all(&gone, "after a restart");
     expect(&cmd(&[b"DBSIZE"]), &int(0), "DBSIZE");
+}
+
+/// The tables a FLUSHALL drops stay until its log record is durable, for a local and a remote core: a log that fails
+/// before that (the client gets the error) keeps them, and a restart brings everything back, an APPEND whose base is
+/// only in a table included. A FLUSHALL whose record becomes durable removes them.
+#[test_case]
+fn lsm_flushall_keeps_the_tables_until_its_record_is_durable() {
+    let _s = Session::start();
+    hold_compactions();
+    freeze_at_all(SMALL);
+    let me = get_cpu_id();
+    for c in [me, (me + 1) % cpu_count()] {
+        let k = keys_of(c, 40, "lsm-fa-durable");
+        set_all(&k, 0);
+        flush_all();
+        expect(&cmd(&[b"APPEND", &k[0], b"tail"]), &int(516), "APPEND");
+        let mut want: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+            k.iter().map(|key| (key.clone(), Some(value(key, 0)))).collect();
+        want[0].1.as_mut().expect("a value").extend(b"tail");
+        let gone: Vec<(Vec<u8>, Option<Vec<u8>>)> = k.iter().map(|key| (key.clone(), None)).collect();
+        let before = lsm_info(c);
+        assert!(before.tables > 0, "CPU {c}: {before:?}");
+        for fails in [true, false] {
+            HOLD[c].store(true, Ordering::SeqCst);
+            let (mut conn, mut sh) = setup();
+            let mut pipe = MemPipe::new(4096, usize::MAX);
+            let mut out = pump(&mut conn, &mut sh, &mut pipe, &cmd(&[b"FLUSHALL"]), 2);
+            let deadline = time::now() + Duration::from_secs(20);
+            while info(c).pending_records == 0 {
+                assert!(time::now() < deadline, "CPU {c}: FLUSHALL never ran: {:?}", info(c));
+                out.extend(pump(&mut conn, &mut sh, &mut pipe, b"", 2));
+            }
+            // Time enough for the flusher to remove the tables, if it did not wait.
+            let until = time::now() + Duration::from_millis(50);
+            while time::now() < until {
+                out.extend(pump(&mut conn, &mut sh, &mut pipe, b"", 2));
+            }
+            let i = lsm_info(c);
+            assert!(i.drop_tables && i.tables == before.tables, "CPU {c}: removed before the record is durable: {i:?}");
+            assert!(out.is_empty(), "CPU {c}: answered before it was durable: {out:?}");
+            FAIL_NEXT[c].store(fails, Ordering::SeqCst);
+            HOLD[c].store(false, Ordering::SeqCst);
+            run_on(c, kick_here, 0).expect("run_on");
+            let got = serve(&mut conn, &mut sh, &mut pipe, b"", |o| o.ends_with(b"\r\n"));
+            if fails {
+                assert_eq!(got, b"-ERR WAL I/O error: not durable\r\n", "CPU {c}");
+                assert!(info(c).failed, "CPU {c}");
+                let until = time::now() + Duration::from_millis(20);
+                while time::now() < until {
+                    block_on(YieldNow(false));
+                }
+                let i = lsm_info(c);
+                assert!(i.tables == before.tables && !i.broken, "CPU {c}: removed after the log failed: {i:?}");
+                restart_all();
+                check_all(&want, "after a FLUSHALL that never became durable");
+            } else {
+                assert_eq!(got, b"+OK\r\n", "CPU {c}");
+                wait_for(c, "table removal", |i| i.tables == 0 && !i.drop_tables);
+                check_all(&gone, "after FLUSHALL");
+                restart_all();
+                check_all(&gone, "after FLUSHALL and a restart");
+            }
+        }
+    }
+}
+
+/// A restart between a durable FLUSHALL and its table removal: recovery replays the FLUSHALL and removes the tables
+/// before anything is served; a second restart finds none, and writes after it work.
+#[test_case]
+fn lsm_a_replayed_flushall_removes_the_tables_at_boot() {
+    let _s = Session::start();
+    hold_compactions();
+    freeze_at_all(SMALL);
+    let k = keys_all(80, "lsm-fa-boot");
+    set_all(&k, 0);
+    flush_all();
+    for hold in &DROP_HOLD[..cpu_count()] {
+        hold.store(true, Ordering::SeqCst);
+    }
+    expect(&cmd(&[b"FLUSHALL"]), b"+OK\r\n", "FLUSHALL");
+    let gone: Vec<(Vec<u8>, Option<Vec<u8>>)> = k.iter().map(|key| (key.clone(), None)).collect();
+    check_all(&gone, "before the removal");
+    for c in 0..cpu_count() {
+        let i = lsm_info(c);
+        assert!(i.drop_tables && i.tables > 0, "CPU {c}: {i:?}");
+    }
+    for round in 0..2 {
+        restart_all();
+        for c in 0..cpu_count() {
+            let i = lsm_info(c);
+            assert!(!i.drop_tables && i.tables == 0, "CPU {c}, restart {round}: {i:?}");
+        }
+        check_all(&gone, "after a restart");
+    }
+    set_all(&k[..4], 1);
+    check_all(&[(k[0].clone(), Some(value(&k[0], 1)))], "a write after the restarts");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

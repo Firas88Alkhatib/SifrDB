@@ -85,8 +85,13 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
   one-key reads, so multi-key jobs (MGET, EXISTS, DEL, MSETNX) and scans on the eight general ones cannot hold them up.
 - [x] **8.1e Resumable request parsing** ([notes](history.md#81e-resumable-request-parsing)): a request too large for the
   receive ring is parsed on from where it stopped, not again from its start for each argument.
-- [ ] **8.2 Expiry data model**: an expiry time in the memtable, SSTable and WAL records, a wall-clock source,
-  expired entries dropped at compaction (design check first: on-disk formats).
+- [x] **8.1f FLUSHALL waits for its log record** ([notes](history.md#81f-flushall-waits-for-its-log-record)): the
+  tables are removed only once the FLUSHALL is durable (a crash in between lost data).
+- **8.2 Expiry data model** ([ADR 0013](decisions/0013-key-expiry-data-model.md)):
+  - [ ] **8.2a Formats and rules** (host): the expiry in values, log records and tables (new versions), replay, and
+    expired entries dropped by flush and compaction under the ADR's rule.
+  - [ ] **8.2b Clock and kernel**: the wall clock (KVM's, else the RTC), the cached time per core, the drop rule's
+    inputs and the new formats in the service.
 - [ ] **8.3 Expiry commands**: SET EX/PX/EXAT/PXAT/KEEPTTL/NX/XX/GET, SETEX/PSETEX, EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT,
   TTL/PTTL, PERSIST, GETEX; lazy expiry on read.
 - [ ] **8.4 Active expiry**: a background sweep per core, as Redis's active expire cycle.

@@ -62,6 +62,7 @@ impl Drop for Session {
             FAIL_NEXT[c].store(false, Ordering::SeqCst);
             FULL[c].store(false, Ordering::SeqCst);
             lsm::FLUSH_HOLD[c].store(false, Ordering::SeqCst);
+            lsm::DROP_HOLD[c].store(false, Ordering::SeqCst);
             lsm::TABLE_LIMIT[c].store(0, Ordering::SeqCst);
             lsm::READ_HOLD[c].store(false, Ordering::SeqCst);
             lsm::COMMIT_HOLD[c].store(false, Ordering::SeqCst);

@@ -2137,3 +2137,21 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     `kernel/src/kv/tests/resume.rs`, and a resumed MSET that meets a busy WAL.
   - Follow-up: the server has no listen backlog, so a connect is reset while none of its 16 sockets listens. Seen again
     in a benchmark script (about 1 fill in 10 with 8 connects at once; the cause is inferred, not traced).
+
+### 8.1f FLUSHALL waits for its log record
+
+- [x] **8.1f FLUSHALL waits for its log record.**
+  - Bug (since 7.3b-ii, found by the design check of ADR 0013): the flusher removed a core's tables without waiting for
+    the FLUSHALL's record to be durable. After a crash in between, the log had no FLUSHALL and the tables were gone:
+    everything flushed was lost, and a replayed APPEND kept only its tail. The same after a failed log write, where the
+    client was told the FLUSHALL had failed. No FLUSHALL in that window had been acknowledged.
+  - Fix (`kernel/src/kv/lsm.rs`): the FLUSHALL's LSN is kept with the request (`drop_lsn`), and `drop_tables` waits for
+    it as `flush_one` waits for a store's last record. With a failed log the tables stay and the flusher sleeps; the
+    restart brings the data back.
+  - Test: `lsm_flushall_keeps_the_tables_until_its_record_is_durable` (log held, then failed, then durable; a local and
+    a remote core); it fails without the fix. No other write runs in that window: the FLUSHALL holds every key until it
+    is durable.
+  - Recovery had a narrower form (found by the review): a replayed FLUSHALL may be only in the device's volatile cache,
+    so `remove_tables_now` flushes the device first. `lsm_a_replayed_flushall_removes_the_tables_at_boot` runs that path
+    (nothing did before) but not the power loss itself, which QEMU cannot cut.
+  - Follow-up: the crash loop of `e2e` runs no FLUSHALL.

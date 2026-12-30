@@ -21,8 +21,8 @@ reads, recovery from manifest + WAL; 7.3b-ii) and the compaction and block cache
 7.4a) and the compaction task per core and the block cache in the kernel (7.4b-i) and the durable path benchmark
 (`bench --wal on`, 7.4b-ii), the durable path diagnosis (7.5a) and the shared log flush (`crates/flushgroup`, ADR 0011;
 7.5b) are done: M7 is complete; in M8, holds across cores for multi-key writes (`kernel/src/kv/jobs.rs`, ADR 0012;
-8.1a), MSET, MSETNX (8.1b), MGET (8.1c), fair table reads (8.1d) and resumable request parsing (8.1e) are done; next:
-roadmap 8.2 (expiry data model).
+8.1a), MSET, MSETNX (8.1b), MGET (8.1c), fair table reads (8.1d), resumable request parsing (8.1e) and FLUSHALL's
+durability fix (8.1f) are done; next: roadmap 8.2a (expiry formats and rules, ADR 0013).
 Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work
@@ -185,7 +185,8 @@ exits 0. While iterating use `cargo xtask check` (seconds).
 0005 Seastar-style shared-nothing · 0006 host + QEMU + E2E + fuzz tests · 0007 beat Redis on the same VM shape ·
 0008 cargo xtask, local only · 0009 device interrupts only while a core is idle · 0010 LSM data model (memory holds
 only recent writes) and the layout of a core's range · 0011 one device flush shared by the cores' logs ·
-0012 multi-key writes isolated against single-key commands, not crash-atomic.
+0012 multi-key writes isolated against single-key commands, not crash-atomic · 0013 key expiry: absolute times stored
+with the value, the rule for dropping expired entries, the clock.
 
 ## Still open
 

@@ -70,8 +70,9 @@
 //! through the core's NVMe queue as blocks fill, flushes the device cache, commits the manifest, and once the table is
 //! in the current `lsm::Version` drops the frozen store (`Memtables::flushed`) and releases the log up to the
 //! checkpoint. A FLUSHALL drops the frozen stores and, when tables may exist, asks for the tables to be removed: the
-//! flusher commits their removal before any further flush, a flush of a dropped store that has not staged its commit
-//! is abandoned, and no freeze happens until the removal is durable (so no read sees a dropped table).
+//! flusher commits their removal once the FLUSHALL's record is durable and before any further flush, a flush of a
+//! dropped store that has not staged its commit is abandoned, and no freeze happens until the removal is durable (so
+//! no read sees a dropped table).
 //!
 //! # Reads that miss memory, and the per-key order
 //!
@@ -359,6 +360,8 @@ struct LsmCore {
     generation: u64,
     /// A FLUSHALL asked for the tables to be removed; no freeze until that is durable.
     drop_tables: bool,
+    /// That FLUSHALL's LSN: its record must be durable before the removal is committed (`drop_tables`).
+    drop_lsn: u64,
     /// The core is full (module docs, "Disk full"): set under the floor of free pages or when a forced compaction
     /// could not make room, cleared once the free pages hold the headroom (or the floor) and a flush, or a removal.
     disk_full: bool,
@@ -591,6 +594,16 @@ impl LsmCore {
         }
     }
 
+    /// Whether a FLUSHALL's table removal is due. A failed log never makes the FLUSHALL durable: the tables stay for
+    /// the restart.
+    fn may_drop(&self) -> bool {
+        #[cfg(test)]
+        if DROP_HOLD[get_cpu_id()].load(Ordering::Relaxed) {
+            return false;
+        }
+        self.drop_tables && !self.broken && !wal::failed()
+    }
+
     /// Whether a flush may start now (test hook: held).
     fn may_flush(&self) -> bool {
         #[cfg(test)]
@@ -706,6 +719,9 @@ pub fn print_report() {
 pub(crate) static FLUSH_HOLD: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 #[cfg(test)]
 pub(crate) static TABLE_LIMIT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Test hook: the flusher starts no table removal (per core).
+#[cfg(test)]
+pub(crate) static DROP_HOLD: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// Test hooks: readers take no job (per core; `wake_readers_here` after clearing it); the flusher waits before a
 /// flush's commit I/O (its table built and finished) and says so in `COMMIT_WAITING`.
 #[cfg(test)]
@@ -977,6 +993,9 @@ pub(crate) fn begin_scan(pattern: Option<&[u8]>) -> Result<Scan, Room> {
 /// docs, "Flushing").
 pub(crate) fn after_flush_all() {
     let dropped = super::with_store(Memtables::take_tables_dropped).unwrap_or(false);
+    // Its record is the last one appended (nothing ran on this core since).
+    let lsn = wal::freeze_point().map_or(0, |(_, lsn)| lsn);
+    debug_assert!(!dropped || lsn != 0, "kv: a FLUSHALL dropped tables without a log record");
     with_core(|l| {
         l.close_window();
         l.ncps = 0;
@@ -984,6 +1003,7 @@ pub(crate) fn after_flush_all() {
         l.generation += 1;
         if dropped {
             l.drop_tables = true;
+            l.drop_lsn = lsn;
             l.wake_flusher();
         }
     });
@@ -1454,7 +1474,7 @@ async fn flusher(cell: &'static LsmCell) {
             let r = cell.with(|l| {
                 if l.stop {
                     Some(Work::Stop)
-                } else if l.drop_tables && !l.broken {
+                } else if l.may_drop() {
                     Some(Work::Drop)
                 } else if l.ncps > 0 && l.may_flush() && !l.flush_stalled() {
                     l.stalled = false;
@@ -1514,10 +1534,18 @@ pub(crate) fn break_here() {
     }
 }
 
-/// Removes every table (a FLUSHALL asked for it). The ids and the removal are taken in one borrow, so a compaction
-/// that commits meanwhile cannot leave its outputs out; a compaction's commit in flight makes it wait (`Busy`), a
-/// running one goes stale.
+/// Removes every table (a FLUSHALL asked for it), once the FLUSHALL's record is durable: after a crash before that the
+/// log has no FLUSHALL, and only the tables hold what was flushed (the base of a replayed APPEND too). The ids and the
+/// removal are taken in one borrow, so a compaction that commits meanwhile cannot leave its outputs out; a
+/// compaction's commit in flight makes it wait (`Busy`), a running one goes stale.
 async fn drop_tables(cell: &LsmCell, pages: &mut Pages) {
+    let Some(lsn) = cell.with(|l| l.drop_lsn) else { return };
+    while wal::durable() < lsn {
+        if wal::failed() || cell.with(|l| l.stop || l.broken).unwrap_or(true) {
+            return;
+        }
+        yield_once().await;
+    }
     let (mut commit, n) = loop {
         let begun = cell.with(|l| {
             let ids: Vec<u64> = l.engine.version().tables().iter().map(|t| t.id()).collect();
@@ -2698,6 +2726,9 @@ pub(crate) fn remove_tables_now(engine: &mut Engine, d: Disk) -> Result<usize, &
     if ids.is_empty() {
         return Ok(0);
     }
+    // The FLUSHALL was read back, but may still be only in the device's volatile cache (a guest reset between the log's
+    // write and its flush): it must be durable before the removal is written (`drop_tables`).
+    block_on(flush_disk()).map_err(|_| "the device flush failed")?;
     let mut commit = engine.begin_remove(&ids).map_err(|_| "the manifest refused the removal")?;
     let mut pages = Pages::new(IO_PAGES);
     loop {
@@ -2746,6 +2777,7 @@ pub(crate) fn install(mut engine: Engine, sb: Superblock) -> Result<(), &'static
         frozen_charged: 0,
         generation: 0,
         drop_tables: false,
+        drop_lsn: 0,
         disk_full: false,
         changes: 0,
         flush_blocked: None,
