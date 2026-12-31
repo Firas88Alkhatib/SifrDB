@@ -1,9 +1,14 @@
 use acpi_crate::{
     AcpiTables,
-    sdt::madt::{Madt, MadtEntry},
+    sdt::{
+        fadt::Fadt,
+        madt::{Madt, MadtEntry},
+    },
 };
 use bootloader_api::BootInfo;
 use spin::Once;
+
+pub use timeconv::rtc::CmosRtc;
 
 mod acpi_handler;
 use acpi_handler::AcpiHandler;
@@ -48,4 +53,17 @@ pub fn for_each_lapic_id(mut f: impl FnMut(u32)) -> Result<(), &'static str> {
 }
 pub fn is_lapic_enabled(flags: u32) -> bool {
     (flags & 0x01) != 0
+}
+
+/// The FADT's view of the CMOS RTC (the decision is `timeconv::rtc::CmosRtc::from_fadt`). Without a FADT: present,
+/// no century register (the PC default).
+pub fn cmos_rtc() -> CmosRtc {
+    let Some(mapping) = get_acpi().find_table::<Fadt>() else {
+        return CmosRtc::DEFAULT;
+    };
+    let fadt = mapping.get();
+    // Both fields are in a packed struct: copy them out before use.
+    let (century, boot_arch) = (fadt.century, fadt.iapc_boot_arch);
+    // `IAPC_BOOT_ARCH` bit 5, "CMOS RTC Not Present" (the crate names it after what the firmware offers instead).
+    CmosRtc::from_fadt(boot_arch.use_time_and_alarm_namespace_for_rtc(), century)
 }

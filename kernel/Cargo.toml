@@ -90,6 +90,11 @@ harness = false
 name = "device_poll_not_ready"
 harness = false
 
+# Own entry point: the wall clock before `init` (refused, no source, 0) and after it (roadmap 8.2b-i).
+[[test]]
+name = "wall_before_init"
+harness = false
+
 # Expected-panic test: `reactor::block_on` from inside a device poll on an AP panics (it would spin for ever).
 [[test]]
 name = "block_on_in_device_poll"

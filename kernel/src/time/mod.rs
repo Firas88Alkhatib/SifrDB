@@ -1,4 +1,5 @@
-//! The clock (roadmap 1.1): the TSC frequency, a monotonic `now()`, `busy_wait`, and the LAPIC timer frequency.
+//! The clock (roadmap 1.1): the TSC frequency, a monotonic `now()`, `busy_wait`, and the LAPIC timer frequency. The
+//! wall clock (Unix time, for key expiry) is [`wall`].
 //!
 //! The TSC frequency comes from the first source that works, in this order:
 //! 1. the hypervisor timing leaf 0x40000010 (EAX = TSC kHz), if CPUID.1:ECX[31] is set and leaf 0x40000000 reports it
@@ -14,6 +15,7 @@
 
 pub mod pm_timer;
 pub mod tsc;
+pub mod wall;
 
 use core::{
     fmt,
@@ -341,7 +343,14 @@ pub fn init_lapic_timer() -> Result<(), &'static str> {
 /// a saturation check. Before `init` it returns `Instant::ZERO`.
 #[inline]
 pub fn now() -> Instant {
-    let ticks = tsc::read().saturating_sub(PARAMS.tsc_at_init.load(Relaxed));
+    at_tsc(tsc::read())
+}
+
+/// What [`now`] returns at the TSC value `tsc` (a reading of [`tsc::read`] on this machine): for a caller that needs
+/// the same reading for another clock too (`wall`: KVM's system time and this clock at one TSC value).
+#[inline(always)]
+pub(crate) fn at_tsc(tsc: u64) -> Instant {
+    let ticks = tsc.saturating_sub(PARAMS.tsc_at_init.load(Relaxed));
     let scale = Scale::from_parts(PARAMS.tsc_to_ns_mult.load(Relaxed), PARAMS.tsc_to_ns_shift.load(Relaxed));
     Instant::from_nanos(scale.apply(ticks))
 }

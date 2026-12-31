@@ -171,11 +171,13 @@ impl Stage {
         }
     }
 
-    /// How many VMs a QEMU stage splits the lib's unit-test executable into (the debug run alone takes most of the
-    /// 120 s timeout under `ci`'s load); the filtered run and the self-test stay whole.
+    /// How many VMs a QEMU stage splits the lib's unit-test executable into (the debug run alone takes the whole
+    /// 120 s timeout: 119 s on a quiet machine at roadmap 8.2b-i, when the self-test, then still whole, timed out
+    /// under `ci`'s load). The self-test's deliberate failure is in one shard, the other must pass
+    /// (`Report::only_lib_unit_tests_failed`). The filtered run stays whole.
     fn shards(self) -> u32 {
         match self {
-            Stage::QemuTests | Stage::QemuTestsRelease | Stage::QemuTestsXapic => LIB_SHARDS,
+            Stage::QemuTests | Stage::QemuTestsRelease | Stage::QemuTestsXapic | Stage::HarnessSelftest => LIB_SHARDS,
             _ => 1,
         }
     }
@@ -1025,6 +1027,18 @@ mod tests {
         assert!(selftest_verdict(Ok(report(TestRun::Finished(Outcome::NoReport(Some(0))), &[OK]))).is_err());
         let build_error = selftest_verdict(Err("kernel build failed (exit status: 101)".into())).unwrap_err();
         assert!(build_error.contains("could not run") && build_error.contains("kernel build failed"));
+        // In shards: the shard with the deliberate failure fails, the other lib shard must pass like every other
+        // executable.
+        let sharded = |failing: TestRun, other: TestRun| {
+            let mut r = report(failing, &[OK]);
+            r.runs.extend(report(other, &[]).runs);
+            selftest_verdict(Ok(r))
+        };
+        assert_eq!(sharded(FAILED, OK), Ok(()));
+        assert_eq!(sharded(OK, FAILED), Ok(()));
+        assert!(sharded(OK, OK).unwrap_err().contains("every test passed"));
+        assert!(sharded(FAILED, TestRun::TimedOut).unwrap_err().contains("only the lib unit tests"));
+        assert!(sharded(TestRun::TimedOut, OK).is_err());
     }
 
     #[test]
@@ -1373,8 +1387,8 @@ mod tests {
         assert!(CI_STAGES.iter().filter(|s| **s != Stage::QemuTestsFilter).all(|s| s.filter().is_none()));
     }
 
-    /// The unfiltered QEMU stages split the lib run in two (also `check`'s, which is `qemu-tests`); the filtered run
-    /// and the self-test stay whole, so their single-run verdicts still hold.
+    /// The unfiltered QEMU stages and the self-test split the lib run in two (also `check`'s, which is `qemu-tests`);
+    /// the filtered run stays whole, so its single-run verdict still holds.
     #[test]
     fn the_unfiltered_qemu_stages_split_the_lib_run() {
         let shards: Vec<_> = CI_STAGES.iter().filter(|s| s.qemu().is_some()).map(|s| (s.name(), s.shards())).collect();
@@ -1385,7 +1399,7 @@ mod tests {
                 ("qemu-tests-filter", 1),
                 ("qemu-tests-release", 2),
                 ("qemu-tests-xapic", 2),
-                ("harness-selftest", 1)
+                ("harness-selftest", 2)
             ]
         );
     }

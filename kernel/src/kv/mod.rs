@@ -631,24 +631,24 @@ pub(crate) fn apply_held(m: &Message, target: jobs::Target) -> Option<jobs::Pend
     Some(p)
 }
 
-/// The time commands judge expiries by: nothing expires until roadmap 8.2b brings the clock.
-const NOW: u64 = 0;
-
 /// Runs `op` once (module docs of `jobs` and `lsm`): `fresh` commands first check the per-key order (log on or off:
 /// one load while nothing waits); writes make room first.
 fn run(op: Op, args: Args<'_>, known: &dyn Known, fresh: bool) -> Step {
     let me = get_cpu_id();
+    // The time this command judges expiries by (ADR 0013): this core's cached time, the same for the whole pass. Read
+    // here, when the command executes (a deferred one runs again after its table read and judges then).
+    let now = crate::reactor::now_ms();
     if fresh && !jobs::idle() && jobs::conflicts(&seq_keys(op, &args, me)) {
         return Step::Wait;
     }
     if !wal::on() {
         // Without a log no record is built (an empty scratch that never allocates) and no table exists.
         let r = with_store(|m| {
-            with_args(args, me, |a| classify(exec::execute::<NoLog>(m, None, op, a, known, NOW, &mut Vec::new())))
+            with_args(args, me, |a| classify(exec::execute::<NoLog>(m, None, op, a, known, now, &mut Vec::new())))
         });
         return match r {
             Some(Classified::Done(o)) => Step::Done(o),
-            Some(Classified::Scan) if op == Op::Keys => Step::Done(list_keys(pattern_of(&args))),
+            Some(Classified::Scan) if op == Op::Keys => Step::Done(list_keys(pattern_of(&args), now)),
             Some(Classified::Gather) => gather::first_run(&args),
             _ => Step::Done(Outcome::Err(Fail::Internal)),
         };
@@ -679,7 +679,7 @@ fn run(op: Op, args: Args<'_>, known: &dyn Known, fresh: bool) -> Step {
     }
     let r = with_store(|m| {
         wal::with_log(|log, scratch| {
-            with_args(args, me, |a| classify(exec::execute(m, Some(log), op, a, known, NOW, scratch)))
+            with_args(args, me, |a| classify(exec::execute(m, Some(log), op, a, known, now, scratch)))
         })
     })
     .flatten();
@@ -698,7 +698,7 @@ fn run(op: Op, args: Args<'_>, known: &dyn Known, fresh: bool) -> Step {
         Some(Classified::Scan) => {
             let older = with_store(|m| m.has_older()).unwrap_or(false);
             if op == Op::Keys && !older {
-                return Step::Done(list_keys(pattern_of(&args)));
+                return Step::Done(list_keys(pattern_of(&args), now));
             }
             let pattern = if op == Op::Keys { Some(pattern_of(&args)) } else { None };
             match lsm::begin_scan(pattern) {
@@ -750,14 +750,15 @@ fn mem_growth(op: Op, args: &Args<'_>, me: usize) -> usize {
     }
 }
 
-/// KEYS over the active store alone (nothing lies below it): its matching keys, encoded.
-fn list_keys(pattern: &[u8]) -> Outcome {
+/// KEYS over the active store alone (nothing lies below it): its matching keys that have not expired at `now` (the
+/// command's time, `run`), encoded.
+fn list_keys(pattern: &[u8], now: u64) -> Outcome {
     let r = with_store(|m| {
         let all = pattern == b"*";
         let mut out = Vec::new();
         let mut count = 0u64;
-        for (k, _) in m.active().iter() {
-            if all || kvstore::glob::keys_match(pattern, k) {
+        for (k, v) in m.active().iter() {
+            if !v.is_expired(now) && (all || kvstore::glob::keys_match(pattern, k)) {
                 count += 1;
                 if !encode_bulk(&mut out, k) {
                     return None;

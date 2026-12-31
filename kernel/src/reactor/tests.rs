@@ -16,9 +16,9 @@ use core::{
 
 use super::{
     DevicePoll, DevicePollError, DeviceSleep, DeviceSlot, Elapsed, IDLE_SPIN, RequestError, SpawnError, SpawnOnError,
-    TASK_SLOT, TASKS, block_on, device_polls, device_wakes, halts, is_sleeping, kinds, live_tasks, next_turn,
-    polls_device, request, requests_in_flight, requests_served, set_device_poll, sleep, sleep_calloffs, sleep_until,
-    spawn, spawn_on, spurious_wakes, stale_replies, take_device_poll, timeout, timers_armed,
+    TASK_SLOT, TASKS, block_on, device_polls, device_wakes, halts, is_sleeping, kinds, live_tasks, next_turn, now_ms,
+    polls_device, refresh_now, request, requests_in_flight, requests_served, set_device_poll, sleep, sleep_calloffs,
+    sleep_until, spawn, spawn_on, spurious_wakes, stale_replies, take_device_poll, timeout, timers_armed,
 };
 use crate::{
     cpu::{
@@ -32,7 +32,10 @@ use crate::{
     },
     memory::heap_allocations,
     mesh::{self, Message},
-    time::{self, Duration},
+    time::{
+        self, Duration,
+        wall::{wall_ms, wall_ms_at},
+    },
 };
 
 fn cores() -> usize {
@@ -2627,4 +2630,440 @@ fn a_storage_only_core_sleeps_after_the_short_idle_poll() {
     info!("reactor: storage-only core armed {best} ns after its last work (IDLE_POLL {} ns)", ns(super::IDLE_POLL));
     assert!(best >= ns(super::IDLE_POLL), "armed {best} ns after the last work, before IDLE_POLL");
     assert!(best < ns(IDLE_SPIN) * 3 / 4, "armed {best} ns after the last work: the long IDLE_SPIN, not IDLE_POLL");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The cached time (`now_ms`, ADR 0013 "One clock per core")
+
+/// On the calling core, inside its loop. Two tasks polled in one pass see one cached time, though the first spends
+/// 3 ms in its poll; in the next pass it is at least those 3 ms later (a pass reads the clock at its top). After a
+/// `sleep` it is not before the sleep's deadline (the timers and the cached time share the pass's reading). Over many
+/// passes it never goes back and is never ahead of the clock. Returns how far it moved, in ms.
+fn now_ms_passes_here(_: usize) -> u64 {
+    let me = get_cpu_id();
+    let first: Rc<Cell<(u64, u64, u64)>> = Rc::default();
+    let second: Rc<Cell<u64>> = Rc::default();
+    let moved: Rc<Cell<u64>> = Rc::default();
+    let done = Countdown::new(2);
+    {
+        let (first, moved, done) = (first.clone(), moved.clone(), done.clone());
+        let task = async move {
+            let a = now_ms();
+            time::busy_wait(Duration::from_millis(3));
+            let b = now_ms();
+            next_turn().await;
+            first.set((a, b, now_ms()));
+            let mut prev = now_ms();
+            for round in 0..20 {
+                let deadline = time::now() + Duration::from_micros(500);
+                sleep_until(deadline).await;
+                let now = now_ms();
+                assert!(now >= prev, "CPU {me}: the cached time went back in round {round}: {prev} -> {now}");
+                assert!(now >= wall_ms_at(deadline), "CPU {me}: a timer fired before the cached time reached it");
+                assert!(now <= wall_ms(), "CPU {me}: the cached time {now} is ahead of the clock");
+                prev = now;
+            }
+            moved.set(prev - a);
+            done.done();
+        };
+        assert!(spawn(task).is_ok());
+    }
+    {
+        let (second, done) = (second.clone(), done.clone());
+        let task = async move {
+            second.set(now_ms());
+            done.done();
+        };
+        assert!(spawn(task).is_ok());
+    }
+    block_on(done.wait());
+    let (a, b, c) = first.get();
+    assert!(a != 0, "CPU {me}: the cached time is 0");
+    assert_eq!(a, b, "CPU {me}: the cached time changed within one poll");
+    assert_eq!(second.get(), a, "CPU {me}: two tasks polled in one pass saw different times");
+    assert!(c >= a + 3, "CPU {me}: the pass after a 3 ms poll saw {c}, the one before {a}");
+    // 20 sleeps of 0.5 ms after the 3 ms, each judged by a pass's reading: no less than 13 ms.
+    assert!(moved.get() >= 13, "CPU {me}: the cached time moved {} ms over 13 ms of passes", moved.get());
+    moved.get()
+}
+
+#[test_case]
+fn now_ms_is_one_value_per_pass_moves_between_passes_and_never_goes_back_on_every_core() {
+    let mut cores_done = 0;
+    let mut most = 0;
+    run_on_all(now_ms_passes_here, 0, |_, moved| {
+        cores_done += 1;
+        most = most.max(moved);
+    })
+    .expect("run_on_all failed");
+    assert_eq!(cores_done, cores());
+    info!("reactor: the cached time moved at most {most} ms over 13 ms of passes on a core");
+}
+
+fn now_ms_here(_: usize) -> u64 {
+    now_ms()
+}
+
+/// Every core's cached time is the wall clock of the pass that reads it: a call that wakes a core out of a long sleep
+/// sees a time from after the wake (the pass reads the clock before it serves the call), within the boot CPU's clock
+/// just before and after the call. The slack after the call covers the cores' TSC difference and the rounding to
+/// milliseconds (the AP read its clock before the call returned). The slack before it is wider: an AP that was awake
+/// reads its clock at the top of the pass and serves the call later in it, and on a loaded host its vCPU can be away
+/// in between; a time cached before the sleep is 50 ms old, twice that slack.
+#[test_case]
+fn now_ms_of_every_core_is_fresh_when_a_call_ends_its_sleep() {
+    const SLACK_MS: u64 = 5;
+    const EARLY_SLACK_MS: u64 = 25;
+    let n = cores();
+    for ap in 1..n {
+        assert!(spin_until(Duration::from_secs(2), || is_sleeping(ap)), "CPU {ap} never went to sleep");
+    }
+    // Long enough that a time cached before the sleep would be far outside the slack.
+    time::busy_wait(Duration::from_millis(50));
+    let mut slept = 0;
+    for ap in 1..n {
+        slept += usize::from(is_sleeping(ap));
+        let before = wall_ms();
+        let cached = run_on(ap, now_ms_here, 0).expect("run_on");
+        let after = wall_ms();
+        assert!(
+            cached + EARLY_SLACK_MS >= before && cached <= after + SLACK_MS,
+            "CPU {ap}'s cached time {cached} is outside the clock around the call ({before}..={after})"
+        );
+    }
+    assert!(slept >= 1, "no AP was asleep before its call: nothing checked the wake");
+    // The boot CPU, inside its loop: its own clock, so no slack.
+    let before = wall_ms();
+    let cached = block_on(async {
+        next_turn().await;
+        now_ms()
+    });
+    let after = wall_ms();
+    assert!((before..=after).contains(&cached), "the BSP's cached time {cached} is outside {before}..={after}");
+}
+
+static NOW_SIGNAL: Signal = Signal::new();
+
+/// On an AP: once the boot CPU's `block_on` future waits on `NOW_SIGNAL`, fires it 100 ms later.
+async fn fire_now_signal_later(_: usize) {
+    let deadline = time::now() + Duration::from_secs(10);
+    while !NOW_SIGNAL.registered() {
+        assert!(time::now() < deadline, "the boot CPU never waited on the signal");
+        sleep(Duration::from_micros(200)).await;
+    }
+    sleep(Duration::from_millis(100)).await;
+    NOW_SIGNAL.fire();
+}
+
+/// `block_on` polls its future outside the passes, so it refreshes the cached time before each poll: before the first
+/// (no pass has run on the boot CPU since the last `block_on`), and after a sleep that a remote wake of the future
+/// ended (no pass runs between the `hlt` and the poll). Outside `block_on` the boot CPU's cached time stands still
+/// until `refresh_now`.
+#[test_case]
+fn block_on_refreshes_now_ms_before_its_first_poll_and_after_a_remote_wake_ends_a_sleep() {
+    cores();
+    let me = get_cpu_id();
+    let stale = now_ms();
+    assert!(stale != 0);
+    time::busy_wait(Duration::from_millis(5));
+    assert_eq!(now_ms(), stale, "the cached time moved without a pass");
+    assert!(stale + 5 <= wall_ms(), "a 5 ms wait left the clock at {}, the cached time at {stale}", wall_ms());
+    let before = wall_ms();
+    let first = block_on(async { now_ms() });
+    let after = wall_ms();
+    assert!((before..=after).contains(&first), "block_on's first poll saw {first}, the clock {before}..={after}");
+
+    time::busy_wait(Duration::from_millis(5));
+    let before = wall_ms();
+    let refreshed = refresh_now();
+    assert!(refreshed >= before && refreshed <= wall_ms(), "refresh_now gave {refreshed}, the clock was {before}");
+    assert_eq!(now_ms(), refreshed);
+
+    // The remote wake: an AP's task fires the signal 100 ms after this core's future began to wait, by which time
+    // this core sleeps in `hlt`.
+    let halted = halts(me);
+    assert_eq!(spawn_on(1, fire_now_signal_later, 0), Ok(()));
+    let (waiting, woken, clock) = block_on(async {
+        let waiting = now_ms();
+        NOW_SIGNAL.next().await;
+        (waiting, now_ms(), wall_ms())
+    });
+    assert!(woken >= waiting + 100, "woken 100 ms later, the future saw {woken} after {waiting}");
+    assert!(woken <= clock, "the cached time {woken} is ahead of the clock {clock}");
+    assert!(halts(me) > halted, "the boot CPU did not sleep while it waited: the wake did not end a sleep");
+}
+
+/// In a `run_on` body on an AP (served at the top of a pass): a `block_on` there runs nested passes, and each reads
+/// the clock itself. A task that sleeps 10 ms in them sees the cached time at least 10 ms past the body's.
+fn now_ms_nested_here(_: usize) -> u64 {
+    let me = get_cpu_id();
+    // Read afresh: a body's time that happened to be stale would hide passes that do not read the clock.
+    let outer = refresh_now();
+    let in_task: Rc<Cell<u64>> = Rc::default();
+    let done = Countdown::new(1);
+    {
+        let (in_task, done) = (in_task.clone(), done.clone());
+        let task = async move {
+            sleep(Duration::from_millis(10)).await;
+            in_task.set(now_ms());
+            done.done();
+        };
+        assert!(spawn(task).is_ok());
+    }
+    block_on(done.wait());
+    let after = now_ms();
+    assert!(in_task.get() >= outer + 10, "CPU {me}: a task of a nested pass saw {}, the body {outer}", in_task.get());
+    assert!(after >= in_task.get(), "CPU {me}: the cached time went back after the nested passes");
+    assert!(after <= wall_ms(), "CPU {me}: the cached time {after} is ahead of the clock");
+    after - outer
+}
+
+#[test_case]
+fn now_ms_moves_forward_in_nested_passes() {
+    cores();
+    let mut ran = 0;
+    for ap in 1..cores() {
+        let moved = run_on(ap, now_ms_nested_here, 0).expect("run_on");
+        assert!(moved >= 10, "CPU {ap}: the cached time moved {moved} ms over a 10 ms nested sleep");
+        ran += 1;
+    }
+    assert!(ran >= 1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Timers are judged by the pass's clock reading (taken at its top)
+
+/// Shared by the two tasks of the "due during a pass" tests, both on one core.
+#[derive(Default)]
+struct DueShared {
+    /// Passes of this core's loop, counted by the blocker (`next_turn`: it is polled once in each).
+    pass: Cell<u64>,
+    /// The current round (0: none yet) and its timer's deadline, ns of `time::now()`.
+    round: Cell<u32>,
+    deadline: Cell<u64>,
+    /// How long before the deadline the blocker wakes by a timer of its own, in ns; 0: it is polled in every pass.
+    lead: Cell<u64>,
+    /// Set by the blocker when one poll of it began before the round's deadline and ended after it: the pass that
+    /// poll was in, when it ended (ns) and this core's `halts` then.
+    blocked: Cell<Option<(u64, u64, u64)>>,
+    stop: Cell<bool>,
+}
+
+/// What the timer task of the "due during a pass" tests measured.
+#[derive(Clone, Copy, Default)]
+struct DueInPass {
+    /// Rounds in which the deadline fell inside a poll of the blocker, of all rounds: polled in every pass, then
+    /// woken by its own timer on an otherwise idle core.
+    hits: [u32; 2],
+    rounds: [u32; 2],
+    /// Longest time from the end of the blocker's poll to the timer task's poll, ns.
+    worst: u64,
+}
+
+/// How long the blocker's poll runs on past the deadline.
+const DUE_OVERRUN_NS: u64 = 300_000;
+/// Polled in every pass, the blocker starts its long poll in the first pass that begins this close to the deadline.
+const DUE_WINDOW_NS: u64 = 200_000;
+/// Hits wanted per mode, and the most rounds tried for them (a round misses when the vCPU was away over the window).
+const DUE_HITS: u32 = 8;
+const DUE_ROUNDS: u32 = 100;
+
+/// Spins in one poll from before the round's deadline until `DUE_OVERRUN_NS` past it: the timer comes due during a
+/// pass, after the pass read the clock (this poll began before the deadline, the pass before this poll).
+async fn due_blocker(s: Rc<DueShared>, done: Rc<Countdown>) {
+    let me = get_cpu_id();
+    let mut seen = 0;
+    loop {
+        next_turn().await;
+        s.pass.set(s.pass.get() + 1);
+        if s.stop.get() {
+            break;
+        }
+        if s.round.get() == seen {
+            continue;
+        }
+        let deadline = s.deadline.get();
+        let lead = s.lead.get();
+        if lead != 0 {
+            // Woken by a timer of its own shortly before the deadline: the core has nothing else to do, and sleeps.
+            seen = s.round.get();
+            sleep_until(time::Instant::from_nanos(deadline - lead)).await;
+        }
+        let now = ns_now();
+        if now >= deadline {
+            // Too late (the vCPU was away, or the wake took longer than the lead): the round does not count.
+            seen = s.round.get();
+            continue;
+        }
+        if lead == 0 && deadline - now > DUE_WINDOW_NS {
+            continue;
+        }
+        seen = s.round.get();
+        while ns_now() < deadline + DUE_OVERRUN_NS {
+            core::hint::spin_loop();
+        }
+        s.blocked.set(Some((s.pass.get(), ns_now(), halts(me))));
+        if lead != 0 {
+            // No work of this task until well after the timer task must have run: only that timer keeps the core up.
+            sleep_until(time::Instant::from_nanos(deadline + 4 * DUE_OVERRUN_NS)).await;
+        }
+    }
+    done.done();
+}
+
+fn ns_now() -> u64 {
+    time::now().as_nanos()
+}
+
+/// Sleeps until a deadline that the blocker's poll runs across, `DUE_HITS` times in each mode. The timer must fire
+/// in the pass right after the one the blocker's poll was in (the next clock reading is past the deadline), never
+/// early, and on an otherwise idle core without a `hlt` in between (nothing waits for the LAPIC to notice it).
+async fn due_timer(s: Rc<DueShared>, out: Rc<Cell<DueInPass>>, done: Rc<Countdown>) {
+    let me = get_cpu_id();
+    let mut r = DueInPass::default();
+    for (mode, idle) in [false, true].into_iter().enumerate() {
+        let mut lead = if idle { 150_000 } else { 0 };
+        while r.hits[mode] < DUE_HITS && r.rounds[mode] < DUE_ROUNDS {
+            r.rounds[mode] += 1;
+            s.blocked.set(None);
+            let deadline = time::now() + Duration::from_millis(2) + Duration::from_nanos(lead);
+            s.deadline.set(deadline.as_nanos());
+            s.lead.set(lead);
+            s.round.set(s.round.get() + 1);
+            sleep_until(deadline).await;
+            let woke = ns_now();
+            let (pass, halted, cached) = (s.pass.get(), halts(me), now_ms());
+            assert!(woke >= deadline.as_nanos(), "CPU {me}: a timer fired {} ns early", deadline.as_nanos() - woke);
+            // The pass that fired it judged it by its own reading, which is also the cached time.
+            assert!(cached >= wall_ms_at(deadline), "CPU {me}: a timer fired in a pass whose time is before it");
+            let Some((blocked_pass, end, halts_then)) = s.blocked.get() else {
+                // The blocker missed its window; on an idle core give its wake more room.
+                if idle {
+                    lead = (lead * 2).min(5_000_000);
+                }
+                continue;
+            };
+            r.hits[mode] += 1;
+            r.worst = r.worst.max(woke.saturating_sub(end));
+            if idle {
+                assert_eq!(
+                    halted, halts_then,
+                    "CPU {me}: the core slept between the pass in which a timer came due and the timer's task"
+                );
+            } else {
+                assert_eq!(
+                    pass,
+                    blocked_pass + 1,
+                    "CPU {me}: a timer that came due during pass {blocked_pass} fired in pass {pass}, not the next"
+                );
+            }
+        }
+        assert_eq!(
+            r.hits[mode], DUE_HITS,
+            "CPU {me}: the deadline fell inside the blocker's poll in only {} of {} rounds (idle core: {idle})",
+            r.hits[mode], r.rounds[mode]
+        );
+    }
+    s.stop.set(true);
+    out.set(r);
+    done.done();
+}
+
+/// On the calling core, inside `block_on` (on an AP: nested in a call body).
+fn due_during_a_pass_here(_: usize) -> u64 {
+    let me = get_cpu_id();
+    let (s, out, done) = (Rc::new(DueShared::default()), Rc::<Cell<DueInPass>>::default(), Countdown::new(2));
+    assert!(spawn(due_blocker(s.clone(), done.clone())).is_ok());
+    assert!(spawn(due_timer(s, out.clone(), done.clone())).is_ok());
+    block_on(done.wait());
+    let r = out.get();
+    assert_eq!(r.hits, [DUE_HITS; 2], "CPU {me}: the timer task did not finish");
+    assert_eq!(timers_armed(), 0, "CPU {me}: timers left armed");
+    r.worst
+}
+
+/// The timers of a pass are judged by the clock reading at its top (the same reading is the pass's cached time), so
+/// one that comes due later in the pass waits for the next: it must fire there, on every core.
+#[test_case]
+fn a_timer_that_comes_due_during_a_pass_fires_in_the_next_pass_on_every_core() {
+    let mut cores_done = 0;
+    let mut worst = 0;
+    run_on_all(due_during_a_pass_here, 0, |_, late| {
+        cores_done += 1;
+        worst = worst.max(late);
+    })
+    .expect("run_on_all failed");
+    assert_eq!(cores_done, cores());
+    info!("reactor: a timer due during a pass ran at most {worst} ns after that pass's long poll ended");
+}
+
+/// 0 while the tasks run on the AP, then the worst lateness in ns + 1.
+static DUE_ON_AP: AtomicU64 = AtomicU64::new(0);
+
+/// In a call body on the AP: spawns the blocker and returns the timer task (`spawn_on` spawns it), so both run in the
+/// AP's own run loop (`run_ap`), not in a `block_on`.
+fn due_tasks_for_the_run_loop(_: usize) -> impl Future<Output = ()> {
+    let (s, out, done) = (Rc::new(DueShared::default()), Rc::<Cell<DueInPass>>::default(), Countdown::new(2));
+    assert!(spawn(due_blocker(s.clone(), done.clone())).is_ok());
+    async move {
+        due_timer(s, out.clone(), done).await;
+        assert_eq!(out.get().hits, [DUE_HITS; 2]);
+        DUE_ON_AP.store(out.get().worst + 1, Ordering::Release);
+    }
+}
+
+#[test_case]
+fn a_timer_that_comes_due_during_a_pass_fires_in_the_next_pass_of_an_aps_run_loop() {
+    let ap = cores() - 1;
+    DUE_ON_AP.store(0, Ordering::Release);
+    assert_eq!(spawn_on(ap, due_tasks_for_the_run_loop, 0), Ok(()));
+    assert!(
+        spin_until(Duration::from_secs(10), || DUE_ON_AP.load(Ordering::Acquire) != 0),
+        "CPU {ap}'s tasks did not finish in 10 s"
+    );
+    let worst = DUE_ON_AP.load(Ordering::Acquire) - 1;
+    info!("reactor: in CPU {ap}'s run loop a timer due during a pass ran {worst} ns after that pass's long poll ended");
+    // The blocker ends in the pass after the timer task; then the AP is idle again.
+    assert!(spin_until(Duration::from_secs(2), || is_sleeping(ap)), "CPU {ap} did not go back to sleep");
+}
+
+/// On the calling core: a clock reading from before the cached time (a TSC that stepped back) leaves the cached time
+/// where it is; a later one moves it to exactly that reading's wall-clock time. Returns how far it was moved, in ms.
+///
+/// Isolation: the test leaves the cached time 2 ms ahead of the clock, then waits 3 ms, so no later test on this
+/// core finds it ahead.
+fn now_ms_refresh_here(_: usize) -> u64 {
+    let me = get_cpu_id();
+    let reactor = super::local().expect("no reactor on this core");
+    let cached = refresh_now();
+    assert!(cached != 0, "CPU {me}: the cached time is 0");
+    let now = time::now();
+    let second_ago = time::Instant::from_nanos(now.as_nanos().saturating_sub(1_000_000_000));
+    assert!(wall_ms_at(second_ago) < cached, "CPU {me}: up for less than a millisecond");
+    for earlier in [time::Instant::ZERO, second_ago] {
+        assert_eq!(reactor.refresh(earlier), cached, "CPU {me}: an earlier clock reading moved the cached time back");
+        assert_eq!(now_ms(), cached, "CPU {me}: the cached time went back");
+    }
+    let ahead = time::now() + Duration::from_millis(2);
+    let moved = reactor.refresh(ahead);
+    assert_eq!(moved, wall_ms_at(ahead), "CPU {me}: a later clock reading is not the cached time");
+    assert!(moved > cached, "CPU {me}: 2 ms ahead is the same millisecond");
+    assert_eq!(now_ms(), moved);
+    // The real clock is behind it now: a refresh keeps it (or, 2 ms later, passes it).
+    assert!(refresh_now() >= moved, "CPU {me}: a refresh moved the cached time back");
+    time::busy_wait(Duration::from_millis(3));
+    assert!(now_ms() <= wall_ms(), "CPU {me}: the cached time is still ahead of the clock");
+    moved - cached
+}
+
+/// I2 of the design: on a core the cached time never goes back, even if the clock reading does.
+#[test_case]
+fn now_ms_never_goes_back_when_the_clock_reading_does() {
+    let mut cores_done = 0;
+    run_on_all(now_ms_refresh_here, 0, |cpu, moved| {
+        assert!((1..=3).contains(&moved), "CPU {cpu}: a reading 2 ms ahead moved the cached time {moved} ms");
+        cores_done += 1;
+    })
+    .expect("run_on_all failed");
+    assert_eq!(cores_done, cores());
 }

@@ -18,6 +18,12 @@
 //! arrives after the re-check still ends the `hlt`. After the sleep, whatever ended it, every device suppresses its
 //! interrupt again ([`DevicePoll::disarm`]): under load there is no device interrupt at all (ADR 0009).
 //!
+//! **The time of a pass.** Each pass reads the clock once, at its top (one TSC reading, [`Pass`]): that reading is
+//! what its timers are judged by (one that comes due later in the pass fires in the next; the sleep re-check reads the
+//! clock afresh), what the idle period is measured with ([`Idle`]), and, as Unix milliseconds, this core's cached
+//! wall-clock time ([`now_ms`], ADR 0013 "One clock per core"): what every command of the pass judges key expiry by.
+//! It never goes back on a core. `block_on` refreshes it before every poll of its future.
+//!
 //! **Doorbells per pass.** A mesh `send` or remote wake made inside a pass (by a handler or a task) only sets the
 //! destination's bit in this core's doorbell mask; the pass ends with one fence (`exec::publish_fence`) and one load
 //! of each marked core's sleep flag. Outside a pass (the BSP outside `block_on`, `run_on` bodies, a `run_on` wait, raw
@@ -190,6 +196,9 @@ pub(crate) struct Reactor {
     polling_device: Cell<bool>,
     /// Live [`LoopHold`]s: tasks of this core that other cores wait on; `block_on` does not return while any is live.
     holds: Cell<u32>,
+    /// This core's cached wall-clock time in Unix milliseconds ([`now_ms`]): set at the top of every pass, never 0,
+    /// never lowered.
+    now_ms: Cell<u64>,
 }
 
 /// What `arm_timer` last armed.
@@ -451,6 +460,8 @@ impl Reactor {
             ptr::addr_of_mut!((*p).device_woke).write(Cell::new(false));
             ptr::addr_of_mut!((*p).polling_device).write(Cell::new(false));
             ptr::addr_of_mut!((*p).holds).write(Cell::new(0));
+            // Never 0: `time::wall::init` ran long before any reactor is built.
+            ptr::addr_of_mut!((*p).now_ms).write(Cell::new(time::wall::wall_ms()));
         }
     }
 
@@ -464,8 +475,23 @@ impl Reactor {
         &STATS[self.me]
     }
 
-    /// One pass of the run loop; whether it did anything.
-    fn turn(&'static self, serve_calls: bool) -> bool {
+    /// Moves the cached wall-clock time to the monotonic time `now` (a reading of `time::now()`), never back: if the
+    /// TSC stepped back the old value stays. Returns the cached time.
+    #[inline(always)]
+    fn refresh(&self, now: time::Instant) -> u64 {
+        let ms = time::wall::wall_ms_at(now).max(self.now_ms.get());
+        self.now_ms.set(ms);
+        ms
+    }
+
+    /// One pass of the run loop.
+    fn turn(&'static self, serve_calls: bool) -> Pass {
+        // The pass's one clock reading: the cached time of its commands, what its timers are judged by, and what the
+        // idle logic measures with. Before the calls, so a call body that ended this core's sleep does not see the
+        // time from before the sleep.
+        let tsc = time::tsc::read();
+        let now = time::at_tsc(tsc);
+        self.refresh(now);
         // Calls first, unbatched: a call body may wait for another core it sent to.
         let mut worked = serve_calls && call::serve_pending_here();
         self.batching.set(true);
@@ -473,7 +499,7 @@ impl Reactor {
         // for the next.
         self.paused.wake_all();
         worked |= self.poll_mesh() != 0;
-        worked |= self.expire_timers() != 0;
+        worked |= self.expire_timers(now.as_nanos()) != 0;
         worked |= self.exec().run_ready(TASK_BUDGET) != 0;
         // Last: what the tasks queued for the devices goes out in this pass (one flush per pass).
         worked |= self.poll_device();
@@ -485,7 +511,7 @@ impl Reactor {
                 bump(&self.stats().spurious_wakes, 1);
             }
         }
-        worked
+        Pass { worked, tsc }
     }
 
     /// Polls this core's devices, if it has any; whether any did anything.
@@ -614,10 +640,9 @@ impl Reactor {
         })
     }
 
-    /// Wakes every task whose timer is due; returns how many.
-    fn expire_timers(&self) -> usize {
+    /// Wakes every task whose timer is due at `now` (ns of `time::now()`: the pass's reading); returns how many.
+    fn expire_timers(&self, now: u64) -> usize {
         let Some(next) = self.timers.with(|t| t.next_deadline()) else { return 0 };
-        let now = now_ns();
         if next > now {
             return 0;
         }
@@ -773,6 +798,15 @@ impl Reactor {
     }
 }
 
+/// What a pass of the run loop ([`Reactor::turn`]) reports.
+#[derive(Clone, Copy)]
+struct Pass {
+    /// It did something.
+    worked: bool,
+    /// The TSC at its top: the pass's only clock reading.
+    tsc: u64,
+}
+
 /// The run loop of an AP, forever. Called by `call::serve` once [`ready_here`].
 pub(crate) fn run_ap() -> ! {
     let Some(reactor) = local() else { crate::cpu::halt_loop() };
@@ -809,15 +843,16 @@ impl Idle {
         Idle { since: None, ticks: time::nanos_to_tsc(IDLE_POLL), device_ticks: time::nanos_to_tsc(IDLE_SPIN) }
     }
 
-    /// After a pass that did (`worked`) or did not do anything, on a core with a device or without: whether to sleep
-    /// now.
+    /// After `pass`, which did or did not do anything, on a core with a device or without: whether to sleep now. The
+    /// idle period is measured between the tops of passes (`pass.tsc`: no clock reading of its own), so it runs from
+    /// the top of the first pass that found nothing to the top of the last.
     #[inline]
-    fn should_sleep(&mut self, worked: bool, device: bool) -> bool {
-        if worked {
+    fn should_sleep(&mut self, pass: Pass, device: bool) -> bool {
+        if pass.worked {
             self.since = None;
             return false;
         }
-        let now = time::tsc::read();
+        let now = pass.tsc;
         let ticks = if device { self.device_ticks } else { self.ticks };
         match self.since {
             None => {
@@ -874,8 +909,18 @@ pub fn init() -> Result<(), &'static str> {
     });
     // Release: a core that sees `ready` sees its own reactor pointer (it stored it) and `INBOXES`.
     GLOBAL.ready.store(true, Ordering::Release);
-    // Wake every AP from `call::serve`'s `hlt`, so it sees `ready` and enters the run loop.
-    run_on_all(|_| 0, 0, |_, _| {}).map_err(|_| "reactor: an AP did not enter the run loop")?;
+    // Wake every AP from `call::serve`'s `hlt`, so it sees `ready` and enters the run loop. Every core also reads the
+    // clock into its cached time here: until now `now_ms` was the clock itself on it (no reactor), which is ahead of
+    // the value its reactor was built with, and the cached time must not go back.
+    run_on_all(
+        |_| {
+            refresh_now();
+            0
+        },
+        0,
+        |_, _| {},
+    )
+    .map_err(|_| "reactor: an AP did not enter the run loop")?;
     info!(
         "reactor: {cpus} cores, {TASKS} tasks x {TASK_SLOT} B, {TIMERS} timers, {PENDING} requests in flight; {} KiB \
          per core",
@@ -898,6 +943,39 @@ fn setup(_: usize) -> u64 {
     // SAFETY: `run_on_all` runs this on cores past `per_cpu_init`.
     unsafe { get_cpu_info() }.reactor.set(p);
     p as u64
+}
+
+/// This core's cached wall-clock time: milliseconds since the Unix epoch (ADR 0013 "One clock per core"), read once
+/// at the top of every reactor pass (and before every poll of a `block_on` future). What commands judge key expiry
+/// by: one load, no clock read.
+///
+/// - Never 0, and never before the wall clock at boot.
+/// - Never goes back on a core, the switch from the clock to the cached value included (`reactor::init` refreshes
+///   every core as it makes the reactors ready, before anything else runs on them). Across cores it is comparable
+///   only as far as their clocks agree (`time::now`); a key is judged by its owner core alone.
+/// - Good for the synchronous stretch it was read in: everything in one pass sees the same value, the next pass may
+///   see a later one (so may a nested pass: a `block_on` in a call body this core serves while a task of it waits in
+///   `run_on`). A task reads it again after every `await`; a decision made from it has no `await` and no `run_on`
+///   between the read and the decision.
+/// - Stale, never ahead, where no pass has run for a while: code the boot CPU runs outside `block_on`, a `run_on`
+///   body that waits for another core. Such code (and tests) can call [`refresh_now`] first.
+///
+/// Before `reactor::init` (no reactor on this core) it is the wall clock itself (`time::wall::wall_ms`).
+#[inline]
+pub fn now_ms() -> u64 {
+    match local() {
+        Some(reactor) => reactor.now_ms.get(),
+        None => time::wall::wall_ms(),
+    }
+}
+
+/// Reads the clock into this core's cached time ([`now_ms`]) outside the reactor's own refreshes, and returns it. Not
+/// for the hot path (the pass already did it), and not between a command's read of the time and its decision.
+pub(crate) fn refresh_now() -> u64 {
+    match local() {
+        Some(reactor) => reactor.refresh(time::now()),
+        None => time::wall::wall_ms(),
+    }
 }
 
 /// Why [`spawn`] refused a future; each variant hands it back.
@@ -1009,16 +1087,19 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     reactor.exec.take_root_wake();
     let mut idle = Idle::new();
     let output = loop {
+        // The future runs outside a pass: its first poll before any, a later one right after a sleep that a remote
+        // wake of it ended. It gets a fresh cached time each time.
+        reactor.refresh(time::now());
         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
             finish_holds(reactor, serve_calls);
             break output;
         }
         loop {
-            let worked = reactor.turn(serve_calls);
+            let pass = reactor.turn(serve_calls);
             if reactor.exec.take_root_wake() {
                 break;
             }
-            if idle.should_sleep(worked, spins_long(reactor.has_device.get())) {
+            if idle.should_sleep(pass, spins_long(reactor.has_device.get())) {
                 if reactor.sleep(serve_calls) {
                     idle.retry_after_one_pass();
                 }

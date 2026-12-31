@@ -345,7 +345,6 @@ pub fn translate_page(addr: VirtAddr) -> Option<(PhysAddr, PageTableFlags, u64)>
 }
 
 /// The physical address and leaf flags `addr` translates to in the active page table, or `None` if it is unmapped.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
 pub fn translate(addr: VirtAddr) -> Option<(PhysAddr, PageTableFlags)> {
     translate_page(addr).map(|(phys, flags, _)| (phys, flags))
 }

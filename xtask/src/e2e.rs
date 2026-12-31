@@ -13,6 +13,10 @@
 //! 7. the Redis server on port 6379 (a second forwarded port) with the real `redis-cli` and a raw client
 //!    (`crate::redis`: every command and its errors, pipelining across cores, large values, protocol errors, figures).
 //!
+//! Before those, the guest's wall clock (roadmap 8.2b, the boot line `WALL_CLOCK`) is compared with the host's: it
+//! must lie between the host's time when QEMU was started (less `CLOCK_SLACK`) and when the line arrived (plus
+//! `CLOCK_AHEAD_SLACK`).
+//!
 //! Alongside, on the release image: the restart check (`crate::e2e_restart`: writes, SIGKILL, reboot on the same
 //! disk, every acknowledged write read back), the crash loop (`crate::e2e_crash`: SIGKILL while clients write, a
 //! few times over, boots killed too; nothing acknowledged may be lost) and the overwrite run (`crate::e2e_overwrite`:
@@ -33,7 +37,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
@@ -69,6 +73,32 @@ const CHECKS_BUDGET: Duration = Duration::from_secs(300);
 pub const REPORT: &str = "echo: report: ";
 /// How long the guest's report may take after the checks (it prints after 500 ms without traffic).
 const REPORT_WAIT: Duration = Duration::from_secs(10);
+/// The start of the kernel's wall-clock line (`init` in `kernel/src/time/wall.rs`):
+/// `time: wall clock <unix ms> ms (<y-m-d h:m:s> UTC) from <KVM|RTC>`.
+pub const WALL_CLOCK: &str = "time: wall clock ";
+/// How far before the host's time at QEMU's start the guest's clock may be. The CMOS RTC (the source without KVM)
+/// shows whole seconds counted from QEMU's start: it is late by up to 2 s; KVM's clock is the host's.
+pub const CLOCK_SLACK: Duration = Duration::from_secs(2);
+/// How far after the host's time at the wall-clock line's arrival the guest's clock may be. Neither source runs ahead
+/// of the host (the guest read it before the line left): this only allows for the host's clock being stepped.
+pub const CLOCK_AHEAD_SLACK: Duration = Duration::from_millis(500);
+
+/// Where the guest took its wall clock from (the end of the `WALL_CLOCK` line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockSource {
+    Kvm,
+    Rtc,
+}
+
+impl ClockSource {
+    /// As the kernel prints it.
+    pub fn name(self) -> &'static str {
+        match self {
+            ClockSource::Kvm => "KVM",
+            ClockSource::Rtc => "RTC",
+        }
+    }
+}
 
 /// What the run measured.
 #[derive(Debug)]
@@ -265,14 +295,23 @@ pub fn summary(n: &Numbers) -> String {
 /// Boots `image` and runs the checks; QEMU's output goes to `log` if anything failed.
 pub fn run_image(image: &Path, boot_timeout: Duration, log: &Tagged) -> Result<Numbers> {
     let start = Instant::now();
-    let (mut service, port, redis_port) =
-        boot(image, QemuOptions::default(), boot_timeout, boot_timeout + CHECKS_BUDGET, log)?;
+    let booted = boot_timed(image, QemuOptions::default(), boot_timeout, boot_timeout + CHECKS_BUDGET, log, &[]);
+    let Booted { mut service, port, redis_port, spawned, clock_line, .. } = match booted {
+        Ok(b) => b,
+        Err(f) => {
+            log.block(&f.output);
+            return Err(f.message.into());
+        }
+    };
     log.line(&format!(
         "e2e: echo server up after {:.1} s, forwarded from 127.0.0.1:{port} (Redis from 127.0.0.1:{redis_port})",
         secs(start.elapsed())
     ));
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let result = checks(addr, log).and_then(|mut numbers| {
+    let clock = step(log, "guest wall clock against the host's", || {
+        guest_clock(&service.output(), spawned, clock_line).map(|report| log.line(&report))
+    });
+    let result = clock.and_then(|()| checks(addr, log)).and_then(|mut numbers| {
         numbers.redis = redis::checks(redis_port, numbers.seed, log)?;
         numbers.guest = guest_report(&mut service, &numbers)?;
         // The Redis server's own counters and pass time (printed just before the echo report).
@@ -338,6 +377,11 @@ pub struct Booted {
     pub redis_port: u16,
     /// Per line of `watch`: the time from its first appearance to the marker's, `None` if it never appeared.
     pub before_marker: Vec<Option<Duration>>,
+    /// The host's clock just before this QEMU was started.
+    pub spawned: SystemTime,
+    /// The host's clock when the guest's wall-clock line (`WALL_CLOCK`) was first seen (within the 5 ms poll), `None`
+    /// if it never appeared.
+    pub clock_line: Option<SystemTime>,
 }
 
 /// A failed `boot_timed`: why, and what the last QEMU printed (empty if none started).
@@ -372,13 +416,18 @@ pub fn boot_timed(
             }
         };
         let opts = QemuOptions { hostfwd: Some(port), redis_fwd: Some(redis_port), ..base };
+        let spawned = SystemTime::now();
         let mut service = qemu::spawn_service(image, opts, lifetime).map_err(BootFailure::new)?;
-        let (wait, seen) = service.wait_watching(MARKER, watch, boot_timeout);
+        // The caller's lines, then the wall-clock line.
+        let watched: Vec<&str> = watch.iter().copied().chain([WALL_CLOCK]).collect();
+        let (wait, mut seen) = service.wait_watching(MARKER, &watched, boot_timeout);
+        let clock_seen = seen.pop().flatten();
         match wait {
             Wait::Found => {
-                let marker = Instant::now();
+                let (marker, marker_clock) = (Instant::now(), SystemTime::now());
                 let before_marker = seen.iter().map(|t| t.map(|t| marker.saturating_duration_since(t))).collect();
-                return Ok(Booted { service, port, redis_port, before_marker });
+                let clock_line = clock_seen.map(|t| marker_clock - marker.saturating_duration_since(t));
+                return Ok(Booted { service, port, redis_port, before_marker, spawned, clock_line });
             }
             Wait::Exited(code) => {
                 let output = service.stop();
@@ -568,6 +617,66 @@ fn guest_report(service: &mut Service, numbers: &Numbers) -> Result<GuestReport>
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Parses the guest's wall-clock line, `time: wall clock <unix ms> ms (<y-m-d h:m:s> UTC) from <KVM|RTC>` (anything
+/// may come before the prefix on the line): the milliseconds and the source. `None` for any other shape.
+pub fn parse_wall_clock(line: &str) -> Option<(u64, ClockSource)> {
+    let rest = &line[line.find(WALL_CLOCK)? + WALL_CLOCK.len()..];
+    let (ms, rest) = rest.split_once(" ms (")?;
+    let (date, source) = rest.split_once(" UTC) from ")?;
+    // `2026-12-30 14:03:07`: digits where this has digits, the same punctuation elsewhere.
+    let shape = "dddd-dd-dd dd:dd:dd";
+    let dated = date.len() == shape.len()
+        && date.bytes().zip(shape.bytes()).all(|(c, s)| if s == b'd' { c.is_ascii_digit() } else { c == s });
+    if !dated || ms.is_empty() || !ms.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let source = [ClockSource::Kvm, ClockSource::Rtc].into_iter().find(|s| s.name() == source.trim_end())?;
+    Some((ms.parse().ok()?, source))
+}
+
+/// Whether a guest clock of `guest_ms` (Unix milliseconds), read by the guest between the host's times `spawned_ms`
+/// (QEMU started) and `arrived_ms` (its line seen), is the host's time: within those two, `CLOCK_SLACK` allowed before
+/// the first and `CLOCK_AHEAD_SLACK` after the second. The error says how far off it is.
+pub fn clock_in_window(guest_ms: u64, spawned_ms: u64, arrived_ms: u64) -> std::result::Result<(), String> {
+    let (behind, ahead) = (CLOCK_SLACK.as_millis() as u64, CLOCK_AHEAD_SLACK.as_millis() as u64);
+    if guest_ms < spawned_ms.saturating_sub(behind) {
+        return Err(format!(
+            "the guest's wall clock ({guest_ms} ms) is {} ms before the host's when QEMU started ({spawned_ms} ms)",
+            spawned_ms - guest_ms
+        ));
+    }
+    if guest_ms > arrived_ms.saturating_add(ahead) {
+        return Err(format!(
+            "the guest's wall clock ({guest_ms} ms) is {} ms after the host's when its line arrived ({arrived_ms} ms)",
+            guest_ms - arrived_ms
+        ));
+    }
+    Ok(())
+}
+
+/// Finds the guest's wall-clock line in `output` and checks it against the host's clock (`spawned`: before QEMU
+/// started; `arrived`: when the line was seen). Returns a line for the log.
+fn guest_clock(output: &[u8], spawned: SystemTime, arrived: Option<SystemTime>) -> Check<String> {
+    let text = String::from_utf8_lossy(output);
+    let line =
+        text.lines().find(|l| l.contains(WALL_CLOCK)).ok_or(format!("no `{WALL_CLOCK}` line before the marker"))?;
+    let (guest_ms, source) = parse_wall_clock(line).ok_or(format!("an unreadable wall-clock line: {line}"))?;
+    let arrived = arrived.ok_or("the wall-clock line was never seen while waiting for the marker")?;
+    let unix_ms = |t: SystemTime| t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64);
+    let (spawned_ms, arrived_ms) = (
+        unix_ms(spawned).map_err(|_| "the host's clock is before 1970")?,
+        unix_ms(arrived).map_err(|_| "the host's clock is before 1970")?,
+    );
+    clock_in_window(guest_ms, spawned_ms, arrived_ms)?;
+    Ok(format!(
+        "e2e: guest wall clock {guest_ms} ms from {}: {} ms after QEMU's start, {} ms before its line arrived (host \
+         clock)",
+        source.name(),
+        guest_ms as i128 - spawned_ms as i128,
+        arrived_ms as i128 - guest_ms as i128
+    ))
 }
 
 /// The Redis server's report line (`kernel/src/net/echo.rs`), logged as is.
@@ -885,8 +994,90 @@ mod tests {
     }
 
     #[test]
+    fn the_wall_clock_line_parses_exactly_its_own_shape() {
+        let line = "[INFO] time: wall clock 1798639387250 ms (2026-12-30 14:03:07 UTC) from KVM";
+        assert_eq!(parse_wall_clock(line), Some((1_798_639_387_250, ClockSource::Kvm)));
+        let line = "time: wall clock 1798639387000 ms (2026-12-30 14:03:07 UTC) from RTC\r";
+        assert_eq!(parse_wall_clock(line), Some((1_798_639_387_000, ClockSource::Rtc)));
+        assert_eq!(
+            parse_wall_clock("time: wall clock 0 ms (1970-01-01 00:00:00 UTC) from RTC"),
+            Some((0, ClockSource::Rtc))
+        );
+        for bad in [
+            "time: wall clock 1798639387250 ms (2026-12-30 14:03:07 UTC) from HPET",
+            "time: wall clock 1798639387250 ms (2026-12-30 14:03:07 UTC) from",
+            "time: wall clock 1798639387250 ms (2026-12-30 14:03:07 UTC)",
+            "time: wall clock 1798639387250 ms (2026-12-30 14:03:07) from KVM",
+            "time: wall clock 1798639387250 ms (2026-12-30T14:03:07 UTC) from KVM",
+            "time: wall clock 1798639387250 ms (26-12-30 14:03:07 UTC) from KVM",
+            "time: wall clock 1798639387250 us (2026-12-30 14:03:07 UTC) from KVM",
+            "time: wall clock -5 ms (2026-12-30 14:03:07 UTC) from KVM",
+            "time: wall clock  ms (2026-12-30 14:03:07 UTC) from KVM",
+            "time: wall clock 99999999999999999999999 ms (2026-12-30 14:03:07 UTC) from KVM",
+            "time: the wall clocks disagree: KVM 1 ms (2026-12-30 14:03:07 UTC), RTC 2 ms",
+            "time: wall clock",
+            "echo: listening on 10.0.2.15:7",
+            "",
+        ] {
+            assert_eq!(parse_wall_clock(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_guest_clock_must_lie_between_the_spawn_and_the_lines_arrival() {
+        let (spawned, arrived) = (1_798_639_387_000, 1_798_639_388_500);
+        let (slack, ahead) = (CLOCK_SLACK.as_millis() as u64, CLOCK_AHEAD_SLACK.as_millis() as u64);
+        // An RTC is up to 2 s late; nothing runs ahead of the host.
+        assert_eq!((slack, ahead), (2_000, 500));
+        for inside in [spawned, arrived, spawned + 700, spawned - slack, arrived + ahead] {
+            assert_eq!(clock_in_window(inside, spawned, arrived), Ok(()), "{inside}");
+        }
+        let early = clock_in_window(spawned - slack - 1, spawned, arrived).unwrap_err();
+        assert!(early.contains("2001 ms before the host's when QEMU started"), "{early}");
+        let late = clock_in_window(arrived + ahead + 1, spawned, arrived).unwrap_err();
+        assert!(late.contains("501 ms after the host's when its line arrived"), "{late}");
+        // The two sides are not the same: what an RTC may be late by is not allowed ahead.
+        assert!(clock_in_window(arrived + slack, spawned, arrived).is_err());
+        // A guest on a made-up time: the epoch, a kvmclock centuries ahead, an RTC in local time (an hour off).
+        assert!(clock_in_window(0, spawned, arrived).is_err());
+        assert!(clock_in_window(spawned + 300 * 365 * 86_400_000, spawned, arrived).is_err());
+        assert!(clock_in_window(spawned + 3_600_000, spawned, arrived).is_err());
+        assert!(clock_in_window(spawned - 3_600_000, spawned, arrived).is_err());
+        // No overflow at the ends.
+        assert!(clock_in_window(0, 0, 0).is_ok());
+        assert!(clock_in_window(u64::MAX, 0, u64::MAX).is_ok());
+    }
+
+    #[test]
+    fn the_guest_clock_check_reads_the_line_from_the_output() {
+        let at = |ms: u64| UNIX_EPOCH + Duration::from_millis(ms);
+        let (spawned, arrived) = (at(1_798_639_387_000), Some(at(1_798_639_388_500)));
+        let output =
+            b"[INFO] SifrDB Kernel starting...\r\n[INFO] time: wall clock 1798639387900 ms (2026-12-30 14:03:07 \
+                       UTC) from KVM\r\necho: listening on 10.0.2.15:7\r\n";
+        let report = guest_clock(output, spawned, arrived).unwrap();
+        assert!(report.contains("1798639387900 ms from KVM: 900 ms after QEMU's start, 600 ms before"), "{report}");
+        let e = guest_clock(b"echo: listening on 10.0.2.15:7\r\n", spawned, arrived).unwrap_err();
+        assert!(e.to_string().contains("no `time: wall clock ` line"), "{e}");
+        let e = guest_clock(b"time: wall clock soon\r\n", spawned, arrived).unwrap_err();
+        assert!(e.to_string().contains("unreadable wall-clock line"), "{e}");
+        let e = guest_clock(output, spawned, None).unwrap_err();
+        assert!(e.to_string().contains("never seen"), "{e}");
+        let e = guest_clock(output, at(1_798_639_397_000), Some(at(1_798_639_398_000))).unwrap_err();
+        assert!(e.to_string().contains("before the host's when QEMU started"), "{e}");
+    }
+
+    #[test]
     fn constants_match_the_kernel() {
         let root = crate::workspace_root();
+        let wall = std::fs::read_to_string(root.join("kernel/src/time/wall.rs")).unwrap();
+        let line = format!("info!(\"{WALL_CLOCK}{{ms}} ms ({{}} UTC) from {{}}\"");
+        assert!(wall.contains(&line), "kernel/src/time/wall.rs lacks {line}");
+        let names = std::fs::read_to_string(root.join("crates/timeconv/src/wall.rs")).unwrap();
+        for source in [ClockSource::Kvm, ClockSource::Rtc] {
+            let arm = format!("Source::{source:?} => \"{}\"", source.name());
+            assert!(names.contains(&arm), "crates/timeconv/src/wall.rs lacks {arm}");
+        }
         let echo = std::fs::read_to_string(root.join("kernel/src/net/echo.rs")).unwrap();
         assert!(echo.contains(&format!("pub const ECHO_SOCKETS: usize = {ECHO_SOCKETS};")));
         assert!(echo.contains("s_println!(\"echo: listening on {a}.{b}.{c}.{d}:{ECHO_PORT}\")"));

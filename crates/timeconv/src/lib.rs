@@ -5,8 +5,16 @@
 //! - [`Instant`]: nanoseconds since boot, with `core::time::Duration` arithmetic.
 //! - [`pm_timer_delta`]: elapsed ticks of the 24- or 32-bit ACPI PM timer across a wrap.
 //! - [`median`], [`hz_from_ratio`], [`relative_diff_ppm`], [`cpuid15_tsc_hz`]: calibration helpers.
+//! - The wall clock (roadmap 8.2b, ADR 0013): [`pvclock`] (KVM's paravirtual clock structures and their arithmetic),
+//!   [`rtc`] (CMOS RTC register decoding), [`civil`] (dates and Unix seconds) and [`wall`] (which source to believe,
+//!   the base of the wall clock and its milliseconds).
 
 #![cfg_attr(not(test), no_std)]
+
+pub mod civil;
+pub mod pvclock;
+pub mod rtc;
+pub mod wall;
 
 use core::{
     ops::{Add, AddAssign, Sub},

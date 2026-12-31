@@ -971,7 +971,9 @@ pub(crate) fn begin_scan(pattern: Option<&[u8]>) -> Result<Scan, Room> {
     let point = wal::freeze_point();
     let r = super::with_store(|m| {
         let (n, charged) = (m.frozen().len(), m.active().used());
-        let r = m.begin_scan(version, pattern, super::NOW);
+        // The scan keeps this time across its awaits (table reads) on purpose: it is one command, and judges every
+        // key by the moment it began, like the snapshot it reads.
+        let r = m.begin_scan(version, pattern, reactor::now_ms());
         (r, m.frozen().len() > n, charged)
     })
     .ok_or(Room::Fail(Fail::Internal))?;

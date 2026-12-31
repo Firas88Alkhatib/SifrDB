@@ -158,7 +158,7 @@ impl Drop for Charge {
 fn run(args: &Args<'_>, reads: &Reads, charge: &mut Charge) -> Step {
     let Args::Keys { keys, cores } = *args else { return Step::Done(Outcome::Err(Fail::Internal)) };
     let owned = OwnedKeys { keys, values: &[], cores, me: get_cpu_id() };
-    match with_store(|m| gather(m, &owned, reads, charge.0, super::NOW)) {
+    match with_store(|m| gather(m, &owned, reads, charge.0, reactor::now_ms())) {
         Some(Ok(part)) => {
             if let Err(f) = charge.add(part.block_cost()) {
                 return Step::Done(Outcome::Err(f));

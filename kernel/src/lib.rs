@@ -45,7 +45,8 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
 };
 
 /// Brings up the boot CPU: serial, memory mapping, ACPI, the TSC clock, CPU map, frame allocator, heap and kernel
-/// stacks, per-CPU state (GDT/TSS, IDT, LAPIC, GS), the LAPIC timer calibration, PCIe enumeration (`pci`), then
+/// stacks, the wall clock (`time::wall`: KVM's, else the CMOS RTC), per-CPU state (GDT/TSS, IDT, LAPIC, GS), the
+/// LAPIC timer calibration, PCIe enumeration (`pci`), then
 /// brings up every AP (the same per-core init, a "core ready" barrier and a TSC warp check), builds every core's DMA
 /// buffer pools (`dma`), the ring mesh (`mesh`), every core's reactor (`reactor`), and brings up the NVMe controller
 /// with an I/O queue pair per core (`drivers::nvme`, `storage::start`: logged; a missing or failing controller is
@@ -66,6 +67,10 @@ pub fn init(boot_info: &'static mut BootInfo) -> Result<(), &'static str> {
     // Low pages for the AP trampoline, taken before LLFree gets every remaining frame.
     cpu::smp::reserve_low_memory(&mut bfa)?;
     memory::init(bfa)?;
+    // Needs the clock (`time::init`) and the page tables (`memory::init`: the physical address of the buffer KVM
+    // writes its clock into). Before any AP starts and before any reactor exists: every core's cached time starts
+    // from it. Fails the boot without a wall clock (key expiry must not run on a made-up time).
+    time::wall::init()?;
     cpu::per_cpu::per_cpu_init()?;
     // Needs this core's LAPIC (`per_cpu_init`) and the TSC frequency.
     time::init_lapic_timer()?;

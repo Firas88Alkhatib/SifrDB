@@ -377,7 +377,9 @@ fn an_idle_core_collects_remote_frees() {
     // The AP collects when it goes to sleep, not while it sleeps: frees that land after it fell asleep wait for its
     // next wakeup (a long drop outlasts its idle spin). Each look at its chunk count (a call that allocates nothing)
     // wakes it once after the last free; then it sleeps (nothing to do) and collects: its chunks but the spare (and the
-    // current span's) go back.
+    // current span's) go back. Between two looks the AP gets longer than its idle period with nothing to do: looks
+    // one after the other keep it awake, and it would go to sleep (and collect) only by luck, when a stall of its
+    // vCPU looked like an idle period.
     let deadline = crate::time::now() + Duration::from_secs(5);
     let mut held = crate::run_on(ap, chunks_here, 0).expect("run_on") as usize;
     while held > start + 2 || frames.free_frames() + 2 * chunk_frames < before {
@@ -386,7 +388,7 @@ fn an_idle_core_collects_remote_frees() {
             "the AP never collected: it holds {held} chunks ({start} before the fill), LLFree lacks {} frames",
             before.saturating_sub(frames.free_frames())
         );
-        core::hint::spin_loop();
+        crate::time::busy_wait(3 * crate::reactor::IDLE_SPIN);
         held = crate::run_on(ap, chunks_here, 0).expect("run_on") as usize;
     }
 }

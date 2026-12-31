@@ -189,3 +189,8 @@ these issues are fixed before review instead of after it. Add an item when a rev
   subtracted from a counter ("already handled") is wrong once the counter also moves with time: key it on identity.
 - A field added to a type that crosses modules is silently lost by `..` patterns and shorthand constructors: list every
   such site, or make the patterns exhaustive.
+- A value cached per reactor pass (the time) names every path that runs code outside a pass (`block_on`'s root polls,
+  `run_on` bodies, boot before the reactor, tests calling in directly): each refreshes it or documents that it may be
+  stale, and it is never unset.
+- A constant that becomes a live value at several call sites (log on and off, a job, a scan) gets a test per site that
+  fails when the constant is put back: a site left behind compiles and passes.

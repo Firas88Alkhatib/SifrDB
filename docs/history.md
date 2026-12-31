@@ -2212,3 +2212,44 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     `may_drop` may borrow the store, not the engine.
   - For 8.3: `with_args`, `with_request` and `request_keys` for `Expire`; `mem_growth` for it; an expiry in the past is a
     delete, so a full disk must take it.
+
+### 8.2b-i Clock
+
+- [x] **8.2b-i Clock** (the kernel's time for key expiry; table reads and drops still ignore expiries: 8.2b-ii and
+  8.2b-iii).
+  - Wall clock (`kernel/src/time/wall.rs`, logic in `crates/timeconv`: `pvclock`, `rtc`, `civil`, `wall`): one reading
+    at boot, between `memory::init` and the per-CPU setup. KVM's (found by CPUID only, also at the moved leaf base;
+    the system-time MSR is switched off again after the reading) when its value is plausible (2020 to 2200), else
+    the CMOS RTC's, else the boot fails. The RTC is always read: a difference above 2 minutes only warns (an RTC in
+    local time is the likelier cause). The base is computed from one TSC value for KVM's system time and for
+    `time::now`, so no time passes between two readings.
+  - Cached time (`reactor::now_ms`, Unix ms): set at the top of every pass from the pass's one clock reading, which
+    its timers and the idle logic now share (a timer that comes due inside a pass fires in the next one; the sleep
+    re-check still reads fresh). Never 0, never lowered. `block_on` refreshes before each poll of its future;
+    `run_on` bodies and the boot CPU outside `block_on` may see a stale value (`refresh_now`).
+  - Commands judge by it (`kv::run`, MGET's reads, scans, KEYS over the memtable), log on and off.
+  - Measured: KVM's clock is 1.3 to 1.5 s ahead of the RTC's reading under QEMU (the RTC base can be up to 2 s late,
+    not 1: whole seconds, and QEMU's own second boundary); drift of `time::now` against kvmclock -9 to -11 ppm
+    (0.9 s a day; the host's clock is steered, ours is the raw TSC at the leaf's frequency; not looked into); E2E
+    sees the guest 2 to 5 ms behind the host when its boot line arrives (window: 2 s behind to 0.5 s ahead).
+  - Speed (`bench`, WAL off, old and new alternating, three rounds): every case's median equal (GET P16 with 12
+    clients 184.5 and 184.5 thousand/s, SET 184.5 and 184.5, PING 479.7 and 479.7). A busy pass now reads the clock
+    once where it read it only with a timer armed; an idle pass still once.
+  - Tests: host (pvclock scaling against a 128-bit model and literal vectors, RTC decode over every hour byte and
+    mode, the read procedure and its give-up rule as pure steps, dates, the choice over a grid of sources), kernel
+    (both sources agree, version retry, a second reading, the cached time per pass, in nested passes and in
+    `block_on`, a key's expiry with the log on and off, on every owner core incl. the boot CPU, KEYS and scans), E2E.
+    8 of 8 mutations caught. Not tested: `now_ms` between `wall::init` and `reactor::init` with a real base.
+  - Validation (full runs repeated, 14 on KVM): `an_idle_core_collects_remote_frees` failed 3 times (alone 7 of 60;
+    before this task 2 of 60). The test looked at the AP in a tight loop, so the AP went to sleep (and collected)
+    only when a stall of its vCPU looked like an idle period; the idle period is now measured between the tops of
+    passes, where a stall followed by work no longer counts. The test now leaves the AP idle between looks
+    (40 of 40 alone).
+  - `ci`'s harness self-test ran the lib's tests in one VM: 119 s of its 120 s on a quiet machine, a timeout under
+    `ci`'s load (once here). It now runs in two shards like the other stages; the shard with the deliberate failure
+    must fail and the other pass.
+  - Found on the way, not fixed: the release kernel tests fail when run in one VM instead of two shards
+    (`memory_returns_to_llfree_after_a_burst`, also before this task; `ci` only runs them sharded).
+    `lsm_disk_full_only_beyond_the_area_deletes_and_flushall_then` fails now and then, also before this task (1 of
+    6 full debug runs: writes stayed refused for 10 s with a frozen store that never flushed and no cleanup; never
+    alone in 20): to investigate. `mset_of_the_largest_request` timed out once in `recover` under TCG, not repeated.
