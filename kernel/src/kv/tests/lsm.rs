@@ -1374,7 +1374,7 @@ pub(super) fn kick_compactor(c: usize, force: bool) {
     run_on(c, kick_compactor_on, usize::from(force)).expect("run_on");
 }
 
-fn set_cache_on(bytes: usize) -> u64 {
+pub(super) fn set_cache_on(bytes: usize) -> u64 {
     lsm::set_cache_here(bytes);
     0
 }

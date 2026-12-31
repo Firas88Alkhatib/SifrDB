@@ -8,6 +8,10 @@
 //! lends or copies them. It writes nothing and takes no room, so it never parks once it runs. A key that a frozen
 //! store had at first, and whose flush ended meanwhile, is read in another round: the known keys only grow.
 //!
+//! A value read stays current except by time: the copy the reader keeps carries the table's expiry, and the part
+//! judges it when it is built (ADR 0013: a command judges expiry when it executes). A value that has already expired
+//! when it is read is absent for good, and is not copied at all.
+//!
 //! # Memory
 //!
 //! Values lent from the memtables cost nothing new (as GET). Values read from tables and the parts' blocks do: a core
@@ -26,6 +30,7 @@ use kvstore::{
     exec::{KeyList, TableState},
     gather::{GatherError, Mentions, Reads, gather},
     heap_cost,
+    value::expired,
 };
 
 use super::{Args, Fail, JobRun, KeyRef, Outcome, OwnedKeys, Step, jobs, with_request, with_store};
@@ -154,7 +159,9 @@ impl Drop for Charge {
 }
 
 /// Runs an MGET's part on this core with the values read so far (`charge`: what they were charged, the part's from
-/// now on if it is made).
+/// now on if it is made). A value that expired between its read and now is nil in the part, but its charge goes into
+/// the part's with the others and is given back only when the part is released (its memory is freed earlier, when
+/// the reader's `reads` are dropped): the charge is an upper bound for that while.
 fn run(args: &Args<'_>, reads: &Reads, charge: &mut Charge) -> Step {
     let Args::Keys { keys, cores } = *args else { return Step::Done(Outcome::Err(Fail::Internal)) };
     let owned = OwnedKeys { keys, values: &[], cores, me: get_cpu_id() };
@@ -207,14 +214,23 @@ pub(super) async fn read(
                 Err(_) => return jobs::complete(id, Outcome::Err(Fail::Oom)),
             }
             let mut value = Ok(None);
-            let found = state(key, &mut |s| {
-                if let TableState::Value { data: v, .. } = s {
+            let found = state(key, &mut |s| match s {
+                TableState::Value { data: v, expiry } => {
                     pace.read(v.len());
-                    // Charged first: refused before any memory is taken.
-                    value = charge
-                        .add(heap_cost(Value::footprint_of(v.len())))
-                        .and_then(|()| Value::try_from_slice(v).map(Some).map_err(|_| Fail::Oom));
+                    // A value that has expired by now (this core's cached time, ADR 0013) is absent for good: not
+                    // copied and not charged, so no `-OOM` for a value that will be nil.
+                    if expired(expiry, reactor::now_ms()) {
+                        return;
+                    }
+                    // Charged first: refused before any memory is taken. The copy keeps the expiry: the part is
+                    // built later (more reads, pauses), and `gather` judges the value again then.
+                    value = charge.add(heap_cost(Value::footprint_of(v.len()))).and_then(|()| {
+                        let mut copy = Value::try_from_slice(v).map_err(|_| Fail::Oom)?;
+                        copy.set_expiry(expiry);
+                        Ok(Some(copy))
+                    });
                 }
+                TableState::Absent | TableState::Deleted => {}
             })
             .await;
             let stored = match (found, value) {

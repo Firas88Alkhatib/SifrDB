@@ -44,9 +44,10 @@ pub const MAX_CAP: usize = u32::MAX as usize;
 /// Smallest capacity allocated, and the growth rule's floor.
 const MIN_CAP: usize = 8;
 
-/// Whether `expiry` (0: none) has passed at `now`: the one place that says so (ADR 0013).
+/// Whether `expiry` (0: none) has passed at `now`: the one place that says so (ADR 0013). Public for the kernel,
+/// which judges a table value's expiry before it copies the value.
 #[inline]
-pub(crate) const fn expired(expiry: u64, now: u64) -> bool {
+pub const fn expired(expiry: u64, now: u64) -> bool {
     expiry != 0 && now >= expiry
 }
 

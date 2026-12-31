@@ -2253,3 +2253,34 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     `lsm_disk_full_only_beyond_the_area_deletes_and_flushall_then` fails now and then, also before this task (1 of
     6 full debug runs: writes stayed refused for 10 s with a frozen store that never flushed and no cleanup; never
     alone in 20): to investigate. `mset_of_the_largest_request` timed out once in `recover` under TCG, not repeated.
+
+### 8.2b-ii Expiry in the kernel's reads
+
+- [x] **8.2b-ii Reads** (kernel only; `crates/kv` exports `expired`). A table value's expiry now reaches the store at
+  every read; flush and compaction still keep expired entries (8.2b-iii).
+  - Point reads (`lsm::table_state`): the cached and the device path hand `TableState::Value { data, expiry }`; a
+    one-key job runs inside that call, so `exec` judges at the run's own time. The cached path judges before it
+    copies: an expired value (up to 8 MiB) is not copied and cannot answer `-OOM` for a nil.
+  - MGET's reads (`gather::read`): a value expired at the read is nil without copy or charge; a live one keeps its
+    expiry and is judged again when the part is built.
+  - Multi-key DEL, EXISTS and MSETNX's check keep one bit per key across awaits and retries. A value expired at
+    the read is noted absent (true for good: the cached time never goes back); a live one as existing, and the job
+    keeps the smallest expiry of those (`Job::min_expiry`). `jobs::bits`, the one place every run takes its notes
+    from, forgets the notes of existing values once that time is reached; the run then answers `Read` and those keys
+    are read again (`JobStats::stale_bits` counts it; at most once per key with an expiry).
+  - KEYS and DBSIZE over tables were right already (`kvstore::scan` judges); pinned by a kernel test.
+  - Test clock: `time::wall::advance_for_test` (test builds only) moves the wall clock forward for every core, so no
+    test races a flush against a real TTL.
+  - Speed (`bench --wal on`, old and new alternating, five rounds; the host was noisy: PING, which the change does
+    not touch, ranged from 237 to 400 thousand/s on one kernel): GET P16 with 12 clients over 500k keys, the case
+    that reads tables, median 108.9 -> 129.6 thousand/s. GET P16 with 12 clients over 100k keys (memtable hits, code
+    without a change) took one of two values on both kernels, 141 or 120: old 4 and 1 times, new 2 and 3 times; two
+    rounds with the WAL off showed the same two values on the old kernel (143, 126; new 141, 141). No slowdown
+    that the runs can show.
+  - Tests (`kernel/src/kv/tests/expiry.rs`, about 1.5 s): every command over a key that lives only in a table (from
+    the device, from the cache, cache off; from the owner and from another core), an expired value hiding an older
+    copy, the expiry passing between a job's read and its run, while it is parked for room, twice in one job and
+    exactly at the boundary, replay after a restart. Mutations: 11 by the implementer and 8 by the test engineer,
+    all caught. Not tested: a one-key read from the device exactly at the boundary (it would race the real clock).
+  - Seen once: the host test `open_and_echo_classify_refusals_mismatches_and_echoes` (`xtask/src/e2e.rs`) failed
+    with EINTR on its probe read, then passed 6 of 6.

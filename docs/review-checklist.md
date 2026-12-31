@@ -194,3 +194,8 @@ these issues are fixed before review instead of after it. Add an item when a rev
   stale, and it is never unset.
 - A constant that becomes a live value at several call sites (log on and off, a job, a scan) gets a test per site that
   fails when the constant is put back: a site left behind compiles and passes.
+- Kernel code that takes a value from a table names its `expiry` (no `..` on `Found::Value` or `TableState::Value`, no
+  `TableState::plain` outside `jobs::Bits`); knowledge kept across awaits ("exists") is checked against the time
+  again where it is used.
+- A copy or allocation made before a judgment that can make it unnecessary (expired, absent) moves after the judgment,
+  on every path (disk, cache, MGET).

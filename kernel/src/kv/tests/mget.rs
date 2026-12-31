@@ -116,7 +116,7 @@ fn mget_reset_with_a_part_unsent_gives_the_others_back() {
 // Helpers
 
 const TABLE_IO: &[u8] = b"-ERR table read failed\r\n";
-const GATHER_OOM: &[u8] = b"-OOM too much memory in use for MGET replies\r\n";
+pub(super) const GATHER_OOM: &[u8] = b"-OOM too much memory in use for MGET replies\r\n";
 
 const OOM: &[u8] = b"-OOM command not allowed when used memory > 'maxmemory'.\r\n";
 
@@ -150,7 +150,7 @@ pub(super) fn array<'a>(values: impl IntoIterator<Item = Option<&'a [u8]>>) -> V
 /// A connection and what it wrote. Its pipe takes `cap` bytes per pass.
 pub(super) struct Line {
     pub(super) conn: Conn,
-    pipe: MemPipe,
+    pub(super) pipe: MemPipe,
     pub(super) out: Vec<u8>,
 }
 
@@ -221,10 +221,10 @@ pub(super) fn no_charge(what: &str) {
 }
 
 /// A core's budget, the default again on drop.
-struct Cap(usize);
+pub(super) struct Cap(usize);
 
 impl Cap {
-    fn set(core: usize, bytes: usize) -> Cap {
+    pub(super) fn set(core: usize, bytes: usize) -> Cap {
         CAP[core].store(bytes, Ordering::SeqCst);
         Cap(core)
     }

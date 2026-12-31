@@ -124,7 +124,24 @@ pub fn wall_ms() -> u64 {
 /// [`wall_ms`] at the monotonic time `now` (a reading of [`super::now`]).
 #[inline(always)]
 pub(crate) fn wall_ms_at(now: Instant) -> u64 {
-    rule::unix_ms(BASE.ns.load(Ordering::Relaxed), now.as_nanos())
+    let ms = rule::unix_ms(BASE.ns.load(Ordering::Relaxed), now.as_nanos());
+    #[cfg(test)]
+    let ms = ms + TEST_ADVANCE_MS.load(Ordering::Relaxed);
+    ms
+}
+
+/// Test hook: milliseconds the tests moved the wall clock ahead ([`advance_for_test`]), added by [`wall_ms_at`], so
+/// the clock and every core's cached time (`reactor::now_ms`, refreshed from it) move together and the cached time
+/// is still never ahead of the clock. Only raised. Not in a non-test build.
+#[cfg(test)]
+static TEST_ADVANCE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Test hook: moves the wall clock `ms` ahead, for every core and for good (a key's expiry passes without waiting
+/// for it); returns the total so far. A core sees it at its next refresh of the cached time: its next pass, a
+/// `block_on` poll, or `reactor::refresh_now`.
+#[cfg(test)]
+pub(crate) fn advance_for_test(ms: u64) -> u64 {
+    TEST_ADVANCE_MS.fetch_add(ms, Ordering::SeqCst) + ms
 }
 
 /// Where [`init`] took the time from; `None` before it.
@@ -400,9 +417,11 @@ mod tests {
             assert!(w >= prev, "wall_ms went back at read {i}: {prev} -> {w}");
             prev = w;
         }
+        // Tests that ran before may have moved the clock ahead (`advance_for_test`): a constant here.
+        let ahead = TEST_ADVANCE_MS.load(Ordering::Relaxed);
         let t = now();
-        assert_eq!(wall_ms_at(t), (base + t.as_nanos()) / 1_000_000);
-        assert_eq!(wall_ms_at(Instant::ZERO), base / 1_000_000);
+        assert_eq!(wall_ms_at(t), (base + t.as_nanos()) / 1_000_000 + ahead);
+        assert_eq!(wall_ms_at(Instant::ZERO), base / 1_000_000 + ahead);
         assert!(wall_ms_at(t + Duration::from_secs(3600)) - wall_ms_at(t) == 3_600_000);
     }
 

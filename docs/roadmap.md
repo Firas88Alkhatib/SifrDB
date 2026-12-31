@@ -96,8 +96,9 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
     - [x] **8.2b-i Clock** ([notes](history.md#82b-i-clock)): the wall clock at boot (KVM's, else the RTC; logic in
       `crates/timeconv`), the cached time per core, read once per reactor pass, and the commands judging by it
       instead of a constant; E2E compares the guest's clock with the host's.
-    - [ ] **8.2b-ii Reads**: a table value's expiry carried through the kernel's read paths (point reads and the block
-      cache path, MGET's reads, jobs, KEYS), judged when the command runs.
+    - [x] **8.2b-ii Reads** ([notes](history.md#82b-ii-expiry-in-the-kernels-reads)): a table value's expiry
+      carried through the kernel's read paths (point reads and the block cache path, MGET's reads, jobs, KEYS),
+      judged when the command runs.
     - [ ] **8.2b-iii Drops**: flush and compaction drop expired entries under ADR 0013's rule (the commands' cached
       time, no entry in a memtable, no FLUSHALL waiting), the cleanup baseline keyed on table ids, a timer for a
       compactor stuck on a full core.

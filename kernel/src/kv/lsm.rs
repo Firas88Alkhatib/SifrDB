@@ -148,6 +148,7 @@ use kvstore::{
     exec::{Known, TableState},
     mem::MAX_FROZEN,
     scan::{Scan, ScanError, ScanStep},
+    value::expired,
 };
 
 use super::{
@@ -766,6 +767,9 @@ pub(crate) const FAULT_OOM: u8 = 3;
 pub(crate) static READ_PAUSE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 #[cfg(test)]
 pub(crate) static READ_PAUSED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Test hook: bytes of values a core's point lookups copied out of the block cache (`table_state`).
+#[cfg(test)]
+pub(crate) static CACHE_COPIED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Test hooks: a general reader waits right before each device read (a point lookup's or a scan's) while
 /// `GENERAL_PAUSE` is set; the general readers waiting there now.
 #[cfg(test)]
@@ -2441,8 +2445,11 @@ enum Cached {
     },
     Absent,
     Deleted,
-    /// The value, copied into the reader's `hit` buffer.
-    Value,
+    /// The value's expiry (0: none); its bytes are in the reader's `hit` buffer, unless it has expired (then none
+    /// are: `table_state`).
+    Value {
+        expiry: u64,
+    },
 }
 
 /// The answer to a command whose table read failed: out of memory (a buffer or a DMA page; the table is fine and the
@@ -2456,8 +2463,9 @@ fn read_fail(e: IoError) -> Fail {
     }
 }
 
-/// The state of `key` in the tables, through the block cache and `buf`; `f` gets it (with the bytes of a value)
-/// synchronously, outside the engine's borrow.
+/// The state of `key` in the tables, through the block cache and `buf`; `f` gets it (with the bytes of a value and
+/// its expiry, not judged: `f` judges it by the cached time of the stretch it runs in, ADR 0013) synchronously,
+/// outside the engine's borrow.
 async fn table_state<R>(
     cell: &LsmCell,
     key: &[u8],
@@ -2467,18 +2475,27 @@ async fn table_state<R>(
     let Some(mut get) = cell.with(|l| l.engine.get(key)) else { return Err(Fail::TableIo) };
     loop {
         // Cached blocks first, inside the borrow (no allocation; a value found is copied out, since `f` may borrow
-        // this core's state again).
+        // this core's state again). A value that has expired by this core's cached time is not copied (no memory
+        // asked for a reply that is nil): `f` gets its true expiry and no bytes. `f` runs below in this same
+        // synchronous stretch, so it judges by the same time, finds the value expired and never looks at its bytes
+        // (`exec` treats it as absent, the multi-key readers only count its length). Keep it so: no `await` between
+        // this check and `f`.
+        let now = reactor::now_ms();
         let hit = &mut buf.hit;
         let step = cell
             .with(|l| match get.step_cached(l.engine.cache()) {
                 Ok(CachedStep::Read { lba, blocks }) => Ok(Cached::Read { lba, blocks }),
                 Ok(CachedStep::Absent) => Ok(Cached::Absent),
                 Ok(CachedStep::Found(Found::Deleted)) => Ok(Cached::Deleted),
-                Ok(CachedStep::Found(Found::Value { data: v, .. })) => {
+                Ok(CachedStep::Found(Found::Value { data: v, expiry })) => {
                     hit.clear();
-                    hit.try_reserve(v.len()).map_err(|_| (Fail::Oom, "no memory for a cached value"))?;
-                    hit.extend_from_slice(v);
-                    Ok(Cached::Value)
+                    if !expired(expiry, now) {
+                        hit.try_reserve(v.len()).map_err(|_| (Fail::Oom, "no memory for a cached value"))?;
+                        hit.extend_from_slice(v);
+                        #[cfg(test)]
+                        CACHE_COPIED[get_cpu_id()].fetch_add(v.len() as u64, Ordering::Relaxed);
+                    }
+                    Ok(Cached::Value { expiry })
                 }
                 Err(_) => Err((Fail::TableIo, "a cached block does not decode")),
             })
@@ -2490,7 +2507,7 @@ async fn table_state<R>(
         let (lba, blocks) = match step {
             Cached::Absent => return Ok(f(TableState::Absent)),
             Cached::Deleted => return Ok(f(TableState::Deleted)),
-            Cached::Value => return Ok(f(TableState::plain(&buf.hit))),
+            Cached::Value { expiry } => return Ok(f(TableState::Value { data: &buf.hit, expiry })),
             Cached::Read { lba, blocks } => (lba, blocks),
         };
         #[cfg(test)]
@@ -2524,7 +2541,7 @@ async fn table_state<R>(
         match fed {
             Ok(None) => {}
             Ok(Some(Found::Deleted)) => return Ok(f(TableState::Deleted)),
-            Ok(Some(Found::Value { data, .. })) => return Ok(f(TableState::plain(data))),
+            Ok(Some(Found::Value { data, expiry })) => return Ok(f(TableState::Value { data, expiry })),
             Err(e) => {
                 error!("kv: CPU {}: a table block does not decode ({e:?})", get_cpu_id());
                 return Err(Fail::TableIo);
@@ -2557,7 +2574,8 @@ async fn read_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
             let me = get_cpu_id();
             let mut pace = super::gather::Pace::new();
             loop {
-                // Every key of this core that no memtable has and whose state is not known yet.
+                // Every key of this core that no memtable has and whose state is not known yet. (If a value noted as
+                // existing has expired, `bits` forgot the notes of existing values: those keys are read again.)
                 let known = jobs::bits(id);
                 for (i, k) in keys.iter().enumerate() {
                     if shard::owner(k.hash, cores) != me || known.state(i).is_some() {
@@ -2570,21 +2588,26 @@ async fn read_job(cell: &LsmCell, id: u16, buf: &mut ReadBuf) {
                     if !missing {
                         continue;
                     }
+                    // The value's expiry, if the tables have a value.
                     let state = table_state(cell, key, buf, |s| match s {
-                        TableState::Value { data: v, .. } => {
+                        TableState::Value { data: v, expiry } => {
                             pace.read(v.len());
-                            true
+                            Some(expiry)
                         }
-                        TableState::Absent | TableState::Deleted => false,
+                        TableState::Absent | TableState::Deleted => None,
                     });
                     match state.await {
-                        Ok(exists) => jobs::note_known(id, i, exists),
+                        // Judged at the note, in the stretch the read ended in: no `await` since the closure ran.
+                        Ok(value) => jobs::note_known(id, i, value),
                         Err(f) => {
                             jobs::complete(id, Outcome::Err(f));
                             return;
                         }
                     }
                 }
+                // The bits and the run in one synchronous stretch: the run judges at the time `bits` checked the
+                // notes at. Notes that ran out come back as not known, the run answers `Read`, and the loop reads
+                // those keys again.
                 match super::run_job(id, &jobs::bits(id)) {
                     super::JobRun::Busy => {
                         jobs::retry(id);

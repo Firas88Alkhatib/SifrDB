@@ -11,6 +11,13 @@
 //! it until it is done; commands on other keys run on. Replies still wait for durability: a local job's reply carries
 //! its log tag; a remote one waits here until the tag is durable (or the ring has room), then goes out.
 //!
+//! A multi-key job that only asks which of its keys exist (DEL, EXISTS, MSETNX) keeps what its reader found in the
+//! tables as two bits per key ([`note_known`]), so that a run after back-pressure needs no second read. Its keys are
+//! held, so only time can change such a note: a value noted as existing may reach its expiry before the job runs
+//! (ADR 0013: a command judges expiry when it executes). The job keeps the smallest expiry among them, and [`bits`],
+//! the one way to the notes, forgets the notes of existing values once the core's cached time has reached it: the job
+//! reads those keys again. A key noted as absent stays so.
+//!
 //! # Holds
 //!
 //! A part of a multi-key write (a request with [`HOLD_FLAG`]: a multi-key DEL's or FLUSHALL's part on this core,
@@ -53,6 +60,7 @@ use kvstore::{
     exec::{Known, NoTables, TableState},
     scan::Scan,
     seq::{Admit, Keys, Sequencer, Ticket},
+    value::expired,
 };
 
 use super::{Fail, KeyRef, Op, Outcome, lsm, reply_message, wal};
@@ -133,6 +141,9 @@ struct Job {
     /// Multi-key commands: positions whose table state is known, and of those the ones that exist.
     known: [u64; KEY_WORDS],
     exists: [u64; KEY_WORDS],
+    /// The smallest expiry of the values noted in `exists` (0: none of them has one): once this core's cached time
+    /// reaches it, `known` and `exists` are no longer what a command may run on ([`bits`]).
+    min_expiry: u64,
 }
 
 impl Job {
@@ -147,7 +158,25 @@ impl Job {
             done: None,
             known: [0; KEY_WORDS],
             exists: [0; KEY_WORDS],
+            min_expiry: 0,
         }
+    }
+
+    /// Forgets what the tables told this job.
+    fn forget(&mut self) {
+        self.known = [0; KEY_WORDS];
+        self.exists = [0; KEY_WORDS];
+        self.min_expiry = 0;
+    }
+
+    /// A value noted as existing has reached its expiry: every note of an existing value is forgotten (which of them
+    /// expired is not kept, only the smallest expiry). The notes of absent keys stay: they stay true.
+    fn forget_existing(&mut self) {
+        for (known, exists) in self.known.iter_mut().zip(&mut self.exists) {
+            *known &= !*exists;
+            *exists = 0;
+        }
+        self.min_expiry = 0;
     }
 }
 
@@ -219,7 +248,10 @@ impl SeqKeys<'_> {
     }
 }
 
-/// Bits of a multi-key job as the store's [`Known`].
+/// Bits of a multi-key job as the store's [`Known`]: only whether each key exists (the commands that run on them
+/// need no more). They are judged already ([`note_known`], [`bits`]): "exists" is a value that has not expired at
+/// the cached time [`bits`] was called at, so it is handed on without an expiry (the only table value in the kernel
+/// that is); "absent" is no value, a tombstone or an expired value.
 pub(crate) struct Bits {
     known: [u64; KEY_WORDS],
     exists: [u64; KEY_WORDS],
@@ -313,6 +345,9 @@ pub struct JobStats {
     pub released: u64,
     pub stale_releases: u64,
     pub holds_failed: u64,
+    /// Times a multi-key job's notes of existing values were forgotten because one of them reached its expiry
+    /// before the job ran with them ([`bits`]): the job read those keys again.
+    pub stale_bits: u64,
 }
 
 struct Jobs {
@@ -357,8 +392,7 @@ impl Jobs {
         j.epoch = j.epoch.wrapping_add(1);
         j.ticket = None;
         j.done = None;
-        j.known = [0; KEY_WORDS];
-        j.exists = [0; KEY_WORDS];
+        j.forget();
         j.target = Target::Local;
         Some(id)
     }
@@ -659,7 +693,8 @@ pub(crate) fn park(p: Pending) {
 }
 
 /// The job holding `h` takes a write to run under that hold (`msg`, answered to `target`; module docs, "Holds"): its
-/// `Pending` and id, or `None` if the hold ended (the log failed).
+/// `Pending` and id, or `None` if the hold ended (the log failed). The table states noted for the request that took
+/// the hold are forgotten: they answered that request's key list, at that time.
 pub(crate) fn begin_apply(h: Hold, msg: Message, target: Target) -> Option<(Pending, u16)> {
     let p = Pending { id: h.id, epoch: h.epoch };
     with(|j| {
@@ -667,6 +702,7 @@ pub(crate) fn begin_apply(h: Hold, msg: Message, target: Target) -> Option<(Pend
         job.state = JobState::Ready;
         job.msg = msg;
         job.target = target;
+        job.forget();
         Some((p, p.id))
     })
     .flatten()
@@ -852,25 +888,54 @@ pub(crate) fn to_scan(id: u16, scan: Scan) -> bool {
     true
 }
 
-/// Records table states of a multi-key job (position `i` exists or not).
-pub(crate) fn note_known(id: u16, i: usize, exists: bool) {
+/// Records the table state a reader found for position `i` of a multi-key job: `value` is the expiry (0: none) of
+/// the value the tables have, `None` for no value (absent or a tombstone). Call it in the synchronous stretch the
+/// read ended in. The value is judged here, by this core's cached time (ADR 0013):
+/// - one that has expired is noted as absent, which stays true (the cached time never goes back, and the job holds
+///   the key, so nobody writes it);
+/// - a live one is noted as existing, and the job keeps the smallest expiry of those (`min_expiry`), by which
+///   [`bits`] sees that the note has run out.
+pub(crate) fn note_known(id: u16, i: usize, value: Option<u64>) {
+    let now = reactor::now_ms();
     with(|j| {
         if let Some(job) = j.jobs.get_mut(usize::from(id))
             && i / 64 < KEY_WORDS
         {
             job.known[i / 64] |= 1 << (i % 64);
-            if exists {
+            if let Some(expiry) = value
+                && !expired(expiry, now)
+            {
                 job.exists[i / 64] |= 1 << (i % 64);
+                if expiry != 0 && (job.min_expiry == 0 || expiry < job.min_expiry) {
+                    job.min_expiry = expiry;
+                }
             }
         }
     });
 }
 
-/// The table states known for a multi-key job.
+/// The table states known for a multi-key job, good for a run in the same synchronous stretch (the run judges by the
+/// cached time this judged by; every user runs the job, or decides what to read, before its next `await`).
+///
+/// The one place the notes are checked against the time (ADR 0013: a command judges expiry when it executes): if a
+/// value noted as existing has reached its expiry (`min_expiry`), the notes of existing values are forgotten, all of
+/// them, and those keys come back as not known; the notes of absent keys stay (they stay true). A run with such bits
+/// then answers `Read` and the job reads the forgotten keys again (`lsm::read_job`'s loop, or `to_read` from
+/// [`kick`]), which notes the expired value as absent. Each key's expiry passes once, so a job reads again at most
+/// as often as it has keys with one.
 pub(crate) fn bits(id: u16) -> Bits {
-    with(|j| j.jobs.get(usize::from(id)).map(|job| Bits { known: job.known, exists: job.exists }))
-        .flatten()
-        .unwrap_or(Bits { known: [0; KEY_WORDS], exists: [0; KEY_WORDS] })
+    let now = reactor::now_ms();
+    with(|j| {
+        let Jobs { jobs, stats, .. } = j;
+        let job = jobs.get_mut(usize::from(id))?;
+        if expired(job.min_expiry, now) {
+            job.forget_existing();
+            stats.stale_bits += 1;
+        }
+        Some(Bits { known: job.known, exists: job.exists })
+    })
+    .flatten()
+    .unwrap_or(Bits { known: [0; KEY_WORDS], exists: [0; KEY_WORDS] })
 }
 
 /// Runs the commands the sequencer released (their earlier commands finished), in order. None of them ran before, so
@@ -900,10 +965,16 @@ pub(crate) fn drain_ready() {
 /// A multi-key job runs with the table states a reader noted for it ([`bits`]), else it would go back to a reader and
 /// lose the room it was woken for to smaller writes, again and again. They are still true: a state is noted only for a
 /// key no memtable has, the job has held its keys since before the read, so nobody wrote them (a FLUSHALL waits for
-/// every held key), and flushes and compactions change where a key's state lies, not the state. A one-key job has no
-/// noted state (its reader hands it the value, which is gone by now): it reads again.
+/// every held key), and flushes and compactions change where a key's state lies, not the state. Only time changes
+/// one: a value noted as existing may have expired while the job was parked. [`bits`] then hands out only the
+/// absent keys, the run answers `Read` and the job does go to a reader instead of using the room it was woken for.
+/// That wake is not lost: the loop goes on, so the jobs parked behind it run in this same call and get the room, and
+/// the job itself comes back here like any job whose read ends without room. It cannot repeat for ever: the expired
+/// value is noted as absent from then on, and each key's expiry passes once. A one-key job has no noted state (its
+/// reader hands it the value, which is gone by now): it reads again.
 pub(crate) fn kick() {
     while let Some(id) = with(|j| j.retry_q.pop()).flatten() {
+        // The bits and the run in one synchronous stretch: the run judges at the time the bits were checked at.
         match super::run_job(id, &bits(id)) {
             super::JobRun::Busy => {
                 with(|j| j.retry_q.push_front(id));
