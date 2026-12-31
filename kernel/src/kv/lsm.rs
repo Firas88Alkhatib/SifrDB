@@ -61,8 +61,8 @@
 //!   free in the bottom level; a shadow-mode one abandoned for room resumes where it stopped while the tables above
 //!   and the bottom level stay, a merge-mode one starts over); with no compaction to run and no store waiting it
 //!   freezes the active store (once worth a cleanup, as above) so its deletes reach the tables. An expiry that
-//!   passes makes a cleanup worth it by time alone, but wakes nobody: the compactor looks again at the next change
-//!   (roadmap 8.2b-v adds the timer);
+//!   passes can make a cleanup worth it by time alone, with no change event: the compactor keeps a timer for the
+//!   next such expiry and looks then (below, "Compaction");
 //! - the state ends once the free pages hold the headroom (or the floor, if larger) plus a flush, after a compaction
 //!   or cleanup step commits, a flush, or a reclaim; or with a table removal (FLUSHALL); reads keep working.
 //!
@@ -112,10 +112,31 @@
 //! up to [`IO_PAGES`] pages per command). It runs alongside a flush (their commits take turns: `Yield`,
 //! `Commit(Busy)`). A FLUSHALL makes it stale (abandoned at its next step, its outputs freed). No compaction fits the
 //! free pages (`NoSpace`): the compactor waits until `changes` moves (a flush, compaction or removal committed, or a
-//! reader's `reclaim` freed pages). A failed read or write breaks the engine (`broke`, like a flush). Lines: `kv: CPU
-//! <c>: compaction of L<a> into L<b> begins (...)`, `... commits` (merged: the device flush and the manifest write
-//! follow), then `compacted L<a> into L<b>: ...; table area <used>/<total> pages, levels <p> pages, L0 <n> tables`
-//! or `... abandoned (<why>)`; xtask's crash loop anchors kills on them.
+//! reader's `reclaim` freed pages). A failed read or write breaks the engine (`broke`, like a flush).
+//!
+//! What wakes the compactor: a flush or compaction commit, a table removal's end and a reclaim that freed pages
+//! (`changed`), a flush that starts to wait for it (`flush_waits`: refused for room, or stalled), the engine stopping,
+//! and, **while the core is full**, a timer (a DEL that makes the active store's deletes worth a cleanup wakes only the
+//! flusher, `admit`: the flush's commit wakes the compactor). The timer: the next time a cleanup's worth changes by
+//! time alone (`Engine::cleanup_next_expiry` after `looked_at`, this core's cached time at the compactor's last look:
+//! the smallest last expiry later than that among the unflagged tables above the bottom level). When it has passed by
+//! the cached time the compactor judges the worth once (with the active store's entries when no store waits, which
+//! `compact_one` would freeze): worth it, it clears `compact_stuck` and runs one `compact_one`
+//! (`LsmStats::expiry_wakes`); not worth it, it attempts nothing and arms for the expiry after. So an expiry is judged
+//! once, and costs at most one attempt refused for room. The timer is a `Sleep` held by the task, keyed by its deadline
+//! on the monotonic clock (`time::wall::instant_of_ms`; an expiry past what the clock can show gets none), replaced
+//! whenever the parked state gives another deadline and dropped when it gives none: the parked state depends on the
+//! core being full and able to compact (not broken, no removal pending), `looked_at`, the tables and their flags, and
+//! every change of those that can make the timer wrong polls the compactor (`changed`, or the compactor made it). A
+//! deadline that passed by the clock while the pass's cached time is still behind it waits for the next pass
+//! (`reactor::next_turn`): one poll per pass, not a spin (unless that queue, shared with the readers, or the core's
+//! timer heap is full: then it is polled again in the same pass, up to the pass's task budget). A deadline far away is
+//! the LAPIC's to clamp (`lapic::MAX_ONESHOT`). Not full: no timer and no table walk (nothing is refused, and the next
+//! flush's commit looks); a restart starts at `looked_at` 0, so every expiry that passed is news once.
+//!
+//! Lines: `kv: CPU <c>: compaction of L<a> into L<b> begins (...)`, `... commits` (merged: the device flush and the
+//! manifest write follow), then `compacted L<a> into L<b>: ...; table area <used>/<total> pages, levels <p> pages, L0
+//! <n> tables` or `... abandoned (<why>)`; xtask's crash loop anchors kills on them.
 //!
 //! # Expiry
 //!
@@ -169,7 +190,8 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::{
     cell::{Cell, UnsafeCell},
-    future::poll_fn,
+    future::{Future, poll_fn},
+    pin::Pin,
     sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
     task::{Poll, Waker},
 };
@@ -203,7 +225,7 @@ use crate::{
             storage,
         },
     },
-    reactor::{self, block_on},
+    reactor::{self, Sleep, block_on},
     time,
 };
 #[cfg(test)]
@@ -375,6 +397,9 @@ pub struct LsmStats {
     pub cleanups: u64,
     pub cleanup_steps: u64,
     pub cleanups_done: u64,
+    /// Looks of a full core's compactor at an expiry that passed (its timer, or a wake that found one passed) which
+    /// found a cleanup worth it and let the compactor go (module docs, "Compaction").
+    pub expiry_wakes: u64,
     /// The block cache's counters (point reads; module docs, "Block cache"): blocks found, not found, inserted,
     /// evicted for room.
     pub cache_hits: u64,
@@ -441,6 +466,11 @@ struct LsmCore {
     /// and that level (`upper_tables`): one over the same tables resumes there (`Engine::begin_cleanup`'s `after`).
     /// (Which deletes a cleanup already ran against is the engine's to know: `Engine::cleanup_new`.)
     cleanup_resume: Option<(Upper, Vec<u8>)>,
+    /// This core's cached time (`reactor::now_ms`) when the compactor last judged what the expiries that had passed
+    /// make a cleanup worth: at each `compact_one`, and at each look of a full core's parked compactor at an expiry
+    /// that passed. Its timer is for the next one after this (module docs, "Compaction"). 0: every expiry is news
+    /// (a boot; the core just became full: `no_room`).
+    looked_at: u64,
     compactor: Option<Waker>,
     /// A table or manifest write failed: no more flushes until a restart.
     broken: bool,
@@ -847,6 +877,26 @@ pub(crate) static CLEANUP_STOP_AFTER: [AtomicU64; MAX_CPUS] = [const { AtomicU64
 /// a test that expects no cleanup shows with it that the compactor did look.
 #[cfg(test)]
 pub(crate) static COMPACT_RUNS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Test counters: the polls of a core's compactor task while it looks for work (each a look at the flags, and on a
+/// full core a walk over the tables for the next expiry); the wall-clock time (Unix ms) its timer is armed for (0:
+/// no timer).
+#[cfg(test)]
+pub(crate) static COMPACT_POLLS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+#[cfg(test)]
+pub(crate) static COMPACT_TIMER: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Test counter: the `Sleep`s a core's compactor made for its timer (one that stands at the deadline wanted is kept,
+/// not made again).
+#[cfg(test)]
+pub(crate) static COMPACT_ARMS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Test hook: records the timer the compactor holds as its poll returns, in [`COMPACT_TIMER`]: the wall-clock time
+/// its `Sleep` stands at (0: it holds none). Taken from the `Sleep` itself, not from the time the poll meant to arm,
+/// so a `Sleep` left behind shows.
+#[cfg(test)]
+fn note_timer(timer: &Option<Sleep>) {
+    let at = timer.as_ref().map_or(0, |s| time::wall::wall_ms_at(s.deadline()).max(1));
+    COMPACT_TIMER[get_cpu_id()].store(at, Ordering::Relaxed);
+}
+
 /// Test hook: the full state's floor in pages instead of `LsmCore::full_floor`'s (per core, 0: off).
 #[cfg(test)]
 pub(crate) static FLOOR_PAGES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -1487,6 +1537,10 @@ fn no_room(l: &mut LsmCore, why: core::fmt::Arguments<'_>) {
         );
         l.stats.disk_fulls += 1;
         l.disk_full = true;
+        // A `compact_one` that makes the core full saw it not full: it tried a cleanup only as a fallback, and did
+        // not weigh the active store's deletes (`freeze_deletes`). So the compactor, polled by the change, looks at
+        // every expiry that passed once more.
+        l.looked_at = 0;
         l.changed();
     }
 }
@@ -2004,15 +2058,58 @@ async fn build_table(
 // ---------------------------------------------------------------------------------------------------------------------
 // The compactor
 
+/// What the compactor's poll found.
+enum Look {
+    /// The engine stopped: the task ends.
+    Stop,
+    /// A compaction may be due: `compact_one`.
+    Go,
+    /// Parked (its waker is in `LsmCore::compactor`), with the wall-clock time (Unix ms) of the timer it needs: the
+    /// next expiry that can make a cleanup worth it on a full core.
+    Park(Option<u64>),
+}
+
+/// The parked compactor's look at the expiries (module docs, "Compaction"), inside the poll's borrow: `None` when
+/// one passed that makes a cleanup worth it (the compactor goes), else the time its timer is for (`Some(None)`: no
+/// timer). Only while the core is full and may compact (`able`); else one branch.
+#[inline]
+fn expiry_look(l: &mut LsmCore, able: bool) -> Option<Option<u64>> {
+    if !(able && l.disk_full) {
+        return Some(None);
+    }
+    let now = reactor::now_ms();
+    let due = l.engine.cleanup_next_expiry(l.looked_at);
+    if !due.is_some_and(|t| t <= now) {
+        return Some(due);
+    }
+    // An expiry passed since the last look: judged once, here.
+    l.looked_at = now;
+    // The deletes `compact_one` could freeze count too: the active store's, when no store waits (the store is
+    // borrowed inside the engine's borrow: the allowed order).
+    let more = if l.ncps == 0 { super::with_store(|m| m.active().entries() as u64).unwrap_or(0) } else { 0 };
+    if deletes_worth(l, more) {
+        l.compact_stuck = None;
+        l.compact_want = true;
+        l.stats.expiry_wakes += 1;
+        return None;
+    }
+    Some(l.engine.cleanup_next_expiry(now))
+}
+
 /// The compactor task of one core (module docs, "Compaction").
 async fn compactor(cell: &'static LsmCell) {
     let mut buf = ReadBuf::keeping(COMPACT_READ_PAGES);
     let mut pages = Pages::new(IO_PAGES);
+    // The timer of a full core: armed for the next expiry that can make a cleanup worth it. Dropped (its heap entry
+    // cancelled, on this core) whenever the parked state asks for none.
+    let mut timer: Option<Sleep> = None;
     loop {
         let go = poll_fn(|cx| {
-            let r = cell.with(|l| {
+            #[cfg(test)]
+            COMPACT_POLLS[get_cpu_id()].fetch_add(1, Ordering::Relaxed);
+            let look = cell.with(|l| {
                 if l.stop {
-                    return Some(false);
+                    return Look::Stop;
                 }
                 #[cfg(test)]
                 let held = COMPACT_HOLD[get_cpu_id()].load(Ordering::Relaxed);
@@ -2020,23 +2117,58 @@ async fn compactor(cell: &'static LsmCell) {
                 let held = false;
                 // A pending removal goes first (a compaction begun now would be stale); a refused one waits for a
                 // change.
-                let may = !held
-                    && !l.broken
-                    && !l.drop_tables
-                    && !l.engine.is_poisoned()
-                    && l.compact_stuck.is_none_or(|(at, _)| at != l.changes);
-                if may && (l.compact_want || l.compact_force) {
-                    Some(true)
-                } else {
-                    l.compactor = Some(cx.waker().clone());
-                    None
+                let able = !held && !l.broken && !l.drop_tables && !l.engine.is_poisoned();
+                let stuck = l.compact_stuck.is_some_and(|(at, _)| at == l.changes);
+                if able && !stuck && (l.compact_want || l.compact_force) {
+                    return Look::Go;
+                }
+                match expiry_look(l, able) {
+                    None => Look::Go,
+                    Some(due) => {
+                        l.compactor = Some(cx.waker().clone());
+                        Look::Park(due)
+                    }
                 }
             });
-            match r {
-                None => Poll::Ready(false),
-                Some(Some(go)) => Poll::Ready(go),
-                Some(None) => Poll::Pending,
+            let due = match look {
+                Some(Look::Park(due)) => due,
+                Some(Look::Go) | Some(Look::Stop) | None => {
+                    timer = None;
+                    #[cfg(test)]
+                    note_timer(&timer);
+                    return Poll::Ready(matches!(look, Some(Look::Go)));
+                }
+            };
+            // The timer is keyed by its deadline on the monotonic clock: another expiry, or the same one after the
+            // clock was set (the tests' advance), replaces it.
+            let deadline = due.and_then(time::wall::instant_of_ms);
+            let Some(deadline) = deadline else {
+                timer = None;
+                #[cfg(test)]
+                note_timer(&timer);
+                return Poll::Pending;
+            };
+            let sleep = match &mut timer {
+                Some(s) if s.deadline() == deadline => s,
+                slot => {
+                    #[cfg(test)]
+                    COMPACT_ARMS[get_cpu_id()].fetch_add(1, Ordering::Relaxed);
+                    slot.insert(reactor::sleep_until(deadline))
+                }
+            };
+            if Pin::new(sleep).poll(cx).is_ready() {
+                // The clock is past the deadline, this pass's cached time (which the look judges by) not yet: the
+                // next pass's is. Not a self-wake: that is polled again in this pass, with the same cached time and
+                // a walk over the tables each time.
+                timer = None;
+                if Pin::new(&mut reactor::next_turn()).poll(cx).is_ready() {
+                    // No reactor (never on a core that runs tasks): poll again.
+                    cx.waker().wake_by_ref();
+                }
             }
+            #[cfg(test)]
+            note_timer(&timer);
+            Poll::Pending
         })
         .await;
         if !go {
@@ -2053,6 +2185,8 @@ async fn compact_one(cell: &LsmCell, buf: &mut ReadBuf, pages: &mut Pages) {
     let begun = cell.with(|l| {
         let force = core::mem::take(&mut l.compact_force);
         l.compact_want = false;
+        // What follows judges a cleanup's worth at this pass's cached time: the expiries up to it are looked at.
+        l.looked_at = reactor::now_ms();
         #[cfg(test)]
         COMPACT_RUNS[get_cpu_id()].fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
@@ -3019,6 +3153,7 @@ pub(crate) fn install(mut engine: Engine, sb: Superblock) -> Result<(), &'static
         compact_cleanup: false,
         stall_waived: false,
         cleanup_resume: None,
+        looked_at: 0,
         compactor: None,
         broken: false,
         short_q: Ring::new(jobs::total()),
@@ -3167,6 +3302,13 @@ pub(crate) fn kick_compactor_here(force: bool) {
     });
 }
 
+/// Test hook: wakes this core's compactor and nothing else (no flag set, `compact_stuck` kept): it looks at what
+/// its parked state is now (after `COMPACT_HOLD` changed or the tests moved the clock) and arms its timer again.
+#[cfg(test)]
+pub(crate) fn wake_compactor_here() {
+    with_core(LsmCore::wake_compactor);
+}
+
 /// Test hook: replaces this core's block cache with one of `bytes` (0: none).
 #[cfg(test)]
 pub(crate) fn set_cache_here(bytes: usize) {
@@ -3221,6 +3363,12 @@ pub(crate) struct LsmInfo {
     /// merge mode needs free (`room_for` of the tables above the bottom level and its largest table), and the free
     /// pages less a flush's. `None`: no level below L0 holds tables.
     pub merge_room: Option<(u64, u64)>,
+    /// The compactor's timer: the wall-clock time (Unix ms) it is armed for (`None`: no timer); the cached time of
+    /// its last look at the expiries (`LsmCore::looked_at`); the next expiry after that look that changes what a
+    /// cleanup counts (`Engine::cleanup_next_expiry`), whether or not the core is full.
+    pub timer: Option<u64>,
+    pub looked_at: u64,
+    pub next_expiry: Option<u64>,
 }
 
 #[cfg(test)]
@@ -3265,5 +3413,8 @@ pub(crate) fn inspect() -> Option<LsmInfo> {
                 (l.engine.level_config().room_for(upper + largest), free)
             })
         },
+        timer: Some(COMPACT_TIMER[get_cpu_id()].load(Ordering::Relaxed)).filter(|&t| t != 0),
+        looked_at: l.looked_at,
+        next_expiry: l.engine.cleanup_next_expiry(l.looked_at),
     })
 }

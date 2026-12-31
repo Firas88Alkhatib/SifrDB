@@ -2380,5 +2380,43 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     behind wakes itself; `compactions_refused` must not grow per wake. Tests: the timer armed and `now < t`
     asserted before waiting (a counter for arming), seconds of margin for TCG, an expiry of `u64::MAX` leaves the
     core sleeping, one attempt per expiry.
-  - Found, not fixed: `lapic.rs` arms the TSC deadline with `wrapping_add` of a saturated count, so a deadline
-    about 195 years out wraps into the past and the timer fires at every sleep (no caller reaches it today).
+  - Found, fixed in 8.2b-v: `lapic.rs` arms the TSC deadline with `wrapping_add` of a saturated count, so a deadline
+    about 195 years out wraps into the past and the timer fires at every sleep (no caller reached it).
+
+### 8.2b-v Compactor timer
+
+- [x] **8.2b-v Compactor timer** (`kernel/src/kv/lsm.rs`, `crates/lsm`, `crates/timeconv`, `kernel/src/cpu/lapic.rs`).
+  On a full core an expiry can make a cleanup worth it by time alone, and nothing woke the compactor: writes stayed
+  refused until the next change event. `admit` relied on it too (it does not freeze when a cleanup is due already).
+  - While the core is full the parked compactor holds a `Sleep` for `Engine::cleanup_next_expiry(looked_at)`: the
+    smallest `max_expiry` after its last look among the tables `cleanup_new` counts. When it has passed (by the cached
+    time) the worth is judged once, with the active store's entries when no store waits. Worth it: `compact_stuck`
+    is cleared and one `compact_one` runs (`expiry_wakes`). Not worth it: nothing is attempted, the timer moves on. So
+    each expiry costs at most one attempt; `compactions_refused` grows only for an attempt that was worth making.
+  - Becoming full resets `looked_at` to 0: the run that made the core full did not weigh the active store's deletes.
+  - The `Sleep` is keyed by its monotonic deadline (`time::wall::instant_of_ms`, the exact inverse of the wall clock). A
+    deadline that passed while the pass's cached time is still behind waits with `next_turn`, not a self-wake.
+  - The cap of the 8.2b-iv notes sits in `arm_oneshot` instead of the compactor (`MAX_ONESHOT`, 10 minutes, both timer
+    modes): the reactor arms again after an early fire, as it already did in count mode. This fixes the wrap of far
+    deadlines for every caller.
+  - Not full: no timer and no table walk, one branch per compactor poll. No request path changed.
+  - Speed: `bench --wal on`, three alternating rounds on a noisy host, was not conclusive (GET P16 with 12 clients: old
+    141, 141, 141 thousand/s, new 120, 137, 137; over 500k keys old 114, 114, 109, new 130, 107, 107; other cases
+    scattered both ways). That GET case (100k keys) again with both kernels booted side by side, 3 boots of 8
+    alternating pairs: median 133.2 on both, mean 131.5 and 131.1. The 500k case was not repeated so. The benchmark never
+    fills a core, so the timer itself is not measured. Timer tests repeated 8 to 16 times (debug and release): no failure.
+  - Tests: host (`timeconv`: the inverse exact on both sides of a millisecond, against `unix_ms` on random values; `lsm`:
+    `cleanup_new` changes at `cleanup_next_expiry` and at no time before, after every operation of the random run),
+    kernel (`expiry_a_timer…` and its neighbours in `tests/expiry.rs`: a sleeping core woken by its LAPIC timer alone
+    cleans up and takes writes again; deletes and expiries only together worth it; a first expiry not worth it;
+    refused for room: one attempt; an expiry during a compaction; no timer when not full, flagged, broken, held,
+    after a FLUSHALL or for `u64::MAX`), LAPIC and reactor (a `Sleep` centuries away leaves the core asleep). Mutations:
+    6 by the implementer, 9 by the test engineer; one survived (`compact_stuck` not cleared by a look), equivalent on
+    every path the tests can reach.
+  - Not tested: two paths where that clear matters (a full manifest on a non-forced commit, the `compact_cleanup`
+    retry); a pass with more than 16 pauses queued or 256 timers armed (the compactor is then polled up to the task
+    budget in that pass, each time with a table walk); most timer tests run on the boot CPU.
+  - Found, not fixed: `expiry_a_cached_table_value_read_exactly_at_its_expiry_is_not_copied` is flaky under TCG (a GET
+    must finish within one millisecond in one of 32 tries): 2 of 9 runs failed before this task, 3 of 9 with it. A full
+    core stuck after a forced pick with no store waiting does not judge the active store's deletes until the next DEL
+    (not time related).

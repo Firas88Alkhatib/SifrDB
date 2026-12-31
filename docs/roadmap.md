@@ -104,8 +104,8 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
     - [x] **8.2b-iv Cleanup by expiry** ([notes](history.md#82b-iv-cleanup-by-expiry)): a cleanup's worth counts
       expired entries in the kernel, with its baseline kept per table (which tables a shadow-mode cleanup already
       ran against) instead of as a count.
-    - [ ] **8.2b-v Compactor timer**: a timer for the compactor of a full core (expiry makes a cleanup worthwhile
-      by time alone), capped; design notes at the end of the 8.2b-iv notes.
+    - [x] **8.2b-v Compactor timer** ([notes](history.md#82b-v-compactor-timer)): a full core's compactor wakes for
+      the next expiry that can make a cleanup worth it by time alone; the LAPIC one-shot clamps far deadlines.
 - [ ] **8.3 Expiry commands**: SET EX/PX/EXAT/PXAT/KEEPTTL/NX/XX/GET, SETEX/PSETEX, EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT,
   TTL/PTTL, PERSIST, GETEX; lazy expiry on read.
 - [ ] **8.4 Active expiry**: a background sweep per core, as Redis's active expire cycle.

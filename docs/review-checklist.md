@@ -215,3 +215,8 @@ these issues are fixed before review instead of after it. Add an item when a rev
   identity, or prove the allocations serial.
 - A resume token taken at an abandon describes the state then; what the resumed operation claims at its end is
   bounded by the snapshot of its first begin.
+- A timer for a wall-clock time is held and compared by its monotonic deadline, not by the wall-clock value.
+- A self-wake meant for "the next pass" uses `reactor::next_turn`: `wake_by_ref` is polled again in the same pass, with
+  the same cached time.
+- A test-only mirror of a task's state ("armed for X") is written from the state itself, after the operation, not from
+  the value the code intends: else an assert on its absence passes with the resource leaked.

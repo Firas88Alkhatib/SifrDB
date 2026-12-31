@@ -201,6 +201,69 @@ fn disarm_cancels_a_pending_oneshot() {
     }
 }
 
+/// A delay too long for a deadline (its TSC ticks saturate, and their sum with the TSC would wrap into the past) is
+/// armed as a long one, in both modes: nothing fires in the next 30 ms. TSC-deadline mode is skipped where the CPU
+/// lacks it (TCG).
+#[test_case]
+fn a_oneshot_centuries_away_does_not_fire_at_once() {
+    let centuries = Duration::from_secs(300 * 365 * 86_400);
+    for deadline in [true, false] {
+        let ran = in_timer_mode(deadline, || {
+            for delay in [Duration::MAX, centuries, Duration::from_secs(3600)] {
+                let (count, _) = test_timer_fired();
+                with_lapic(|lapic| lapic.arm_oneshot(TEST_TIMER_VECTOR, delay));
+                busy_wait(Duration::from_millis(30));
+                let (after, _) = test_timer_fired();
+                with_lapic(|lapic| lapic.disarm());
+                assert_eq!(
+                    after, count,
+                    "a one-shot {delay:?} away fired within 30 ms (TSC-deadline mode: {deadline})"
+                );
+            }
+        });
+        if ran.is_none() {
+            s_print!("(TSC-deadline mode skipped) ");
+        }
+    }
+}
+
+/// A delay longer than the longest the timer is armed for fires at that clamp, early for its caller and not before
+/// the clamp, in both modes (the clamp made 5 ms through the test hook; `MAX_ONESHOT` otherwise).
+#[test_case]
+fn a_oneshot_longer_than_the_clamp_fires_at_the_clamp() {
+    let clamp = Duration::from_millis(5);
+    for deadline in [true, false] {
+        let ran = in_timer_mode(deadline, || {
+            let usual = with_lapic(|lapic| lapic.set_max_oneshot(clamp));
+            assert_eq!(usual, crate::cpu::lapic::MAX_ONESHOT);
+            let (count, _) = test_timer_fired();
+            let start = without_interrupts(|| {
+                let start = now();
+                with_lapic(|lapic| lapic.arm_oneshot(TEST_TIMER_VECTOR, Duration::from_secs(3600)));
+                start
+            });
+            let fired = wait_for(Duration::from_secs(1), || test_timer_fired().0 > count);
+            with_lapic(|lapic| lapic.set_max_oneshot(usual));
+            assert!(fired, "a one-shot clamped to {clamp:?} never fired (TSC-deadline mode: {deadline})");
+            let (after, fired_at) = test_timer_fired();
+            assert_eq!(after, count + 1, "one arming fired more than once");
+            // Count mode can be early by the calibration error (as in `check_oneshot`).
+            let min = if deadline { clamp } else { clamp * 98 / 100 } - Duration::from_micros(1);
+            assert!(fired_at - start >= min, "fired after {:?}, before the {clamp:?} clamp", fired_at - start);
+            // A delay under the clamp is left as it is (the usual clamp is back).
+            let (count, _) = test_timer_fired();
+            with_lapic(|lapic| lapic.arm_oneshot(TEST_TIMER_VECTOR, Duration::from_secs(3600)));
+            busy_wait(Duration::from_millis(20));
+            let (after, _) = test_timer_fired();
+            with_lapic(|lapic| lapic.disarm());
+            assert_eq!(after, count, "an hour's one-shot fired within 20 ms with the usual clamp");
+        });
+        if ran.is_none() {
+            s_print!("(TSC-deadline mode skipped) ");
+        }
+    }
+}
+
 /// The production timer vector has a handler that counts on this core and EOIs (a second arming also arrives).
 #[test_case]
 fn timer_vector_handler_counts_per_core() {

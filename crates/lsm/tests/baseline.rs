@@ -188,6 +188,92 @@ fn flagged_tables_never_count_and_unflagged_ones_do() {
     assert_eq!((new(&back, 0), new(&back, u64::MAX)), (6, 12));
 }
 
+/// The property of [`lsm::Engine::cleanup_next_expiry`], exactly: from `after` the count of new deletes stays as it
+/// is until the time returned and differs there (`None`: it never differs again). Checked at every time in a window
+/// after `after` and at every table's last expiry and its neighbours (the count changes nowhere else). Returns the
+/// answer.
+fn check_next_expiry(db: &Db, after: u64) -> Option<u64> {
+    let e = &db.engine;
+    let (next, at_after) = (e.cleanup_next_expiry(after), e.cleanup_new(after));
+    let v = e.version();
+    let mut times: Vec<u64> = (after..after.saturating_add(160)).collect();
+    for t in v.tables() {
+        let x = t.meta().max_expiry;
+        times.extend([x.saturating_sub(1), x, x.saturating_add(1)]);
+    }
+    times.push(u64::MAX);
+    drop(v);
+    match next {
+        Some(next) => {
+            assert!(next > after, "the next expiry {next} is not after {after}");
+            assert_ne!(e.cleanup_new(next), at_after, "nothing changes at {next} (after {after})");
+            assert_eq!(e.cleanup_new(next - 1), at_after, "the count changed before {next} (after {after})");
+            for &t in times.iter().filter(|&&t| t > after && t < next) {
+                assert_eq!(e.cleanup_new(t), at_after, "the count changed at {t}, before {next} (after {after})");
+            }
+        }
+        None => {
+            for &t in times.iter().filter(|&&t| t > after) {
+                assert_eq!(e.cleanup_new(t), at_after, "the count changes at {t} with no next expiry after {after}");
+            }
+        }
+    }
+    next
+}
+
+/// The next expiry that changes what a cleanup counts: the smallest last expiry strictly after the time asked
+/// about, of the tables above the bottom level that are not flagged and hold entries with an expiry. Not a table's
+/// earlier expiries (its entries count only once all of them passed), not a table without expiries, not one the
+/// bottom level holds, not one a shadow-mode cleanup ran against.
+#[test]
+fn the_next_expiry_is_the_smallest_last_expiry_a_cleanup_would_count() {
+    let mut db = bottom_only();
+    assert_eq!(db.engine.cleanup_next_expiry(0), None, "no table above the bottom level");
+    // Entries with an expiry in the bottom level only: they are no deletes above it.
+    db.write_batch(&[(&key(155), Op::PutEx(&value(155, 40, 40), 40))]).unwrap();
+    db.flush().unwrap();
+    db.compact(true).unwrap().expect("L0 goes down");
+    while db.engine.version().bottom() != Some(BOTTOM) || !ids(&db, MID).is_empty() || !ids(&db, 0).is_empty() {
+        db.compact(true).unwrap().expect("down to the bottom level");
+    }
+    let v = db.engine.version();
+    assert!(v.level(BOTTOM).iter().any(|t| t.meta().expiring == 1 && t.meta().max_expiry == 40), "the timed entry");
+    drop(v);
+    for after in [0, 39, 40, u64::MAX] {
+        assert_eq!(check_next_expiry(&db, after), None, "a bottom table's expiry after {after}");
+    }
+    // A table of tombstones only: nothing changes by time.
+    table(&mut db, &[1, 2], &[]);
+    assert_eq!(check_next_expiry(&db, 0), None, "a table without expiries");
+    // Expiries 50 and 90 in one table: its last one counts, and only strictly after the time asked about.
+    let a = table(&mut db, &[3], &[(165, 50), (255, 90), (355, 90)]);
+    for (after, want) in [(0, Some(90)), (49, Some(90)), (50, Some(90)), (89, Some(90)), (90, None), (u64::MAX, None)] {
+        assert_eq!(check_next_expiry(&db, after), want, "after {after}");
+    }
+    // A second one that ends earlier: the smaller of the two, then the other.
+    let b = table(&mut db, &[], &[(455, 60), (555, 70)]);
+    for (after, want) in [(0, Some(70)), (59, Some(70)), (69, Some(70)), (70, Some(90)), (89, Some(90)), (90, None)] {
+        assert_eq!(check_next_expiry(&db, after), want, "after {after}");
+    }
+    // A shadow-mode cleanup ran against all of them: flagged, they count nothing at any time, so no time is next.
+    shadow(&mut db);
+    assert!(flagged(&db, a) && flagged(&db, b));
+    for after in [0, 69, 70, 89, 90] {
+        assert_eq!(check_next_expiry(&db, after), None, "flagged tables, after {after}");
+    }
+    // One that came in after the pass counts again, beside the flagged ones with later expiries.
+    let c = table(&mut db, &[], &[(655, 65)]);
+    assert!(!flagged(&db, c));
+    for (after, want) in [(0, Some(65)), (64, Some(65)), (65, None), (70, None)] {
+        assert_eq!(check_next_expiry(&db, after), want, "after {after}");
+    }
+    // The largest time: an expiry of `u64::MAX` is next for every earlier time, and for none after it.
+    table(&mut db, &[], &[(755, u64::MAX)]);
+    assert_eq!(check_next_expiry(&db, 65), Some(u64::MAX));
+    assert_eq!(check_next_expiry(&db, u64::MAX - 1), Some(u64::MAX));
+    assert_eq!(check_next_expiry(&db, u64::MAX), None);
+}
+
 /// A compaction above the bottom level whose inputs are all flagged flags its outputs: they still count nothing.
 #[test]
 fn a_pick_of_flagged_tables_above_the_bottom_flags_its_outputs() {
@@ -649,7 +735,32 @@ struct Seen {
     quiet_deletes: u64,
     quiet_unexpired: u64,
     expired_after: u64,
+    /// Checks of the next expiry ([`check_next_expiry`]) that found one, that found none, that found one while a
+    /// flagged table held a smaller expiry still ahead (the flags are what skipped it), and that found one later
+    /// than the smallest expiry still ahead among the entries above the bottom level (a table's earlier expiries
+    /// are not it).
+    next_some: u64,
+    next_none: u64,
+    next_past_flagged: u64,
+    next_past_earlier: u64,
     levels: [u64; lsm::LEVELS],
+}
+
+/// [`check_next_expiry`] after one operation of the random run: from the run's clock, from the start of time and
+/// from a time a little ahead.
+fn check_next_expiries(db: &Db, rng: &mut Rng, seen: &mut Seen) {
+    for after in [db.now, 0, db.now + rng.below(90), db.now.saturating_sub(rng.below(90))] {
+        let next = check_next_expiry(db, after);
+        seen.next_some += u64::from(next.is_some());
+        seen.next_none += u64::from(next.is_none());
+        let Some(next) = next else { continue };
+        let v = db.engine.version();
+        let Some(bottom) = v.bottom() else { continue };
+        let above = || v.tables().iter().filter(|t| usize::from(t.meta().level) < bottom && t.meta().expiring > 0);
+        let ahead = |x: u64| x > after && x < next;
+        seen.next_past_flagged += u64::from(above().any(|t| t.is_cleaned() && ahead(t.meta().max_expiry)));
+        seen.next_past_earlier += u64::from(above().any(|t| !t.is_cleaned() && ahead(t.meta().min_expiry)));
+    }
 }
 
 /// Random tables with tombstones and expiries over three levels, compactions of picks, cleanups in both modes to
@@ -720,6 +831,7 @@ fn random_runs_neither_count_again_nor_miss_what_a_cleanup_ran_against() {
                             seen.cleanups[usize::from(merge)] += 1;
                             db.engine.reclaim();
                             db.check_baseline();
+                            check_next_expiries(&db, &mut rng, &mut seen);
                         }
                     } else if let Some(d) = db.cleanup().unwrap() {
                         seen.cleanups[usize::from(d.cleanup.unwrap().merge)] += 1;
@@ -760,6 +872,7 @@ fn random_runs_neither_count_again_nor_miss_what_a_cleanup_ran_against() {
             db.engine.reclaim();
             let quiet = db.counts.quiet_checks;
             db.check_baseline();
+            check_next_expiries(&db, &mut rng, &mut seen);
             db.check_extents();
             if db.counts.quiet_checks > quiet {
                 let (at_end, by_now) = (db.engine.cleanup_counts(u64::MAX).0, db.engine.cleanup_counts(db.now).0);
@@ -803,6 +916,8 @@ fn random_runs_neither_count_again_nor_miss_what_a_cleanup_ran_against() {
     assert!(seen.flag_checks > 200 && seen.quiet_checks > 100, "{seen:?}");
     assert!(seen.credits > 10 && seen.two_levels > 10, "{seen:?}");
     assert!(seen.quiet_deletes > 100 && seen.quiet_unexpired > 20 && seen.expired_after > 5, "{seen:?}");
+    assert!(seen.next_some > 1000 && seen.next_none > 1000, "{seen:?}");
+    assert!(seen.next_past_flagged > 20 && seen.next_past_earlier > 100, "{seen:?}");
     assert!(seen.levels.iter().filter(|&&n| n > 0).count() >= 3, "{seen:?}");
     assert!(seen.during > 20 && seen.resumes > 20 && seen.resumes_with_later > 10, "{seen:?}");
     assert!(seen.resumed_ends > 10 && seen.resumed_ends_with_later > 5, "{seen:?}");

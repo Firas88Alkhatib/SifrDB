@@ -63,6 +63,12 @@ const ICR_DELIVERY_PENDING: u32 = 1 << 12;
 /// The LAPIC timer runs at its input clock divided by this (`TimerDivide::Div16`), in calibration and count mode.
 pub const TIMER_DIVIDE: u64 = 16;
 
+/// The longest delay [`LapicState::arm_oneshot`] arms the timer for: a longer one fires after this much, early.
+/// Whoever arms it for a deadline arms again while the deadline is ahead (the reactor does at every sleep: its
+/// `Armed` holds the timer-interrupt count, and a `Sleep` never completes early), so a deadline centuries away (one
+/// derived from stored data: a key's expiry) costs a wake every ten minutes instead of a deadline that does not fit.
+pub const MAX_ONESHOT: Duration = Duration::from_secs(600);
+
 /// How this core reaches its LAPIC registers, decided once per core in `per_cpu_init`: 0 means x2APIC mode (MSRs),
 /// anything else is the virtual address of the xAPIC register page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,7 +174,14 @@ pub fn new_lapic() -> Result<LapicState, &'static str> {
     });
 
     let tsc_deadline = CpuId::new().get_feature_info().is_some_and(|f| f.has_tsc_deadline());
-    Ok(LapicState { lapic, regs: LapicRegs::current(), lvt_timer: None, tsc_deadline, timer_epoch: 0 })
+    Ok(LapicState {
+        lapic,
+        regs: LapicRegs::current(),
+        lvt_timer: None,
+        tsc_deadline,
+        timer_epoch: 0,
+        max_oneshot: MAX_ONESHOT,
+    })
 }
 
 /// This core's LAPIC register access, read from `PerCPU` with one GS-relative load (no `Once`, no function pointer).
@@ -237,6 +250,8 @@ pub struct LapicState {
     /// Bumped by everything that programs the timer (`arm_oneshot`, `disarm`, `measure_timer_hz`), so a user that
     /// caches "armed for deadline D" (the reactor) can tell whether anyone touched the timer since its own arming.
     timer_epoch: u64,
+    /// The longest delay `arm_oneshot` arms for: [`MAX_ONESHOT`] (a test may shorten it).
+    max_oneshot: Duration,
 }
 
 impl LapicState {
@@ -261,6 +276,13 @@ impl LapicState {
         assert!(!on || CpuId::new().get_feature_info().is_some_and(|f| f.has_tsc_deadline()), "no TSC-deadline mode");
         self.disarm();
         self.tsc_deadline = on;
+    }
+
+    /// Test hook: the longest delay `arm_oneshot` arms for on this core, instead of [`MAX_ONESHOT`] (so a test sees
+    /// the early fires of a longer one within milliseconds); the value before.
+    #[cfg(test)]
+    pub fn set_max_oneshot(&mut self, max: Duration) -> Duration {
+        core::mem::replace(&mut self.max_oneshot, max)
     }
 
     /// Measures the LAPIC timer's input clock (before the divider) against the TSC over `window`: masked one-shot,
@@ -306,8 +328,12 @@ impl LapicState {
 
     /// Arms this core's LAPIC timer to raise `vector` once, `delay` from now, replacing any earlier arming. Uses
     /// TSC-deadline mode when supported (exact, in TSC ticks), otherwise a one-shot count at the calibrated frequency
-    /// (rounded up, so it does not fire early by more than the calibration error). A count beyond `u32::MAX` (about
-    /// 69 s at KVM's 1 GHz / 16) is clamped.
+    /// (rounded up, so it does not fire early by more than the calibration error).
+    ///
+    /// A `delay` longer than [`MAX_ONESHOT`] is clamped to it, in both modes, and in count mode a count beyond
+    /// `u32::MAX` (about 69 s at KVM's 1 GHz / 16) too: the timer then fires early, and the caller arms again (the
+    /// reactor does at its next sleep). Without the clamp the TSC ticks of a delay of centuries saturate, and their
+    /// sum with the TSC wraps into the past: a timer that fires at once, at every sleep.
     ///
     /// `vector` must have an IDT handler that ends with an EOI.
     ///
@@ -316,6 +342,7 @@ impl LapicState {
     /// In count mode, if `time::init_lapic_timer` has not run.
     pub fn arm_oneshot(&mut self, vector: u8, delay: Duration) {
         debug_assert!(vector >= 32, "vectors 0..32 are exceptions");
+        let delay = delay.min(self.max_oneshot);
         let mode = if self.tsc_deadline { LVT_MODE_TSC_DEADLINE } else { LVT_MODE_ONE_SHOT };
         let lvt = u32::from(vector) | mode;
         self.timer_epoch += 1;
@@ -333,7 +360,8 @@ impl LapicState {
             self.lvt_timer = Some(lvt);
         }
         if self.tsc_deadline {
-            // `max(1)`: 0 would disarm instead.
+            // `max(1)`: 0 would disarm instead. The sum cannot wrap for centuries: `delay` is at most `max_oneshot`
+            // (the TSC counts from the last reset, and ten minutes of ticks are far from `u64::MAX`).
             let deadline = time::tsc::read().wrapping_add(time::nanos_to_tsc(delay)).max(1);
             // SAFETY: TSC-deadline mode is supported (CPUID) and selected in the LVT above; writing the deadline MSR
             // only schedules this core's timer interrupt.

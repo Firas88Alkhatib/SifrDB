@@ -1374,6 +1374,16 @@ pub(super) fn kick_compactor(c: usize, force: bool) {
     run_on(c, kick_compactor_on, usize::from(force)).expect("run_on");
 }
 
+fn wake_compactor_on(_: usize) -> u64 {
+    lsm::wake_compactor_here();
+    0
+}
+
+/// Wakes core `c`'s compactor and nothing else: it looks at its parked state again (and arms its timer).
+pub(super) fn wake_compactor(c: usize) {
+    run_on(c, wake_compactor_on, 0).expect("run_on");
+}
+
 pub(super) fn set_cache_on(bytes: usize) -> u64 {
     lsm::set_cache_here(bytes);
     0

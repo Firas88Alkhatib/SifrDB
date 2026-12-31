@@ -1535,6 +1535,127 @@ fn another_lapic_arming_between_passes_does_not_lose_a_sleeping_tasks_wakeup() {
     }
 }
 
+static FAR_STOP: Signal = Signal::new();
+static FAR_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Sleeps until `deadline` (ns of `time::now()`), or until `FAR_STOP` fires.
+async fn far_sleeper(deadline: usize) {
+    let mut far = sleep_until(time::Instant::from_nanos(deadline as u64));
+    let mut stop = pin!(FAR_STOP.next());
+    poll_fn(|cx| {
+        if stop.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        assert!(Pin::new(&mut far).poll(cx).is_pending(), "a sleep centuries long ended");
+        Poll::Pending
+    })
+    .await;
+    FAR_DONE.store(true, Ordering::Release);
+}
+
+/// On the calling core: `arm_oneshot` in count mode (`arg` 0) or in the mode the CPU offers (1).
+fn timer_mode_here(native: usize) -> u64 {
+    // SAFETY: an AP past `per_cpu_init`; the closure does not re-enter `with_local_apic`.
+    unsafe {
+        with_local_apic(|lapic| {
+            let has = raw_cpuid::CpuId::new().get_feature_info().is_some_and(|f| f.has_tsc_deadline());
+            lapic.set_uses_tsc_deadline(native != 0 && has);
+            u64::from(lapic.uses_tsc_deadline())
+        })
+    }
+}
+
+/// A core whose only timer is centuries away (a deadline taken from stored data: a key's expiry) halts and stays
+/// halted: the one-shot is armed for the longest delay the LAPIC takes, not for a deadline that wrapped into the
+/// past and fires at every sleep. In the timer mode the CPU offers and in count mode.
+#[test_case]
+fn a_core_whose_only_timer_is_centuries_away_stays_asleep() {
+    cores();
+    let centuries = Duration::from_secs(300 * 365 * 86_400);
+    for native in [1, 0] {
+        let deadline_mode = run_on(1, timer_mode_here, native).expect("run_on") == 1;
+        if native == 1 && !deadline_mode {
+            // Count mode is the other iteration.
+            crate::s_print!("(TSC-deadline mode skipped) ");
+            continue;
+        }
+        for deadline in [u64::MAX, u64::MAX - 1, ns(centuries), time::now().as_nanos() + ns(centuries)] {
+            FAR_DONE.store(false, Ordering::Release);
+            assert_eq!(spawn_on(1, far_sleeper, deadline as usize), Ok(()));
+            assert!(spin_until(Duration::from_secs(1), || FAR_STOP.registered()), "the sleeper never ran");
+            assert!(spin_until(Duration::from_secs(1), || is_sleeping(1)), "CPU 1 never went to sleep");
+            time::busy_wait(Duration::from_micros(500));
+            let before = halts(1);
+            time::busy_wait(Duration::from_millis(40));
+            let woke = halts(1) - before;
+            // A snapshot may fall between two halts (an interrupt of something else): asleep again within a bound.
+            let asleep = spin_until(Duration::from_secs(1), || is_sleeping(1));
+            FAR_STOP.fire();
+            assert!(spin_until(Duration::from_secs(1), || FAR_DONE.load(Ordering::Acquire)), "the sleeper hung");
+            // An interrupt of something else may end a halt or two; a timer in the past ends thousands.
+            assert!(
+                woke <= 3,
+                "CPU 1 came back from hlt {woke} times in 40 ms with a timer at {deadline} ns (TSC-deadline mode: \
+                 {deadline_mode})"
+            );
+            assert!(asleep, "CPU 1 did not go back to sleep with a timer at {deadline} ns ({deadline_mode})");
+        }
+    }
+    run_on(1, timer_mode_here, 1).expect("run_on");
+}
+
+static CLAMPED_TOOK: AtomicU64 = AtomicU64::new(0);
+
+async fn clamped_sleeper(ms: usize) {
+    let start = time::now();
+    sleep(Duration::from_millis(ms as u64)).await;
+    CLAMPED_TOOK.store(ns(time::now() - start), Ordering::Release);
+}
+
+/// On the calling core: the longest delay the LAPIC one-shot is armed for becomes `us` microseconds (0: the usual
+/// one again). Returns this core's timer interrupts so far.
+fn clamp_oneshot_here(us: usize) -> u64 {
+    let max = if us == 0 { crate::cpu::lapic::MAX_ONESHOT } else { Duration::from_micros(us as u64) };
+    // SAFETY: an AP past `per_cpu_init`; the closure does not re-enter `with_local_apic`.
+    unsafe { with_local_apic(|lapic| lapic.set_max_oneshot(max)) };
+    super::timer_interrupts()
+}
+
+/// A sleep longer than the longest delay the LAPIC one-shot is armed for ends on time: the timer fires early, the
+/// core finds nothing due, and its next sleep arms again (the clamp made 2 ms here, so a 40 ms sleep sees many early
+/// fires; in production the clamp is ten minutes). Never early, and not late by the clamp.
+#[test_case]
+fn a_sleep_longer_than_the_longest_one_shot_ends_on_time_after_early_fires() {
+    cores();
+    const SLEEP_MS: u64 = 40;
+    for native in [1, 0] {
+        let deadline_mode = run_on(1, timer_mode_here, native).expect("run_on") == 1;
+        if native == 1 && !deadline_mode {
+            // Count mode is the other iteration.
+            crate::s_print!("(TSC-deadline mode skipped) ");
+            continue;
+        }
+        let fired_before = run_on(1, clamp_oneshot_here, 2_000).expect("run_on");
+        let halts_before = halts(1);
+        CLAMPED_TOOK.store(0, Ordering::Release);
+        assert_eq!(spawn_on(1, clamped_sleeper, SLEEP_MS as usize), Ok(()));
+        let done = spin_until(Duration::from_secs(5), || CLAMPED_TOOK.load(Ordering::Acquire) != 0);
+        let fired = run_on(1, clamp_oneshot_here, 0).expect("run_on") - fired_before;
+        let halted = halts(1) - halts_before;
+        assert!(done, "a {SLEEP_MS} ms sleep under a 2 ms clamp never ended (TSC-deadline mode: {deadline_mode})");
+        let took = CLAMPED_TOOK.load(Ordering::Acquire);
+        info!(
+            "reactor: a {SLEEP_MS} ms sleep under a 2 ms one-shot clamp took {took} ns, {fired} timer interrupts, \
+             {halted} halts (TSC-deadline mode: {deadline_mode})"
+        );
+        assert!(took >= ns(Duration::from_millis(SLEEP_MS)), "the sleep ended early ({took} ns)");
+        assert!(took < ns(Duration::from_millis(SLEEP_MS + 500)), "the sleep ended late ({took} ns)");
+        // 20 clamps fit; a few are enough to show that the timer fired early and was armed again each time.
+        assert!(fired >= 5 && halted >= 5, "{fired} timer interrupts and {halted} halts: the clamp was not in use");
+    }
+    run_on(1, timer_mode_here, 1).expect("run_on");
+}
+
 // Reply room: no deadlock between two cores --------------------------------------------------------------------------
 
 static PAIR_START: AtomicUsize = AtomicUsize::new(0);

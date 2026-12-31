@@ -21,6 +21,12 @@
 //! time, and a table a shadow-mode cleanup already ran against counts nothing, whenever its entries expire (`lsm`
 //! compaction docs, "Baseline"). A test that expects no cleanup shows that the compactor did look
 //! (`lsm::COMPACT_RUNS`).
+//!
+//! The fifth part (roadmap 8.2b-v, "Compactor timer") is about a full core on which nothing happens: the compactor
+//! holds a timer for the next expiry that can make a cleanup worth it, and looks when it passed. The tests move
+//! the clock to a little before the expiry, wake the compactor (and nothing else) so that it arms again, check that
+//! it is armed for the expiry with the clock still before it (else they start over with more room), and then wait
+//! for real.
 
 use alloc::{boxed::Box, format, vec, vec::Vec};
 use core::{
@@ -40,7 +46,7 @@ use super::{
     keys_of,
     lsm::{
         DISK_FULL, SMALL, flush_all, freeze_at_all, freeze_now_here, hold_compactions, kick_compactor,
-        kick_flusher_here, lsm_info, set_cache_on, value, wait_for,
+        kick_flusher_here, lsm_info, set_cache_on, value, wait_for, wake_compactor,
     },
     mget::{Cap, GATHER_OOM, Line, array, expect, mget, no_charge, passes},
     mset::msetnx,
@@ -3279,9 +3285,18 @@ fn expiry_no_second_cleanup_for_a_table_whose_entries_expire_after_a_pass_ran_ag
     assert_eq!((i.l0, i.entries, i.tombstones), (1, n + 1, nd), "not the shadow mode: {i:?}");
     assert_eq!(drops_since(&before.stats, &i.stats), (0, 0, 0, 0), "nothing had expired: {i:?}");
     assert_eq!((i.baseline.0.is_some(), i.baseline.1, i.cleaned), (true, 0, 1), "the pass flagged no table: {i:?}");
+    // No timer for the flagged table's expiry (roadmap 8.2b-v): it is ahead, in the only table above the bottom
+    // level, and changes nothing a cleanup counts.
+    let parked = parked_after_a_wake(c);
+    assert!(parked.disk_full && parked.cleaned == 1, "{parked:?}");
+    assert_eq!((parked.next_expiry, parked.timer), (None, None), "a timer for a flagged table: {parked:?}");
     // The store that waited lands (before its values expire: a table of values, not of tombstones).
     let landed = the_waiting_store_lands(c);
     assert_eq!((landed.l0, landed.entries, landed.cleaned), (2, n + 1 + nc + 1, 1), "{landed:?}");
+    // The control: the table that came in after the pass gets the timer, for its own expiry.
+    let parked = parked_after_a_wake(c);
+    assert_eq!((parked.next_expiry, parked.timer), (Some(later), Some(later)), "{parked:?}");
+    assert_eq!(parked.stats.cleanups, i.stats.cleanups, "{parked:?}");
 
     advance_to(at);
     // The table the pass ran against now holds `ne` expired values, enough for a cleanup by their number. The
@@ -3549,5 +3564,755 @@ fn expiry_without_expiries_only_new_deletes_are_worth_the_next_cleanup() {
     assert_eq!((j.l0, j.tombstones, j.cleaned), (0, 0, 0), "not the merge mode: {j:?}");
     assert_eq!(j.entries, bottom - (few + need) as u64 + 1, "{j:?}");
     lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Compactor timer (roadmap 8.2b-v): on a full core an expiry that passes is looked at with no other event
+
+/// Entries of the bottom table of [`full_with_timed`].
+const TIMER_BOTTOM: usize = 120;
+/// Expired values that are worth a cleanup of it by themselves, and that free enough to end the full state.
+const TIMER_MANY: usize = 48;
+/// Expired values that are not worth one.
+const TIMER_FEW: usize = 3;
+
+/// Waits (reactor passes on this core) until `ok(core c's state)`, `secs` seconds at most; that state.
+fn wait_secs(c: usize, what: &str, secs: u64, ok: impl Fn(&lsm::LsmInfo) -> bool) -> lsm::LsmInfo {
+    let deadline = time::now() + Duration::from_secs(secs);
+    loop {
+        let i = lsm_info(c);
+        if ok(&i) {
+            return i;
+        }
+        assert!(time::now() < deadline, "CPU {c}: no {what} after {secs} s: {i:?}");
+        reactor::block_on(YieldNow(false));
+    }
+}
+
+fn timers_here(_: usize) -> u64 {
+    reactor::timers_armed() as u64
+}
+
+/// The timers armed in core `c`'s reactor (its timer heap: every `Sleep` polled and not yet done or dropped).
+fn timers_on(c: usize) -> u64 {
+    if c == get_cpu_id() { timers_here(0) } else { run_on(c, timers_here, 0).expect("run_on") }
+}
+
+fn timer_interrupts_here(_: usize) -> u64 {
+    // SAFETY: called on a core past `per_cpu_init` (the boot CPU in a test, an AP serving a call).
+    unsafe { crate::cpu::per_cpu::get_cpu_info() }.timer_interrupts.load(Ordering::Relaxed)
+}
+
+fn break_here(_: usize) -> u64 {
+    lsm::break_here();
+    0
+}
+
+/// Lets every core run for `ms` milliseconds (a wait after which a test asserts that nothing happened).
+fn settle(ms: u64) {
+    let end = time::now() + Duration::from_millis(ms);
+    until(&mut [], &mut Shared::new(), "time to pass", |_| time::now() >= end);
+}
+
+/// Core `c` full, with nothing in memory, the compactor held: a bottom table of [`TIMER_BOTTOM`] keys and above it
+/// one table per `(count, expiry)` of `groups` with newer values of `count` of those keys (the next ones each
+/// time), all with that expiry, then `plain` tables of one plain value each; no tombstone anywhere. The floor of
+/// the full state is the free pages before the last table: the state ends once a cleanup frees more than a flush's
+/// pages. With `looks`, the compactor looked once and found nothing to do (its timer is armed, the compactor held
+/// again). Returns the bottom table's keys and the state.
+fn full_with_timed(
+    c: usize,
+    tag: &str,
+    groups: &[(usize, u64)],
+    plain: usize,
+    looks: bool,
+) -> (Vec<Vec<u8>>, lsm::LsmInfo) {
+    assert!(plain >= 1, "the last table makes the core full");
+    let k = bottom_table(c, TIMER_BOTTOM, tag);
+    let filler = keys_of(c, groups.len() + plain + 1, &format!("{tag}-filler"));
+    let (mut from, mut f) = (0, 0);
+    for &(count, at) in groups {
+        let timed: Vec<(&[u8], &[u8], u64)> =
+            k[from..from + count].iter().map(|key| (key.as_slice(), &b"new"[..], at)).collect();
+        put_timed(&timed);
+        from += count;
+        expect(&cmd(&[b"SET", &filler[f], b"plain"]), OK, "SET");
+        f += 1;
+        flush_to_tables(&[c]);
+    }
+    for _ in 1..plain {
+        expect(&cmd(&[b"SET", &filler[f], b"plain"]), OK, "SET");
+        f += 1;
+        flush_to_tables(&[c]);
+    }
+    // Full from the next commit on: the floor is the free pages now.
+    run_on(c, freeze_at_here, SMALL).expect("run_on");
+    let i = lsm_info(c);
+    assert_eq!((i.l0, i.tombstones), (groups.len() + plain - 1, 0), "{i:?}");
+    lsm::FLOOR_PAGES[c].store(i.area_pages - i.used_pages + 1, Ordering::SeqCst);
+    expect(&cmd(&[b"SET", &filler[f], b"plain"]), OK, "SET");
+    freeze(c);
+    let full = wait_for(c, "a full core", |i| i.frozen == 0 && !i.flushing && i.disk_full);
+    assert_eq!(full.stats.disk_fulls, i.stats.disk_fulls + 1, "{full:?}");
+    expect(&cmd(&[b"SET", &filler[f + 1], b"x"]), DISK_FULL, "SET while full");
+    // Held: the compactor has no timer, whatever expiry is ahead.
+    assert_eq!(full.timer, None, "a timer while the compactor is held: {full:?}");
+    if !looks {
+        return (k, full);
+    }
+    let timers = timers_on(c);
+    let looked = the_compactor_looks(c);
+    // The timer is one entry of the core's timer heap, and only there when the compactor holds one.
+    assert_eq!(timers_on(c), timers + u64::from(looked.timer.is_some()), "the core's timer heap: {looked:?}");
+    let s = &looked.stats;
+    assert_eq!(
+        (s.cleanups, s.compactions, s.compactions_refused, s.expiry_wakes),
+        (full.stats.cleanups, full.stats.compactions, full.stats.compactions_refused, full.stats.expiry_wakes),
+        "the look began something: {looked:?}"
+    );
+    assert!(looked.disk_full, "{looked:?}");
+    (k, looked)
+}
+
+/// Lets core `c`'s compactor go and wakes it, and nothing else (no flag set): its state once it looked and parked.
+/// The compactor is held again (its timer stays as it is).
+fn parked_after_a_wake(c: usize) -> lsm::LsmInfo {
+    let polls = lsm::COMPACT_POLLS[c].load(Ordering::SeqCst);
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    wake_compactor(c);
+    until(&mut [], &mut Shared::new(), "the compactor to look", |_| {
+        lsm::COMPACT_POLLS[c].load(Ordering::SeqCst) > polls
+    });
+    let i = wait_for(c, "the compactor to park", |i| !i.compacting);
+    lsm::COMPACT_HOLD[c].store(true, Ordering::SeqCst);
+    i
+}
+
+/// Moves the clock to `margin` ms before `at`, lets core `c`'s compactor go and wakes it (nothing else: no flag is
+/// set). `Some`: its state with the timer armed for `at` while the clock is still before `at` (the counters to
+/// compare with are these). `None`: the clock passed `at` first (a slow machine): the test starts over with a
+/// larger margin.
+fn armed_before(c: usize, at: u64, margin: u64) -> Option<lsm::LsmInfo> {
+    advance_to(at - margin);
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    wake_compactor(c);
+    let i = wait_for(c, "the compactor's timer", |i| i.timer == Some(at) || time::wall::wall_ms() >= at);
+    if time::wall::wall_ms() >= at {
+        return None;
+    }
+    assert_eq!(i.timer, Some(at), "{i:?}");
+    assert!(i.disk_full && !i.compacting && i.looked_at < at, "{i:?}");
+    Some(i)
+}
+
+/// Runs `scenario` in a session of its own with the compactions held, given the time the clock is put before an
+/// expiry (ms); `false` from it (the clock passed the expiry before the timer was seen armed, [`armed_before`]):
+/// again from the start with four times the margin, three times at most.
+fn with_margin(what: &str, scenario: impl Fn(u64) -> bool) {
+    for margin in [1_000u64, 4_000, 16_000] {
+        let _s = Session::start();
+        hold_compactions();
+        if scenario(margin) {
+            for c in 0..cpu_count() {
+                lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+            }
+            wait_quiet(&mut [], &mut Shared::new());
+            return;
+        }
+        info!("    {what}: the clock passed the expiry {margin} ms ahead before the timer was seen armed: again");
+    }
+    panic!("{what}: the timer was never seen armed before its expiry");
+}
+
+/// The cleanup that the `TIMER_MANY` expired values of [`full_with_timed`] are worth ran on core `c` and ended the
+/// full state: writes are accepted, the expired keys read as absent, the others as they were.
+fn the_cleanup_ended_the_full_state(c: usize, k: &[Vec<u8>], gone: usize, before: &lsm::LsmInfo, i: &lsm::LsmInfo) {
+    let s = &i.stats;
+    assert_eq!(
+        (s.cleanups, s.cleanups_done, s.compactions_stale),
+        (before.stats.cleanups + 1, before.stats.cleanups_done + 1, before.stats.compactions_stale),
+        "{i:?}"
+    );
+    assert_eq!(drops_since(&before.stats, s), (0, gone as u64, 0, 0), "{i:?}");
+    assert!(!i.disk_full && !i.broken, "the cleanup's room did not end the full state: {i:?}");
+    let back = keys_of(c, 1, "exp-timer-back");
+    let mut s = Script::default();
+    s.add(&[b"SET", &back[0], b"back"], OK).add(&[b"GET", &back[0]], &bulk(b"back"));
+    for key in k[..gone].iter().step_by(7) {
+        s.add(&[b"GET", key], NIL);
+    }
+    for key in k[gone..].iter().step_by(11) {
+        s.add(&[b"GET", key], &bulk(&page_value(key)));
+    }
+    s.run("after the cleanup");
+}
+
+/// On core `c`, full and idle: a table's entries expire and nothing else happens. The timer looks, the cleanup
+/// runs, writes are accepted again.
+fn a_timer_ends_the_full_state(c: usize, margin: u64) -> bool {
+    let at = time::wall::wall_ms() + HOUR;
+    let (k, _) = full_with_timed(c, "exp-timer-idle", &[(TIMER_MANY, at)], 1, true);
+    // The cleanup will wait before its first step, to be looked at.
+    lsm::COMPACT_PAUSE[c].store(true, Ordering::SeqCst);
+    let Some(armed) = armed_before(c, at, margin) else { return false };
+    let runs = lsm::COMPACT_RUNS[c].load(Ordering::SeqCst);
+    let timers = timers_on(c);
+    if c != get_cpu_id() {
+        let fired = run_on(c, timer_interrupts_here, 0).expect("run_on");
+        // Nothing touches the core from here on: it sleeps, and only its timer can end that. It has to be seen
+        // asleep while half the margin is still ahead (a slow machine: again with a larger one), so that the halt
+        // counted below is one the expiry ended.
+        while !reactor::is_sleeping(c) {
+            if time::wall::wall_ms() + margin / 2 >= at {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        let halts = reactor::halts(c);
+        if time::wall::wall_ms() + margin / 2 >= at {
+            return false;
+        }
+        assert_eq!(lsm::COMPACT_RUNS[c].load(Ordering::SeqCst), runs, "core {c}: an attempt before the expiry");
+        let late = time::now() + Duration::from_millis(margin + 20_000);
+        while lsm::COMPACT_RUNS[c].load(Ordering::SeqCst) == runs {
+            assert!(time::now() < late, "core {c}: the compactor never looked after the expiry");
+            core::hint::spin_loop();
+        }
+        assert!(time::wall::wall_ms() >= at, "core {c}: the compactor ran before the expiry");
+        assert!(reactor::halts(c) > halts, "core {c} was not asleep when its timer fired");
+        let fired = run_on(c, timer_interrupts_here, 0).expect("run_on") - fired;
+        assert!(fired >= 1, "core {c}: no LAPIC timer interrupt between the arming and the look");
+    }
+    // While the cleanup runs the compactor holds no timer: the one that fired went when the look let it go.
+    let begun = wait_secs(c, "the cleanup by the timer to begin", margin / 1000 + 20, |i| {
+        i.compacting && lsm::COMPACT_PAUSED[c].load(Ordering::SeqCst)
+    });
+    assert_eq!(begun.stats.cleanups, armed.stats.cleanups + 1, "not a cleanup: {begun:?}");
+    assert_eq!((begun.timer, timers_on(c)), (None, timers - 1), "a timer kept while the cleanup runs: {begun:?}");
+    lsm::COMPACT_PAUSE[c].store(false, Ordering::SeqCst);
+    let i = wait_secs(c, "the cleanup by the timer", 20, |i| {
+        i.stats.cleanups_done > armed.stats.cleanups_done && !i.compacting
+    });
+    assert!(time::wall::wall_ms() >= at && i.looked_at >= at, "a cleanup before the expiry: {i:?}");
+    assert_eq!(i.stats.expiry_wakes, armed.stats.expiry_wakes + 1, "{i:?}");
+    assert!(lsm::COMPACT_RUNS[c].load(Ordering::SeqCst) > runs);
+    the_cleanup_ended_the_full_state(c, &k, TIMER_MANY, &armed, &i);
+    // Not full: no timer, and none left in the core's timer heap.
+    let parked = parked_after_a_wake(c);
+    assert_eq!(parked.timer, None, "a timer on a core that is not full: {parked:?}");
+    assert_eq!(timers_on(c), timers - 1, "the timer's entry stayed in the core's timer heap: {parked:?}");
+    true
+}
+
+/// A full core on which nothing happens gets room again when a table's entries expire: its compactor's timer looks
+/// at the expiry, finds the cleanup worth it and runs it. On an AP, which sleeps in its run loop meanwhile (only its
+/// LAPIC timer ends that).
+#[test_case]
+fn expiry_a_timer_ends_the_full_state_of_an_idle_ap() {
+    let c = (get_cpu_id() + 1) % cpu_count();
+    assert_ne!(c, get_cpu_id(), "no AP");
+    with_margin("an idle AP", |margin| a_timer_ends_the_full_state(c, margin));
+}
+
+/// The same on the boot CPU, whose tasks run in `block_on`'s passes.
+#[test_case]
+fn expiry_a_timer_ends_the_full_state_of_the_boot_cpu() {
+    with_margin("the boot CPU", |margin| a_timer_ends_the_full_state(get_cpu_id(), margin));
+}
+
+/// Expired values and the deletes in the active store are worth a cleanup only together: when the expiry passes the
+/// timer's look counts the active store's entries (no store waits), the compactor freezes it, its flush lands and
+/// the cleanup follows. Neither half alone is worth one (asserted from the engine's numbers).
+#[test_case]
+fn expiry_a_timer_counts_the_deletes_in_the_active_store() {
+    with_margin("deletes in the active store", |margin| {
+        let c = get_cpu_id();
+        let (some, dels) = (5usize, 3usize);
+        let at = time::wall::wall_ms() + HOUR;
+        let (k, _) = full_with_timed(c, "exp-timer-dels", &[(some, at)], 1, true);
+        let deleted = &k[TIMER_BOTTOM - dels..];
+        del_each(deleted, "DEL while full");
+        let each = ::lsm::CLEANUP_DELETES as usize;
+        assert!(some * each < TIMER_BOTTOM && dels * each < TIMER_BOTTOM && (some + dels) * each >= TIMER_BOTTOM);
+        let Some(armed) = armed_before(c, at, margin) else { return false };
+        assert_eq!((armed.frozen, armed.new_deletes), (0, (0, TIMER_BOTTOM as u64)), "{armed:?}");
+        let i = wait_secs(c, "the cleanup by the timer", margin / 1000 + 20, |i| {
+            i.stats.cleanups_done > armed.stats.cleanups_done && !i.compacting && i.frozen == 0
+        });
+        let (s, b) = (&i.stats, &armed.stats);
+        assert_eq!(
+            (s.expiry_wakes, s.freezes, s.flushes, s.cleanups, s.cleanups_done),
+            (b.expiry_wakes + 1, b.freezes + 1, b.flushes + 1, b.cleanups + 1, b.cleanups_done + 1),
+            "{i:?}"
+        );
+        assert_eq!(drops_since(b, s), (0, some as u64, 0, 0), "{i:?}");
+        // The merge mode: everything above went into the bottom table, less the expired and the deleted keys.
+        assert_eq!((i.l0, i.tombstones), (0, 0), "{i:?}");
+        let mut s = Script::default();
+        for key in k[..some].iter().chain(deleted) {
+            s.add(&[b"GET", key], NIL);
+        }
+        s.add(&[b"GET", &k[some]], &bulk(&page_value(&k[some])));
+        s.run("after the cleanup");
+        true
+    });
+}
+
+/// Two expiries: the first makes no cleanup worth it. The timer's look at it attempts nothing (no `compact_one`,
+/// nothing refused) and arms for the second; at the second the cleanup runs, once.
+#[test_case]
+fn expiry_a_timer_attempts_nothing_at_an_expiry_that_is_not_worth_a_cleanup() {
+    with_margin("two expiries", |margin| {
+        let c = get_cpu_id();
+        let base = time::wall::wall_ms();
+        let (first, second) = (base + HOUR, base + 2 * HOUR);
+        let (k, _) = full_with_timed(c, "exp-timer-two", &[(TIMER_FEW, first), (TIMER_MANY, second)], 1, true);
+        assert!(TIMER_FEW as u64 * ::lsm::CLEANUP_DELETES < TIMER_BOTTOM as u64);
+        let Some(armed) = armed_before(c, first, margin) else { return false };
+        let runs = lsm::COMPACT_RUNS[c].load(Ordering::SeqCst);
+        // The first expiry passes: looked at, and the timer stands at the second.
+        let i = wait_secs(c, "the look at the first expiry", margin / 1000 + 20, |i| i.looked_at >= first);
+        assert!(time::wall::wall_ms() >= first, "{i:?}");
+        settle(100);
+        let i = lsm_info(c);
+        assert_eq!(i.timer, Some(second), "{i:?}");
+        assert_eq!(i.new_deletes.0, TIMER_FEW as u64, "the first table's entries count: {i:?}");
+        assert_eq!(lsm::COMPACT_RUNS[c].load(Ordering::SeqCst), runs, "an attempt for an expiry not worth one");
+        assert_eq!(i.stats, armed.stats, "{i:?}");
+        assert!(i.disk_full, "{i:?}");
+        // The second: one cleanup.
+        let Some(armed) = armed_before(c, second, margin) else { return false };
+        assert_eq!(lsm::COMPACT_RUNS[c].load(Ordering::SeqCst), runs, "the wake attempted something");
+        let i = wait_secs(c, "the cleanup at the second expiry", margin / 1000 + 20, |i| {
+            i.stats.cleanups_done > armed.stats.cleanups_done && !i.compacting
+        });
+        assert_eq!(i.stats.expiry_wakes, armed.stats.expiry_wakes + 1, "{i:?}");
+        the_cleanup_ended_the_full_state(c, &k, TIMER_FEW + TIMER_MANY, &armed, &i);
+        true
+    });
+}
+
+/// The cleanup the expiry is worth finds no room: exactly one attempt, then nothing until the next expiry (no spin,
+/// nothing refused again), whose look tries once more.
+#[test_case]
+fn expiry_a_timer_tries_once_when_its_cleanup_is_refused_for_room() {
+    with_margin("refused for room", |margin| {
+        let c = get_cpu_id();
+        let base = time::wall::wall_ms();
+        let (first, second) = (base + HOUR, base + 2 * HOUR);
+        let (k, _) = full_with_timed(c, "exp-timer-room", &[(TIMER_MANY, first), (TIMER_FEW, second)], 1, true);
+        lsm::COMPACT_NOSPACE[c].store(true, Ordering::SeqCst);
+        let Some(armed) = armed_before(c, first, margin) else { return false };
+        let runs = lsm::COMPACT_RUNS[c].load(Ordering::SeqCst);
+        let i = wait_secs(c, "the attempt at the first expiry", margin / 1000 + 20, |i| {
+            i.stats.compactions_refused > armed.stats.compactions_refused
+        });
+        assert!(time::wall::wall_ms() >= first && i.looked_at >= first, "{i:?}");
+        settle(300);
+        let i = lsm_info(c);
+        let (s, b) = (&i.stats, &armed.stats);
+        assert_eq!(lsm::COMPACT_RUNS[c].load(Ordering::SeqCst), runs + 1, "not one attempt: {i:?}");
+        assert_eq!(
+            (s.expiry_wakes, s.compactions_refused, s.cleanups, s.compactions),
+            (b.expiry_wakes + 1, b.compactions_refused + 1, b.cleanups, b.compactions),
+            "{i:?}"
+        );
+        assert!(i.disk_full && i.timer == Some(second), "{i:?}");
+        // Room again (the hook off, which wakes nobody): nothing until the next expiry, then the cleanup.
+        lsm::COMPACT_NOSPACE[c].store(false, Ordering::SeqCst);
+        let Some(armed) = armed_before(c, second, margin) else { return false };
+        assert_eq!(lsm::COMPACT_RUNS[c].load(Ordering::SeqCst), runs + 1, "the wake attempted something");
+        let i = wait_secs(c, "the cleanup at the second expiry", margin / 1000 + 20, |i| {
+            i.stats.cleanups_done > armed.stats.cleanups_done && !i.compacting
+        });
+        assert_eq!(i.stats.expiry_wakes, armed.stats.expiry_wakes + 1, "{i:?}");
+        the_cleanup_ended_the_full_state(c, &k, TIMER_MANY + TIMER_FEW, &armed, &i);
+        true
+    });
+}
+
+/// An attempt that a change event began after an expiry passed (the compactor was not parked on its timer) has
+/// looked at that expiry: refused for room, it is not tried again by time.
+#[test_case]
+fn expiry_an_attempt_by_a_change_event_has_looked_at_the_expiries_that_passed() {
+    let _s = Session::start();
+    hold_compactions();
+    let c = get_cpu_id();
+    let at = time::wall::wall_ms() + HOUR;
+    let (_, full) = full_with_timed(c, "exp-timer-event", &[(TIMER_MANY, at)], 1, true);
+    assert!(full.looked_at < at, "{full:?}");
+    advance_to(at);
+    lsm::COMPACT_NOSPACE[c].store(true, Ordering::SeqCst);
+    let runs = lsm::COMPACT_RUNS[c].load(Ordering::SeqCst);
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    kick_compactor(c, false);
+    let i = wait_for(c, "the attempt", |i| i.stats.compactions_refused > full.stats.compactions_refused);
+    assert!(i.looked_at >= at, "{i:?}");
+    settle(300);
+    let i = lsm_info(c);
+    assert_eq!(lsm::COMPACT_RUNS[c].load(Ordering::SeqCst), runs + 1, "the expiry was tried again by time: {i:?}");
+    assert_eq!(
+        (i.stats.compactions_refused, i.stats.expiry_wakes),
+        (full.stats.compactions_refused + 1, full.stats.expiry_wakes),
+        "{i:?}"
+    );
+    assert_eq!((i.next_expiry, i.timer), (None, None), "{i:?}");
+    assert!(i.disk_full && i.new_deletes.0 == TIMER_MANY as u64, "the attempt had a cleanup to try: {i:?}");
+    lsm::COMPACT_NOSPACE[c].store(false, Ordering::SeqCst);
+    lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// An expiry the clock can never show (`u64::MAX` ms) is the next one for the engine and gets no timer: nothing
+/// to arm, and the core is left alone.
+#[test_case]
+fn expiry_an_expiry_the_clock_never_reaches_arms_no_timer() {
+    let _s = Session::start();
+    hold_compactions();
+    let c = get_cpu_id();
+    let (_, full) = full_with_timed(c, "exp-timer-never", &[(TIMER_MANY, u64::MAX)], 1, true);
+    let (timers, arms) = (timers_on(c), lsm::COMPACT_ARMS[c].load(Ordering::SeqCst));
+    let i = parked_after_a_wake(c);
+    assert_eq!((i.next_expiry, i.timer), (Some(u64::MAX), None), "{i:?}");
+    assert_eq!(timers_on(c), timers, "a timer was armed for an expiry that never comes");
+    assert_eq!(lsm::COMPACT_ARMS[c].load(Ordering::SeqCst), arms, "a `Sleep` for an expiry that never comes");
+    assert_eq!(i.stats, full.stats, "{i:?}");
+    assert!(i.disk_full, "{i:?}");
+    lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// When there is no timer: on a core that is not full (nothing is refused; the next flush looks), while the
+/// compactor may not run (the tests' hold), and after a FLUSHALL (armed before it: no attempt, and no timer once the
+/// tables are gone). The control in between: full and able, the timer stands at the expiry.
+#[test_case]
+fn expiry_no_timer_on_a_core_that_is_not_full_or_held_or_emptied() {
+    let _s = Session::start();
+    hold_compactions();
+    let c = get_cpu_id();
+    let at = time::wall::wall_ms() + HOUR;
+    let k = bottom_table(c, TIMER_BOTTOM, "exp-timer-none");
+    let filler = keys_of(c, 3, "exp-timer-none-filler");
+    let timed: Vec<(&[u8], &[u8], u64)> = k[..TIMER_MANY].iter().map(|key| (key.as_slice(), &b"new"[..], at)).collect();
+    put_timed(&timed);
+    expect(&cmd(&[b"SET", &filler[0], b"plain"]), OK, "SET");
+    flush_to_tables(&[c]);
+    // Not full: the expiry is the engine's next one, and no timer is armed for it.
+    let i = parked_after_a_wake(c);
+    assert!(!i.disk_full, "{i:?}");
+    assert_eq!((i.next_expiry, i.timer), (Some(at), None), "a timer on a core that is not full: {i:?}");
+    // Full, the compactor held: polled by the change (the core became full), still no timer.
+    run_on(c, freeze_at_here, SMALL).expect("run_on");
+    let i = lsm_info(c);
+    lsm::FLOOR_PAGES[c].store(i.area_pages - i.used_pages + 1, Ordering::SeqCst);
+    let polls = lsm::COMPACT_POLLS[c].load(Ordering::SeqCst);
+    expect(&cmd(&[b"SET", &filler[1], b"plain"]), OK, "SET");
+    freeze(c);
+    let full = wait_for(c, "a full core", |i| i.frozen == 0 && !i.flushing && i.disk_full);
+    until(&mut [], &mut Shared::new(), "the compactor's poll", |_| {
+        lsm::COMPACT_POLLS[c].load(Ordering::SeqCst) > polls
+    });
+    let held = lsm_info(c);
+    assert_eq!((held.next_expiry, held.timer), (Some(at), None), "a timer while the compactor is held: {held:?}");
+    let (timers, arms) = (timers_on(c), lsm::COMPACT_ARMS[c].load(Ordering::SeqCst));
+    // Let go and woken: armed, one entry in the core's timer heap.
+    let armed = parked_after_a_wake(c);
+    assert_eq!((armed.next_expiry, armed.timer), (Some(at), Some(at)), "{armed:?}");
+    assert!(armed.disk_full && armed.stats.expiry_wakes == full.stats.expiry_wakes, "{armed:?}");
+    assert_eq!((timers_on(c), lsm::COMPACT_ARMS[c].load(Ordering::SeqCst)), (timers + 1, arms + 1), "{armed:?}");
+    // Woken again with nothing changed: the same `Sleep` stays (not made again, nothing added to the heap).
+    for _ in 0..3 {
+        let again = parked_after_a_wake(c);
+        assert_eq!(again.timer, Some(at), "{again:?}");
+        assert_eq!(
+            (timers_on(c), lsm::COMPACT_ARMS[c].load(Ordering::SeqCst)),
+            (timers + 1, arms + 1),
+            "a wake with the deadline unchanged made another `Sleep`: {again:?}"
+        );
+    }
+    // The clock is set (its deadline on the monotonic clock moves, the expiry does not): replaced, not added.
+    advance_to(time::wall::wall_ms() + 1_000);
+    let moved = parked_after_a_wake(c);
+    assert_eq!(moved.timer, Some(at), "{moved:?}");
+    assert_eq!(
+        (timers_on(c), lsm::COMPACT_ARMS[c].load(Ordering::SeqCst)),
+        (timers + 1, arms + 2),
+        "the timer was not replaced when its deadline moved: {moved:?}"
+    );
+    // Held again and woken: the timer goes, out of the heap too.
+    let polls = lsm::COMPACT_POLLS[c].load(Ordering::SeqCst);
+    wake_compactor(c);
+    until(&mut [], &mut Shared::new(), "the compactor's poll", |_| {
+        lsm::COMPACT_POLLS[c].load(Ordering::SeqCst) > polls
+    });
+    let held = lsm_info(c);
+    assert_eq!((held.next_expiry, held.timer), (Some(at), None), "a timer while the compactor is held: {held:?}");
+    assert_eq!(timers_on(c), timers, "a held compactor's timer stayed in the core's timer heap: {held:?}");
+    let armed = parked_after_a_wake(c);
+    assert_eq!((armed.timer, timers_on(c)), (Some(at), timers + 1), "{armed:?}");
+    // FLUSHALL (accepted while full): the removal's commit polls the compactor, which drops the timer.
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    let runs = lsm::COMPACT_RUNS[c].load(Ordering::SeqCst);
+    expect(&cmd(&[b"FLUSHALL"]), OK, "FLUSHALL");
+    let gone = wait_for(c, "the table removal", |i| i.tables == 0 && !i.drop_tables && i.frozen == 0 && !i.flushing);
+    settle(100);
+    let gone = wait_for(c, "the compactor to park", |i| !i.compacting && i.stats.removals == gone.stats.removals);
+    assert_eq!((gone.next_expiry, gone.timer), (None, None), "a timer after the tables went: {gone:?}");
+    assert_eq!(timers_on(c), timers, "the timer's entry stayed in the core's timer heap after the FLUSHALL: {gone:?}");
+    assert!(!gone.disk_full && gone.stats.removals == armed.stats.removals + 1, "{gone:?}");
+    let (s, b) = (&gone.stats, &armed.stats);
+    assert_eq!(
+        (s.expiry_wakes, s.cleanups, s.compactions, s.compactions_refused, s.compactions_stale),
+        (b.expiry_wakes, b.cleanups, b.compactions, b.compactions_refused, b.compactions_stale),
+        "an attempt around the FLUSHALL: {gone:?}"
+    );
+    info!("    {} looks of the compactor around the FLUSHALL", lsm::COMPACT_RUNS[c].load(Ordering::SeqCst) - runs);
+    lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// An expiry that passes while a compaction runs is looked at after it: the compaction (a pick, not forced, begun
+/// before the expiry) is abandoned for room and leaves the compactor waiting for a change; nothing changes, and the
+/// look at the expiry, which that run's begin had not seen, starts the cleanup.
+#[test_case]
+fn expiry_an_expiry_that_passes_during_a_compaction_is_looked_at_after_it() {
+    let _s = Session::start();
+    hold_compactions();
+    let c = get_cpu_id();
+    let at = time::wall::wall_ms() + HOUR;
+    // L0 at its trigger: the picker has a compaction without being forced.
+    let l0 = ::lsm::LevelConfig::for_area(lsm_info(c).area_pages).l0_trigger;
+    let (k, full) = full_with_timed(c, "exp-timer-during", &[(TIMER_MANY, at)], l0 - 1, false);
+    assert_eq!(full.l0, l0, "{full:?}");
+    // The pick begins and waits before its first step; its first read will find no room (taken once).
+    lsm::COMPACT_PAUSE[c].store(true, Ordering::SeqCst);
+    lsm::COMPACT_FAULT[c].store(lsm::FAULT_NOSPACE, Ordering::SeqCst);
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    kick_compactor(c, false);
+    until(&mut [], &mut Shared::new(), "a compaction to begin", |_| lsm::COMPACT_PAUSED[c].load(Ordering::SeqCst));
+    let begun = lsm_info(c);
+    assert!(begun.compacting && begun.stats.cleanups == full.stats.cleanups, "not a pick: {begun:?}");
+    assert!(begun.looked_at > 0 && begun.looked_at < at, "{begun:?}");
+    advance_to(at);
+    lsm::COMPACT_PAUSE[c].store(false, Ordering::SeqCst);
+    let i = wait_for(c, "the cleanup after the compaction", |i| {
+        i.stats.cleanups_done > begun.stats.cleanups_done && !i.compacting
+    });
+    let (s, b) = (&i.stats, &begun.stats);
+    assert_eq!(
+        (s.compactions_refused, s.compactions_stale, s.expiry_wakes),
+        (b.compactions_refused + 1, b.compactions_stale, b.expiry_wakes + 1),
+        "the pick was not abandoned for room, or the cleanup did not come from the look: {i:?}"
+    );
+    assert_eq!(lsm::COMPACT_FAULT[c].load(Ordering::SeqCst), lsm::FAULT_NONE, "the fault was not taken");
+    the_cleanup_ended_the_full_state(c, &k, TIMER_MANY, &begun, &i);
+    lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// On an AP, as a call (served at the start of a pass, right after the pass read the clock into the cached time):
+/// puts the clock at the start of the millisecond before `arg` (Unix ms, still ahead) and this core's cached time
+/// with it, then moves the clock, and only the clock, one more millisecond ahead, to `arg`; lets the compactor go
+/// and wakes it. The compactor runs among the tasks of this same pass, whose cached time is the one returned: a
+/// millisecond before the expiry `arg`, which the clock has reached.
+fn wake_compactor_in_a_pass_before_here(arg: usize) -> u64 {
+    let at = arg as u64 - 1;
+    let tick = time::wall::wall_ms();
+    assert!(tick < at, "the clock is already past {at}");
+    while time::wall::wall_ms() == tick {
+        core::hint::spin_loop();
+    }
+    time::wall::advance_for_test(at - time::wall::wall_ms());
+    let cached = reactor::refresh_now();
+    time::wall::advance_for_test(1);
+    assert!(time::wall::wall_ms() > cached, "the clock is not ahead of the cached time");
+    lsm::COMPACT_HOLD[get_cpu_id()].store(false, Ordering::SeqCst);
+    lsm::wake_compactor_here();
+    // More wakes of the parked compactor in this same pass, by a task that runs in turn with it.
+    let more = PASS_WAKES.load(Ordering::SeqCst);
+    if more > 0 {
+        PASS_WOKE.store(0, Ordering::SeqCst);
+        assert!(reactor::spawn(wake_compactor_often(more)).is_ok(), "no task slot");
+    }
+    cached
+}
+
+/// Wakes of the compactor that [`wake_compactor_in_a_pass_before_here`] adds within its pass; how many of them were
+/// made in a pass whose cached time was before `PASS_AT` (the expiry).
+static PASS_WAKES: AtomicU64 = AtomicU64::new(0);
+static PASS_WOKE: AtomicU64 = AtomicU64::new(0);
+static PASS_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Wakes this core's compactor `n` times, waking itself in between: polled again in the same pass each time (2 `n`
+/// polls with the compactor's, under the pass's task budget), in turn with the compactor.
+async fn wake_compactor_often(n: u64) {
+    let mut left = n;
+    core::future::poll_fn(|cx| {
+        if left == 0 {
+            return core::task::Poll::Ready(());
+        }
+        left -= 1;
+        lsm::wake_compactor_here();
+        PASS_WOKE.fetch_add(u64::from(reactor::now_ms() < PASS_AT.load(Ordering::SeqCst)), Ordering::SeqCst);
+        cx.waker().wake_by_ref();
+        core::task::Poll::Pending
+    })
+    .await;
+}
+
+/// The compactor is woken in a pass whose cached time is still a millisecond before the expiry while the clock has
+/// reached it: its timer is due by the clock, its look (by the cached time) is not. It waits for the next pass, whose
+/// cached time has the expiry, and looks then: one poll in the pass that woke it, not one per turn of that pass's
+/// task budget (a self-wake is polled again in the same pass, each time with a walk over the tables).
+#[test_case]
+fn expiry_a_timer_due_before_the_cached_time_waits_for_the_next_pass() {
+    a_timer_due_before_the_cached_time(0);
+}
+
+/// The same with more wakes of the compactor within that pass (a task that runs in turn with it wakes it each
+/// time it parked): each costs the compactor one poll, which finds the timer due and the cached time behind again
+/// and waits for the next pass again; still one look that goes, in the next pass, and one attempt. Fewer wakes than
+/// the pauses a core queues (`next_turn`, 16: with more of them queued a pause wakes itself until the next pass).
+#[test_case]
+fn expiry_a_timer_due_before_the_cached_time_is_polled_once_per_wake_in_that_pass() {
+    a_timer_due_before_the_cached_time(8);
+}
+
+fn a_timer_due_before_the_cached_time(more: u64) {
+    const TRIES: usize = 4;
+    let c = (get_cpu_id() + 1) % cpu_count();
+    assert_ne!(c, 0, "the boot CPU serves no calls: its compactor would not run in the call's pass");
+    for n in 0..TRIES {
+        let _s = Session::start();
+        hold_compactions();
+        let at = time::wall::wall_ms() + HOUR;
+        let (_, full) = full_with_timed(c, "exp-timer-pass", &[(TIMER_MANY, at)], 1, true);
+        // The attempt is refused at once: the polls counted are the compactor's looks for work, not a cleanup's.
+        lsm::COMPACT_NOSPACE[c].store(true, Ordering::SeqCst);
+        let (polls, runs) = (lsm::COMPACT_POLLS[c].load(Ordering::SeqCst), lsm::COMPACT_RUNS[c].load(Ordering::SeqCst));
+        PASS_AT.store(at, Ordering::SeqCst);
+        PASS_WAKES.store(more, Ordering::SeqCst);
+        let cached = run_on(c, wake_compactor_in_a_pass_before_here, at as usize).expect("run_on");
+        PASS_WAKES.store(0, Ordering::SeqCst);
+        wait_for(c, "the attempt", |i| i.stats.compactions_refused > full.stats.compactions_refused);
+        settle(100);
+        let polled = lsm::COMPACT_POLLS[c].load(Ordering::SeqCst) - polls;
+        let i = lsm_info(c);
+        assert_eq!(i.stats.expiry_wakes, full.stats.expiry_wakes + 1, "try {n}: the look did not start it: {i:?}");
+        assert_eq!(lsm::COMPACT_RUNS[c].load(Ordering::SeqCst), runs + 1, "try {n}: not one attempt");
+        // The pass that woke it, the next one (the look and the attempt), and the park after the refusal.
+        let woke = if more > 0 { PASS_WOKE.load(Ordering::SeqCst) } else { 0 };
+        assert!(
+            polled <= 4 + more,
+            "try {n}: {polled} polls of the compactor for one expiry (cached time {cached}, expiry {at}): it was \
+             polled again within the pass"
+        );
+        lsm::COMPACT_NOSPACE[c].store(false, Ordering::SeqCst);
+        lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+        wait_quiet(&mut [], &mut Shared::new());
+        if cached == at - 1 && woke == more {
+            info!(
+                "    try {}: {polled} polls of the compactor around a timer due a millisecond before its pass's time",
+                n + 1
+            );
+            assert!(
+                polled >= 3 + more,
+                "try {n}: {polled} polls: the pass that woke it ({more} more wakes) did not wait for the next one"
+            );
+            return;
+        }
+    }
+    panic!("no call put the cached time a millisecond before the expiry in {TRIES} tries");
+}
+
+/// A broken engine holds no timer: the compactor of a full core, armed for an expiry, drops its timer when the
+/// engine breaks (no flush or compaction runs any more, so nothing could use the look), and the expiry passes with
+/// no look and no attempt.
+#[test_case]
+fn expiry_a_broken_engine_on_a_full_core_holds_no_timer() {
+    let _s = Session::start();
+    hold_compactions();
+    let c = get_cpu_id();
+    let at = time::wall::wall_ms() + HOUR;
+    let (_, full) = full_with_timed(c, "exp-timer-broken", &[(TIMER_MANY, at)], 1, true);
+    let armed = parked_after_a_wake(c);
+    assert_eq!((armed.next_expiry, armed.timer), (Some(at), Some(at)), "{armed:?}");
+    let timers = timers_on(c);
+    // The engine breaks (as after a failed write), which polls the compactor; it may run, were there a reason.
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    let (polls, runs) = (lsm::COMPACT_POLLS[c].load(Ordering::SeqCst), lsm::COMPACT_RUNS[c].load(Ordering::SeqCst));
+    run_on(c, break_here, 0).expect("run_on");
+    until(&mut [], &mut Shared::new(), "the compactor's poll", |_| {
+        lsm::COMPACT_POLLS[c].load(Ordering::SeqCst) > polls
+    });
+    let broken = lsm_info(c);
+    assert!(broken.broken && broken.disk_full, "{broken:?}");
+    assert_eq!((broken.next_expiry, broken.timer), (Some(at), None), "a broken engine's timer: {broken:?}");
+    assert_eq!(timers_on(c), timers - 1, "the timer's entry stayed in the core's timer heap: {broken:?}");
+    // The expiry passes, the compactor is woken: no look that goes, no attempt, no timer.
+    advance_to(at);
+    wake_compactor(c);
+    settle(100);
+    let i = lsm_info(c);
+    assert!(lsm::COMPACT_POLLS[c].load(Ordering::SeqCst) > polls + 1, "the wake did not poll the compactor");
+    assert_eq!(lsm::COMPACT_RUNS[c].load(Ordering::SeqCst), runs, "an attempt on a broken engine: {i:?}");
+    assert_eq!((i.stats.expiry_wakes, i.stats.cleanups), (full.stats.expiry_wakes, full.stats.cleanups), "{i:?}");
+    assert_eq!((i.timer, timers_on(c)), (None, timers - 1), "{i:?}");
+    // A restart: the engine works again (for the tests after this one the session ends anyway).
+    lsm::COMPACT_HOLD[c].store(true, Ordering::SeqCst);
+    restart(&[c]);
+    assert!(!lsm_info(c).broken);
+    lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+}
+
+/// A core becomes full by the compactor's own run, with an expiry already passed: a forced compaction that finds no
+/// room while a flush waits makes the core full (it began while the core was not full, where a cleanup is only the
+/// fallback). The expiries that passed are news for the full core: the compactor looks once more (its last look is
+/// forgotten at the transition), attempts once, and is quiet after that.
+#[test_case]
+fn expiry_a_core_made_full_by_the_compactor_looks_once_at_the_expiries_that_passed() {
+    let _s = Session::start();
+    hold_compactions();
+    let c = get_cpu_id();
+    let at = time::wall::wall_ms() + HOUR;
+    let k = bottom_table(c, TIMER_BOTTOM, "exp-timer-fallback");
+    let filler = keys_of(c, 2, "exp-timer-fallback-filler");
+    let timed: Vec<(&[u8], &[u8], u64)> = k[..TIMER_MANY].iter().map(|key| (key.as_slice(), &b"new"[..], at)).collect();
+    put_timed(&timed);
+    expect(&cmd(&[b"SET", &filler[0], b"plain"]), OK, "SET");
+    flush_to_tables(&[c]);
+    // The compactor looked before the expiry (nothing to do), then the expiry passes.
+    let looked = the_compactor_looks(c);
+    assert!(!looked.disk_full && looked.looked_at > 0 && looked.looked_at < at, "{looked:?}");
+    advance_to(at);
+    // A store that waits for a flush which is refused (the tests' table limit): a forced compaction is asked for,
+    // finds no room (the hook), and with the flush waiting that makes the core full.
+    lsm::TABLE_LIMIT[c].store(1, Ordering::SeqCst);
+    lsm::COMPACT_NOSPACE[c].store(true, Ordering::SeqCst);
+    let runs = lsm::COMPACT_RUNS[c].load(Ordering::SeqCst);
+    expect(&cmd(&[b"SET", &filler[1], b"waits"]), OK, "SET");
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    freeze(c);
+    let full = wait_for(c, "a full core", |i| i.disk_full);
+    assert_eq!(full.stats.disk_fulls, looked.stats.disk_fulls + 1, "{full:?}");
+    settle(300);
+    let i = lsm_info(c);
+    let (s, b) = (&i.stats, &looked.stats);
+    assert!(i.disk_full && i.frozen == 1 && !i.compacting, "{i:?}");
+    assert!(i.new_deletes.0 == TIMER_MANY as u64, "the expired entries are a cleanup's worth: {i:?}");
+    // The run that made it full, and one more by the look at the expiry; then nothing.
+    assert_eq!(
+        (lsm::COMPACT_RUNS[c].load(Ordering::SeqCst) - runs, s.expiry_wakes, s.compactions_refused, s.cleanups),
+        (2, b.expiry_wakes + 1, b.compactions_refused + 2, b.cleanups),
+        "{i:?}"
+    );
+    assert!(i.looked_at >= at, "{i:?}");
+    assert_eq!((i.next_expiry, i.timer), (None, None), "{i:?}");
+    // The hooks off: the flush goes ahead, the core is not full any more.
+    lsm::COMPACT_NOSPACE[c].store(false, Ordering::SeqCst);
+    lsm::TABLE_LIMIT[c].store(0, Ordering::SeqCst);
+    run_on(c, kick_flusher_here, 0).expect("run_on");
+    wait_for(c, "the waiting store's flush", |i| i.frozen == 0 && !i.flushing && !i.compacting);
     wait_quiet(&mut [], &mut Shared::new());
 }

@@ -87,6 +87,17 @@ pub const fn unix_ms(base_ns: u64, mono_ns: u64) -> u64 {
     base_ns.saturating_add(mono_ns) / 1_000_000
 }
 
+/// The inverse of [`unix_ms`]: the first monotonic time (ns) at which the clock of base `base_ns` reads `unix_ms` or
+/// later; 0 when it did so from the start. `None`: it never does (`unix_ms` is past what [`unix_ms`] can return, the
+/// year 2554: its nanoseconds do not fit). For a timer that waits for a wall-clock time (an expiry).
+#[inline]
+pub const fn mono_of_unix_ms(base_ns: u64, unix_ms: u64) -> Option<u64> {
+    match unix_ms.checked_mul(1_000_000) {
+        Some(ns) => Some(ns.saturating_sub(base_ns)),
+        None => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,6 +317,93 @@ mod tests {
         assert_eq!(base_from_secs(5, 5 * SEC + 1), None, "a monotonic clock older than the epoch");
         assert_eq!(base_from_secs(u64::MAX / SEC, 0), Some(u64::MAX / SEC * SEC));
         assert_eq!(base_from_secs(u64::MAX / SEC + 1, 0), None, "the seconds do not fit in nanoseconds");
+    }
+
+    /// The inverse is exact on both sides of the millisecond: the clock reads the time at the instant returned and
+    /// an earlier one a nanosecond before.
+    #[test]
+    fn the_inverse_of_unix_ms_is_the_first_instant_of_the_millisecond() {
+        // `NOW` is 250 ms into its second: 1 ms later begins 1 000 000 ns on.
+        let ms = unix_ms(NOW, 0);
+        assert_eq!(mono_of_unix_ms(NOW, ms + 1), Some(1_000_000));
+        assert_eq!(mono_of_unix_ms(NOW, ms + 3_600_000), Some(3_600 * SEC));
+        // A base with a fraction of a millisecond: the next millisecond begins that much sooner.
+        assert_eq!(mono_of_unix_ms(NOW + 1, ms + 1), Some(999_999));
+        assert_eq!(mono_of_unix_ms(NOW + 999_999, ms + 1), Some(1));
+        for base in [0, 1, NOW, NOW + 1, NOW + 999_999, PLAUSIBLE_FROM_NS, PLAUSIBLE_UNTIL_NS - 1] {
+            for ahead in [1, 2, 999, 86_400_000, 300 * 365 * 86_400_000] {
+                let target = unix_ms(base, 0) + ahead;
+                let at = mono_of_unix_ms(base, target).unwrap();
+                assert_eq!(unix_ms(base, at), target, "base {base}, {ahead} ms ahead");
+                assert_eq!(unix_ms(base, at - 1), target - 1, "base {base}, {ahead} ms ahead: not the first instant");
+            }
+        }
+    }
+
+    /// A time the clock already showed at its start (or before it) is reached at once.
+    #[test]
+    fn the_inverse_of_a_past_time_is_the_start() {
+        let ms = unix_ms(NOW, 0);
+        for past in [0, 1, ms - 86_400_000, ms - 1, ms] {
+            assert_eq!(mono_of_unix_ms(NOW, past), Some(0), "{past}");
+        }
+        // A base inside a millisecond: that millisecond is showing at the start.
+        assert_eq!(mono_of_unix_ms(NOW + 999_999, ms), Some(0));
+        assert_eq!(mono_of_unix_ms(0, 0), Some(0));
+    }
+
+    /// A time whose nanoseconds do not fit is never reached (the clock saturates below it); the last one that fits
+    /// is, exactly.
+    #[test]
+    fn the_inverse_of_a_time_the_clock_never_shows_is_none() {
+        let last = u64::MAX / 1_000_000;
+        assert_eq!(unix_ms(NOW, u64::MAX), last, "the clock's last value");
+        let at = mono_of_unix_ms(NOW, last).unwrap();
+        assert_eq!(at, last * 1_000_000 - NOW);
+        assert_eq!((unix_ms(NOW, at), unix_ms(NOW, at - 1)), (last, last - 1));
+        for never in [last + 1, last + 2, u64::MAX / 1000, u64::MAX - 1, u64::MAX] {
+            assert_eq!(mono_of_unix_ms(NOW, never), None, "{never}");
+            assert_eq!(mono_of_unix_ms(0, never), None, "{never}");
+            assert_eq!(mono_of_unix_ms(u64::MAX, never), None, "{never}");
+        }
+        // A base at the very end shows its last millisecond from the start.
+        assert_eq!(mono_of_unix_ms(u64::MAX, last), Some(0));
+    }
+
+    /// The inverse against `unix_ms` over random values of every size: `Some(m)` is the first instant at which the
+    /// clock reads the time or later, `None` means no instant does.
+    #[test]
+    fn the_inverse_matches_unix_ms() {
+        let mut state = 0x5EED_0825u64;
+        let mut next = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let v = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            if v % 8 == 0 { u64::MAX - (v >> 44) } else { v >> (v % 61) }
+        };
+        let (mut none, mut past, mut ahead) = (0, 0, 0);
+        for i in 0..200_000 {
+            let base = next();
+            // Half of the targets near the clock's own range for this base, so that many lie just ahead of it.
+            let target = if i % 2 == 0 { next() } else { unix_ms(base, next() >> 8) };
+            match mono_of_unix_ms(base, target) {
+                None => {
+                    assert!(unix_ms(base, u64::MAX) < target, "base {base}: {target} is reached");
+                    none += 1;
+                }
+                Some(0) => {
+                    assert!(unix_ms(base, 0) >= target, "base {base}: {target} is not showing at the start");
+                    past += 1;
+                }
+                Some(m) => {
+                    assert!(unix_ms(base, m) >= target, "base {base}: {target} not reached at {m}");
+                    assert!(unix_ms(base, m - 1) < target, "base {base}: {target} reached before {m}");
+                    ahead += 1;
+                }
+            }
+        }
+        assert!(none > 1000 && past > 1000 && ahead > 1000, "{none} never, {past} past, {ahead} ahead");
     }
 
     #[test]

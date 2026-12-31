@@ -726,6 +726,21 @@ impl Engine {
         (new, v.level(bottom).iter().map(|t| t.meta.entries).sum())
     }
 
+    /// The next time after `after` at which [`cleanup_new`](Self::cleanup_new) changes by time alone: the smallest
+    /// last expiry later than `after` among the tables it counts (above the deepest level holding tables, not
+    /// flagged) that hold entries with one. While the tables stay as they are, `cleanup_new(t)` is the same for
+    /// every `t` in `after..next` and differs at `next`; `None`: it never changes by time again. For the timer of a
+    /// full core's compactor (a cleanup may become worth it with no change event). The same walk over the tables.
+    pub fn cleanup_next_expiry(&self, after: u64) -> Option<u64> {
+        let v = &self.version;
+        let bottom = v.bottom()?;
+        v.tables[..v.starts[bottom]]
+            .iter()
+            .filter(|t| !t.cleaned.get() && t.meta.expiring > 0 && t.meta.max_expiry > after)
+            .map(|t| t.meta.max_expiry)
+            .min()
+    }
+
     /// Whether a cleanup is worth it (module docs, "Cleanup"): the tables above the deepest level holding tables hold
     /// new deletes ([`cleanup_new`](Self::cleanup_new) at `now`: those no shadow-mode cleanup ran against yet), for
     /// at least one in [`CLEANUP_DELETES`] of its entries (what a cleanup frees comes from deletes: while full only

@@ -130,6 +130,19 @@ pub(crate) fn wall_ms_at(now: Instant) -> u64 {
     ms
 }
 
+/// The inverse of [`wall_ms_at`]: the first instant of the monotonic clock at which the wall clock reads `ms` (Unix
+/// milliseconds) or later; the clock's start when it already does. `None`: it never will (`ms` is past the year
+/// 2554). For a timer that waits for a wall-clock time (`reactor::sleep_until`); once it has passed, a cached time
+/// refreshed from a reading at or after it (`reactor::now_ms`) is `ms` or later.
+#[inline]
+pub(crate) fn instant_of_ms(ms: u64) -> Option<Instant> {
+    // The tests' advance is added to what the clock reads, so the base's clock has to reach that much less (an
+    // advance made later moves the instant: whoever holds one asks again).
+    #[cfg(test)]
+    let ms = ms.saturating_sub(TEST_ADVANCE_MS.load(Ordering::Relaxed));
+    rule::mono_of_unix_ms(BASE.ns.load(Ordering::Relaxed), ms).map(Instant::from_nanos)
+}
+
 /// Test hook: milliseconds the tests moved the wall clock ahead ([`advance_for_test`]), added by [`wall_ms_at`], so
 /// the clock and every core's cached time (`reactor::now_ms`, refreshed from it) move together and the cached time
 /// is still never ahead of the clock. Only raised. Not in a non-test build.
@@ -423,6 +436,37 @@ mod tests {
         assert_eq!(wall_ms_at(t), (base + t.as_nanos()) / 1_000_000 + ahead);
         assert_eq!(wall_ms_at(Instant::ZERO), base / 1_000_000 + ahead);
         assert!(wall_ms_at(t + Duration::from_secs(3600)) - wall_ms_at(t) == 3_600_000);
+    }
+
+    /// `instant_of_ms` is the inverse of `wall_ms_at`, with the tests' clock advance in it: the wall clock reads the
+    /// time at the instant returned and a millisecond less one nanosecond before; a time already showing gives an
+    /// instant not after now; one the clock never reaches gives `None`; and an advance made afterwards brings the
+    /// instant that much closer.
+    #[test_case]
+    fn wall_instant_of_ms_is_the_first_instant_at_which_the_clock_reads_the_time() {
+        // Not vacuous when no test before this one moved the clock.
+        advance_for_test(5_000);
+        let t = now();
+        let ms = wall_ms_at(t);
+        for ahead in [1, 2, 999, 60_000, 3_600_000] {
+            let at = instant_of_ms(ms + ahead).expect("a time an hour ahead is reached");
+            assert!(at > t, "{ahead} ms ahead is at {at:?}, not after {t:?}");
+            assert!(at.as_nanos() - t.as_nanos() <= ahead * 1_000_000, "{ahead} ms ahead is further than that");
+            assert_eq!(wall_ms_at(at), ms + ahead, "{ahead} ms ahead");
+            assert_eq!(wall_ms_at(Instant::from_nanos(at.as_nanos() - 1)), ms + ahead - 1, "not the first instant");
+        }
+        for past in [ms, ms - 1, ms - 4_000] {
+            let at = instant_of_ms(past).expect("a time already showing");
+            assert!(at <= t && wall_ms_at(at) >= past, "{past}: {at:?}");
+        }
+        assert_eq!(instant_of_ms(0), Some(Instant::from_nanos(0)));
+        assert_eq!(instant_of_ms(u64::MAX), None);
+        assert_eq!(instant_of_ms(u64::MAX / 1_000_000 + 1 + TEST_ADVANCE_MS.load(Ordering::Relaxed)), None);
+        let before = instant_of_ms(ms + 10_000).expect("ten seconds ahead");
+        advance_for_test(2_000);
+        let after = instant_of_ms(ms + 10_000).expect("ten seconds ahead");
+        assert_eq!(before.as_nanos() - after.as_nanos(), 2_000_000_000, "the advance did not move the instant");
+        assert_eq!(wall_ms_at(after), ms + 10_000);
     }
 
     /// The base is on its own cache line, and the buffer the hypervisor writes cannot cross a page.
