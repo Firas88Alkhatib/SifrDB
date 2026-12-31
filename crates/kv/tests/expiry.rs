@@ -542,7 +542,7 @@ fn a_flush_drops_an_expired_value_only_without_newer_entries() {
             assert_eq!((plan.entries, plan.expiring, plan.value_bytes), (4, 2, 3));
             let entries: Vec<FlushEntry<'_>> = order.entries().unwrap().collect();
             let written = |now| -> BTreeMap<&[u8], Lookup<'_>> {
-                entries.iter().map(|e| (e.key, mem.to_table(e, now))).collect()
+                entries.iter().map(|e| (e.key, mem.to_table(&frozen, e, now))).collect()
             };
             let v = |expiry| Lookup::Value { data: b"v", expiry };
             for (now, dropped) in [(E - 1, false), (E, newer.is_none())] {
@@ -562,6 +562,83 @@ fn a_flush_drops_an_expired_value_only_without_newer_entries() {
             assert_eq!(mem.has_entry(h(b"k"), b"k"), newer.is_some());
         }
     }
+}
+
+/// A frozen store's sorted entries, as its flush adds them.
+fn flush_entries(store: &Store) -> Vec<FlushEntry<'_>> {
+    let mut order = store.flush_order().unwrap();
+    while !order.step(1).unwrap() {}
+    assert!(std::ptr::eq(order.store(), store));
+    order.entries().unwrap().collect()
+}
+
+/// `to_table` judges the oldest frozen store only, by identity: an entry of any other store is written as it is,
+/// whatever the stores that are there now hold. A flush that goes on after a FLUSHALL dropped its store, or after its
+/// store was `flushed`, would otherwise be judged against stores that are not the ones newer than it, and drop a value
+/// that a record still in the log builds on.
+#[test]
+fn to_table_judges_only_the_oldest_frozen_store() {
+    let v = Lookup::Value { data: b"v", expiry: E };
+    let key_of = |entries: &[FlushEntry<'_>]| -> FlushEntry<'static> {
+        let e = entries.iter().find(|e| e.key == b"k").unwrap();
+        assert_eq!(e.value, v);
+        FlushEntry { hash: e.hash, key: b"k", value: v }
+    };
+    let timed = || {
+        let mut mem = Memtables::new(1 << 20);
+        mem.set_tables(true);
+        run(&mut mem, None, Op::Set, b"k", b"v", E, 0, &NoTables);
+        run(&mut mem, None, Op::Set, b"other", b"o", E, 0, &NoTables);
+        let a = mem.freeze().unwrap();
+        (mem, a)
+    };
+
+    // The oldest frozen store, nothing newer: dropped at the expiry, not before.
+    let (mem, a) = timed();
+    let e = key_of(&flush_entries(&a));
+    assert_eq!(mem.to_table(&a, &e, E - 1), v);
+    assert_eq!(mem.to_table(&a, &e, E), Lookup::Deleted);
+    // The same entry said to be of another store (the active one, a store of other memtables): as it is.
+    assert_eq!(mem.to_table(mem.active(), &e, E), v);
+    let (other, b) = timed();
+    assert_eq!(mem.to_table(&b, &e, E), v);
+    assert_eq!(other.to_table(&a, &e, E), v);
+    assert_eq!(other.to_table(&b, &e, E), Lookup::Deleted);
+
+    // After a FLUSHALL: the store is gone from the memtables (its flush holds it), and no store that is there now
+    // has the key. Not judged, also once new stores were frozen: none of them is the one being flushed.
+    let (mut mem, a) = timed();
+    mem.flush_all();
+    assert!(mem.frozen().is_empty() && !mem.has_entry(h(b"k"), b"k"));
+    assert_eq!(mem.to_table(&a, &e, E), v, "judged after a FLUSHALL dropped its store");
+    run(&mut mem, None, Op::Set, b"new", b"n", 0, E, &NoTables);
+    let fresh = mem.freeze().unwrap();
+    assert_eq!(mem.to_table(&a, &e, LATER), v, "judged against the stores frozen after a FLUSHALL");
+    // The new oldest store is judged as usual.
+    let n = FlushEntry { hash: h(b"new"), key: b"new", value: Lookup::Value { data: b"n", expiry: E } };
+    assert_eq!(mem.to_table(&fresh, &n, E), Lookup::Deleted);
+
+    // After `flushed`: the store that held the newer entry (a PERSIST) is now the oldest one, where the rule would
+    // not look for it. The older store's flush is over; an entry of it asked about now is written as it is.
+    let (mut mem, a) = timed();
+    assert_eq!(run(&mut mem, None, Op::Expire, b"k", b"", 0, 0, &NoTables), R::Int(1));
+    let b = mem.freeze().unwrap();
+    assert_eq!(mem.to_table(&a, &e, E), v, "a newer frozen store has the key");
+    let o = FlushEntry { hash: h(b"other"), key: b"other", value: Lookup::Value { data: b"o", expiry: E } };
+    assert_eq!(mem.to_table(&a, &o, E), Lookup::Deleted, "no newer entry: dropped while it is the oldest");
+    mem.flushed();
+    assert!(std::ptr::eq(&**mem.to_flush().unwrap(), &*b) && mem.has_entry(h(b"k"), b"k"));
+    assert_eq!(mem.to_table(&a, &e, E), v, "judged after its store was flushed: the newer entry was not seen");
+    assert_eq!(mem.to_table(&a, &o, E), o.value, "judged after its store was flushed");
+    // A newer frozen store while an older one is still there: not judged either (its turn comes).
+    let (mut mem, a) = timed();
+    run(&mut mem, None, Op::Set, b"late", b"l", E, 0, &NoTables);
+    let b = mem.freeze().unwrap();
+    let l = FlushEntry { hash: h(b"late"), key: b"late", value: Lookup::Value { data: b"l", expiry: E } };
+    assert_eq!(mem.to_table(&b, &l, E), Lookup::Value { data: b"l", expiry: E }, "not the oldest frozen store");
+    mem.flushed();
+    assert_eq!(mem.to_table(&b, &l, E), Lookup::Deleted);
+    drop(a);
 }
 
 /// The charge of an EXPIRE that copies a value up, and that the copy is the size SET would make.

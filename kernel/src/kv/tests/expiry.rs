@@ -9,11 +9,17 @@
 //! reads, the bits of multi-key jobs, scans) and is judged when the command runs. Those tests put the values into
 //! tables through the store and a flush, and move the wall clock past an expiry with the test hook
 //! (`time::wall::advance_for_test`) instead of waiting for it, so no flush has to win a race against a real TTL.
+//!
+//! The third part (roadmap 8.2b-iii, "Drops") is about flushes and compactions: they turn an expired value into a
+//! tombstone under ADR 0013's rule (expired by the owner's cached time, no memtable entry for the key, no FLUSHALL
+//! waiting for its table removal), and keep it otherwise. What a wrong drop loses shows after a "reboot" of the
+//! owner: a record still in the log that builds on the value (a PERSIST, an APPEND) is replayed without its base.
+//! No command changes an expiry before roadmap 8.3, so the PERSISTs go through the store as the timed SETs do.
 
 use alloc::{boxed::Box, format, vec, vec::Vec};
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use kvstore::{
@@ -26,11 +32,14 @@ use super::{
     MemPipe, YieldNow, bulk, cmd, ends_with_n_replies,
     holds::{IO, NIL, OK, del, fail_log, int, jobs_on, one_reply, until, wait_quiet},
     keys_of,
-    lsm::{SMALL, flush_all, freeze_at_all, hold_compactions, kick_flusher_here, lsm_info, set_cache_on, value},
+    lsm::{
+        SMALL, flush_all, freeze_at_all, freeze_now_here, hold_compactions, kick_compactor, kick_flusher_here,
+        lsm_info, set_cache_on, value, wait_for,
+    },
     mget::{Cap, GATHER_OOM, Line, array, expect, mget, no_charge, passes},
     mset::msetnx,
     serve, setup,
-    wal::{Client, Session, drive, info, jobs_stats, recover},
+    wal::{Client, Session, drive, info, jobs_stats, kick_here, recover},
 };
 use crate::{
     cpu::{cpu_count, get_cpu_id},
@@ -1751,4 +1760,1289 @@ fn expiry_a_parked_job_whose_notes_ran_out_ends_with_its_logs_error() {
     assert_eq!(lsm_info(c).stats.blocks_read, read, "the DEL read again instead of ending with the error");
     assert_eq!(jobs_on(c).parked, 0, "a job is still parked");
     wait_quiet(&mut cl, &mut sh);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Drops (roadmap 8.2b-iii): what flushes and compactions do with expired values
+
+/// A PERSIST for [`persist_here`]: `table` is what the tables hold for the key (its value and expiry) when no
+/// memtable has it, and `len` the value's length (it is copied up into the active store).
+struct Persist<'a> {
+    key: &'a [u8],
+    table: Option<(&'a [u8], u64)>,
+    len: usize,
+}
+
+/// On the key's owner, with the log on: PERSIST of a live key, as `kv::run` does a write once the table read (if
+/// one was needed) is in: the value goes into the active store without an expiry, the log gets the relative `Expire`
+/// record alone.
+fn persist_here(arg: usize) -> u64 {
+    use kvstore::redo::{EXPIRY_BYTES, KEY_RECORD_OVERHEAD};
+    // SAFETY: `arg` is the caller's `Persist`, alive until the call returns.
+    let p = unsafe { &*(arg as *const Persist<'_>) };
+    let now = reactor::now_ms();
+    let hash = hasher().hash(p.key);
+    let bound = KEY_RECORD_OVERHEAD + EXPIRY_BYTES + p.key.len();
+    let grow = kvstore::entry_cost(p.key.len(), p.len + kvstore::value::HEADER);
+    assert!(matches!(lsm::admit(grow, bound, lsm::WriteKind::Adds), Ok(())), "kv: no room for the PERSIST");
+    assert!(matches!(wal::reserve(bound), Ok(())), "kv: no room in the log for the PERSIST");
+    let state = p.table.map(|(data, expiry)| TableState::Value { data, expiry });
+    let known: &dyn Known = match &state {
+        Some(s) => s,
+        None => &exec::NoTables,
+    };
+    let done = with_store(|m| {
+        wal::with_log(|log, scratch| {
+            let args = exec::Args::Key { hash, key: p.key, value: &[], n: 0, expiry: 0 };
+            matches!(
+                exec::execute(m, Some(log), Op::Expire, args, known, now, scratch),
+                exec::Exec::Done(exec::Outcome::Int(1))
+            )
+        })
+    })
+    .flatten();
+    assert_eq!(done, Some(true), "kv: the PERSIST found no live key");
+    1
+}
+
+/// PERSIST of `key`, whose value of `len` bytes is in a memtable (`table`: `None`) or only in the tables (what they
+/// hold). Not durable until a command through a connection to the owner follows it.
+fn persist(key: &[u8], table: Option<(&[u8], u64)>, len: usize) {
+    let p = Persist { key, table, len };
+    assert_eq!(on_owner(owner_of(key), persist_here, &p as *const Persist<'_> as usize), 1);
+}
+
+/// Freezes core `c`'s active store (it has entries).
+fn freeze(c: usize) {
+    assert_eq!(run_on(c, freeze_now_here, 0).expect("run_on"), 1, "core {c} had nothing to freeze");
+}
+
+/// One forced compaction on core `c`, to its commit (the tests hold compactions otherwise): the state after it.
+fn force_compaction(c: usize) -> lsm::LsmInfo {
+    let before = lsm_info(c).stats;
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    kick_compactor(c, true);
+    let i = wait_for(c, "the forced compaction", |i| i.stats.compactions > before.compactions && !i.compacting);
+    lsm::COMPACT_HOLD[c].store(true, Ordering::SeqCst);
+    assert_eq!(i.stats.compactions, before.compactions + 1, "core {c}: {i:?}");
+    assert_eq!(i.stats.compactions_stale, before.compactions_stale, "core {c}: a compaction was abandoned: {i:?}");
+    assert!(!i.broken && !i.disk_full, "core {c}: {i:?}");
+    i
+}
+
+/// Begins a forced compaction on core `c` and leaves it paused right after its begin, before its first step.
+fn pause_in_a_compaction(c: usize) {
+    lsm::COMPACT_PAUSE[c].store(true, Ordering::SeqCst);
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    kick_compactor(c, true);
+    until(&mut [], &mut Shared::new(), "a compaction to begin", |_| lsm::COMPACT_PAUSED[c].load(Ordering::SeqCst));
+    // None begins after this one.
+    lsm::COMPACT_HOLD[c].store(true, Ordering::SeqCst);
+}
+
+/// "Reboots" every core in `owners`: the log replayed over the tables.
+fn restart(owners: &[usize]) {
+    for &o in owners {
+        recover(o);
+    }
+}
+
+/// The four counters of the drops: `(flush_expired, compact_expired, expiry_kept, expiry_held)`.
+fn drops(s: &lsm::LsmStats) -> (u64, u64, u64, u64) {
+    (s.flush_expired, s.compact_expired, s.expiry_kept, s.expiry_held)
+}
+
+/// `drops` of `after` less those of `before`.
+fn drops_since(before: &lsm::LsmStats, after: &lsm::LsmStats) -> (u64, u64, u64, u64) {
+    let (a, b) = (drops(after), drops(before));
+    (a.0 - b.0, a.1 - b.1, a.2 - b.2, a.3 - b.3)
+}
+
+/// A flush writes a value that has expired, with no newer entry for its key, as a tombstone: counted, a tombstone in
+/// the table (not the value, and not nothing: the older copy in an older table stays hidden, also after a restart,
+/// when only the tables answer). A value whose expiry is still ahead goes in as it is, with its expiry.
+#[test_case]
+fn expiry_a_flush_writes_an_expired_value_as_a_tombstone() {
+    let _s = Session::start();
+    hold_compactions();
+    let me = get_cpu_id();
+    let owners = [me, (me + 1) % cpu_count()];
+    let base = time::wall::wall_ms();
+    let (at, later) = (base + HOUR, base + 2 * HOUR);
+    let k = owners.map(|o| keys_of(o, 3, "exp-flush"));
+    let live = owners.map(|o| keys_of(o, 1, "exp-flush-live").remove(0));
+    let plain = owners.map(|o| keys_of(o, 1, "exp-flush-plain").remove(0));
+    // The older copies, without an expiry, in a table of their own.
+    let mut s = Script::default();
+    for key in k.iter().flatten() {
+        s.add(&[b"SET", key, b"old"], OK);
+    }
+    s.run("SET");
+    flush_to_tables(&owners);
+    for n in 0..2 {
+        put_timed(&[(&k[n][0], b"new", at), (&k[n][1], b"new", at), (&k[n][2], b"new", at), (&live[n], b"l", later)]);
+        expect(&cmd(&[b"SET", &plain[n], b"plain"]), OK, "SET");
+    }
+    let before = owners.map(lsm_info);
+    advance_to(at);
+    flush_to_tables(&owners);
+    for (n, (&o, b)) in owners.iter().zip(&before).enumerate() {
+        let i = lsm_info(o);
+        assert_eq!(i.stats.flushes, b.stats.flushes + 1, "core {o}: {i:?}");
+        assert_eq!(drops_since(&b.stats, &i.stats), (3, 0, 0, 0), "core {o}: {i:?}");
+        // The older table's three values, and in the new one three tombstones and the two other values.
+        assert_eq!((i.tables, i.entries, i.tombstones), (2, 8, 3), "core {o}: {i:?}");
+        // The bytes counted are those written: three keys alone (tombstones), two keys with their values.
+        let keys: usize = k[n].iter().map(Vec::len).sum();
+        let two = ::lsm::Lookup::Value { data: b"l", expiry: later }.stored_len()
+            + ::lsm::Lookup::Value { data: b"plain", expiry: 0 }.stored_len();
+        let written = (keys + live[n].len() + plain[n].len() + two) as u64;
+        assert_eq!(i.stats.flushed_bytes - b.stats.flushed_bytes, written, "core {o}: bytes of what was written");
+    }
+    let check = |what: &str| {
+        let mut s = Script::default();
+        for n in 0..2 {
+            for key in &k[n] {
+                s.add(&[b"GET", key], NIL);
+            }
+            s.add(&[b"GET", &live[n]], &bulk(b"l")).add(&[b"GET", &plain[n]], &bulk(b"plain"));
+        }
+        s.run(what);
+    };
+    check("after the flush");
+    restart(&owners);
+    for &o in &owners {
+        let i = lsm_info(o);
+        assert_eq!((i.tables, i.entries, i.tombstones, i.frozen), (2, 8, 3, 0), "core {o}, restarted: {i:?}");
+        assert_eq!(run_on(o, in_memory_here, 0), Ok(0), "core {o}: the restart replayed something");
+    }
+    check("after the restart, from the tables alone");
+    // The value that was not yet expired went into the table with its expiry.
+    advance_to(later);
+    expect(&[cmd(&[b"GET", &live[0]]), cmd(&[b"GET", &live[1]])].concat(), &NIL.repeat(2), "after the later expiry");
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// A flush keeps an expired value as it is while a newer memtable has an entry for its key, whatever that entry is:
+/// a PERSIST's or an APPEND's (their log records are relative to the value being flushed), in the active store or
+/// in a newer frozen one, a tombstone, or a value that has itself expired. After the flush the owner "reboots" with
+/// those records still in its log: replayed over the table, the persisted keys are alive with their values and the
+/// appended one is gone with its expiry (replayed over a tombstone, the PERSISTs find no key and the APPEND makes a
+/// new value that never expires). A key without a newer entry is dropped by the same flush.
+#[test_case]
+fn expiry_a_flush_keeps_an_expired_value_that_a_newer_memtable_entry_builds_on() {
+    let _s = Session::start();
+    hold_compactions();
+    let me = get_cpu_id();
+    let owners = [me, (me + 1) % cpu_count()];
+    for &o in &owners {
+        let what = &format!("core {o}");
+        let at = time::wall::wall_ms() + HOUR;
+        let k = |group: &str| keys_of(o, 1, &format!("exp-keep-{group}")).remove(0);
+        // PERSIST in the active store and in a newer frozen one, APPEND, DEL, nothing newer.
+        let (kp, kf, ka, kd, kx) = (k("persist"), k("frozen"), k("append"), k("del"), k("none"));
+        lsm::FLUSH_HOLD[o].store(true, Ordering::SeqCst);
+        let timed: Vec<(&[u8], &[u8], u64)> =
+            [&kp, &kf, &ka, &kd, &kx].iter().map(|key| (key.as_slice(), &b"val"[..], at)).collect();
+        put_timed(&timed);
+        expect(&cmd(&[b"SET", &k("plain"), b"plain"]), OK, "SET");
+        // The store to flush, then a second frozen store that holds one PERSIST, then the active one's entries.
+        freeze(o);
+        persist(&kf, None, 3);
+        expect(&cmd(&[b"SET", &k("sync"), b"s"]), OK, "SET");
+        freeze(o);
+        persist(&kp, None, 3);
+        let mut s = Script::default();
+        s.add(&[b"APPEND", &ka, b"+x"], &int(5)).add(&[b"DEL", &kd], &int(1));
+        s.run(what);
+        let before = lsm_info(o);
+        assert_eq!((before.frozen, before.tables), (2, 0), "{what}: {before:?}");
+        advance_to(at);
+        // The first store's flush alone: held before its commit while the hold on the next flush is set again.
+        lsm::COMMIT_HOLD[o].store(true, Ordering::SeqCst);
+        lsm::FLUSH_HOLD[o].store(false, Ordering::SeqCst);
+        run_on(o, kick_flusher_here, 0).expect("run_on");
+        until(&mut [], &mut Shared::new(), "the flush to reach its commit", |_| {
+            lsm::COMMIT_WAITING[o].load(Ordering::SeqCst)
+        });
+        lsm::FLUSH_HOLD[o].store(true, Ordering::SeqCst);
+        lsm::COMMIT_HOLD[o].store(false, Ordering::SeqCst);
+        let i = wait_for(o, "the first store's flush", |i| i.stats.flushes > before.stats.flushes && !i.flushing);
+        // It completed, and kept four of the five expired values.
+        assert_eq!((i.stats.flushes, i.frozen, i.tables), (before.stats.flushes + 1, 1, 1), "{what}: {i:?}");
+        assert_eq!(i.stats.flushes_dropped, before.stats.flushes_dropped, "{what}: {i:?}");
+        assert_eq!(i.stats.flush_restarts, before.stats.flush_restarts, "{what}: the counts below are per pass");
+        assert_eq!(drops_since(&before.stats, &i.stats), (1, 0, 4, 0), "{what}: {i:?}");
+        assert_eq!((i.entries, i.tombstones), (6, 1), "{what}: {i:?}");
+        let mut check = Script::default();
+        check.add(&[b"GET", &kp], &bulk(b"val")).add(&[b"GET", &kf], &bulk(b"val"));
+        check.add(&[b"GET", &ka], NIL).add(&[b"GET", &kd], NIL).add(&[b"GET", &kx], NIL);
+        check.add(&[b"GET", &k("plain")], &bulk(b"plain"));
+        check.run(&format!("{what}, after the flush"));
+        // The records after the flush's checkpoint are replayed over its table.
+        let replayed = recover(o);
+        assert!(replayed >= 5, "{what}: {replayed} records replayed, five came after the flushed store");
+        let i = lsm_info(o);
+        assert_eq!((i.tables, i.entries, i.tombstones), (1, 6, 1), "{what}, restarted: {i:?}");
+        check.run(&format!("{what}, after the restart"));
+        lsm::FLUSH_HOLD[o].store(false, Ordering::SeqCst);
+    }
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// A flush judges each expired entry once, though its add is tried again after the pages the entry before it staged
+/// are written: every value here is larger than a page, so every add but the first meets staged pages. Exactly the
+/// values with a newer entry are counted as kept and exactly the others as dropped, and the bytes counted are those
+/// written.
+#[test_case]
+fn expiry_a_flush_judges_each_entry_once_across_its_retries() {
+    let _s = Session::start();
+    hold_compactions();
+    let me = get_cpu_id();
+    let big = vec![b'b'; 5000];
+    for o in [me, (me + 1) % cpu_count()] {
+        let what = &format!("core {o}");
+        let at = time::wall::wall_ms() + HOUR;
+        let mut k = keys_of(o, 30, "exp-once");
+        // In the order the flush adds them: plain, expired and kept, expired and dropped, in turns.
+        k.sort();
+        lsm::FLUSH_HOLD[o].store(true, Ordering::SeqCst);
+        let mut plain = Script::default();
+        let mut dels = Script::default();
+        let mut written = 0;
+        for (i, key) in k.iter().enumerate() {
+            let stored = |expiry| ::lsm::Lookup::Value { data: &big, expiry }.stored_len();
+            match i % 3 {
+                0 => {
+                    plain.add(&[b"SET", key, &big], OK);
+                    written += key.len() + stored(0);
+                }
+                1 => {
+                    put_timed(&[(key, &big, at)]);
+                    dels.add(&[b"DEL", key], &int(1));
+                    written += key.len() + stored(at);
+                }
+                _ => {
+                    put_timed(&[(key, &big, at)]);
+                    written += key.len();
+                }
+            }
+        }
+        plain.run(what);
+        freeze(o);
+        // Tombstones in the active store for every second timed key.
+        dels.run(what);
+        let before = lsm_info(o);
+        let retries = lsm::FLUSH_PENDING[o].load(Ordering::SeqCst);
+        advance_to(at);
+        lsm::FLUSH_HOLD[o].store(false, Ordering::SeqCst);
+        run_on(o, kick_flusher_here, 0).expect("run_on");
+        let i = wait_for(o, "the flush", |i| i.stats.flushes > before.stats.flushes && i.frozen == 0);
+        assert_eq!(i.stats.flushes, before.stats.flushes + 1, "{what}: {i:?}");
+        assert_eq!(i.stats.flush_restarts, before.stats.flush_restarts, "{what}: the counts below are per pass");
+        assert_eq!(drops_since(&before.stats, &i.stats), (10, 0, 10, 0), "{what}: {i:?}");
+        assert_eq!((i.tables, i.entries, i.tombstones), (1, 30, 10), "{what}: {i:?}");
+        assert_eq!(i.stats.flushed_bytes - before.stats.flushed_bytes, written as u64, "{what}: bytes written");
+        // 20 values of more than a page each.
+        assert!(i.stats.table_pages - before.stats.table_pages >= 40, "{what}: {i:?}");
+        // Each of them staged pages that the add of the entry after it met: every expired value's add (the kept ones
+        // follow a plain value, the dropped ones a kept one) was tried again at least once.
+        let retries = lsm::FLUSH_PENDING[o].load(Ordering::SeqCst) - retries;
+        assert!(retries >= 20, "{what}: {retries} adds were tried again: the test shows nothing");
+        let mut s = Script::default();
+        for (i, key) in k.iter().enumerate() {
+            s.add(&[b"GET", key], &if i % 3 == 0 { bulk(&big) } else { NIL.to_vec() });
+        }
+        s.run(what);
+    }
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// A compaction drops expired table values that no memtable has an entry for: counted, gone from the outputs, and
+/// absent to every read, also after a restart. The older copies in the level below were merged in the same
+/// compaction: they went as shadowed and do not come back for the newer one having expired. Before the expiry the
+/// same values are there.
+#[test_case]
+fn expiry_a_compaction_drops_expired_table_values_without_a_memtable_entry() {
+    let _s = Session::start();
+    hold_compactions();
+    let me = get_cpu_id();
+    let owners = [me, (me + 1) % cpu_count()];
+    let base = time::wall::wall_ms();
+    let (at, later) = (base + HOUR, base + 1000 * HOUR);
+    let k = owners.map(|o| keys_of(o, 4, "exp-compact"));
+    let live = owners.map(|o| keys_of(o, 1, "exp-compact-live").remove(0));
+    let plain = owners.map(|o| keys_of(o, 1, "exp-compact-plain").remove(0));
+    // The older copies, moved below L0.
+    let mut s = Script::default();
+    for key in k.iter().flatten() {
+        s.add(&[b"SET", key, b"old"], OK);
+    }
+    s.run("SET");
+    flush_to_tables(&owners);
+    for &o in &owners {
+        let i = force_compaction(o);
+        assert!(i.l0 == 0 && i.levels_pages > 0 && i.entries == 4, "core {o}: nothing below L0: {i:?}");
+    }
+    for n in 0..2 {
+        let timed: Vec<(&[u8], &[u8], u64)> = k[n].iter().map(|key| (key.as_slice(), &b"new"[..], at)).collect();
+        put_timed(&timed);
+        put_timed(&[(&live[n], b"l", later)]);
+        expect(&cmd(&[b"SET", &plain[n], b"plain"]), OK, "SET");
+    }
+    flush_to_tables(&owners);
+    let mut s = Script::default();
+    for key in k.iter().flatten() {
+        s.add(&[b"GET", key], &bulk(b"new"));
+    }
+    s.run("before the expiry");
+    advance_to(at);
+    for &o in &owners {
+        let before = lsm_info(o);
+        assert_eq!((before.l0, before.entries), (1, 10), "core {o}: {before:?}");
+        let i = force_compaction(o);
+        assert_eq!(drops_since(&before.stats, &i.stats), (0, 4, 0, 0), "core {o}: {i:?}");
+        // What is left: the value with the later expiry and the plain one.
+        assert_eq!((i.l0, i.entries, i.tombstones), (0, 2, 0), "core {o}: {i:?}");
+        assert_eq!(i.stats.flushes, before.stats.flushes, "core {o}: a flush ran: {i:?}");
+    }
+    let check = |what: &str| {
+        let mut s = Script::default();
+        for n in 0..2 {
+            for key in &k[n] {
+                s.add(&[b"GET", key], NIL).add(&[b"EXISTS", key], &int(0));
+            }
+            s.add(&[b"GET", &live[n]], &bulk(b"l")).add(&[b"GET", &plain[n]], &bulk(b"plain"));
+        }
+        s.add(&[b"DBSIZE"], &int(4));
+        s.run(what);
+    };
+    check("after the compaction");
+    restart(&owners);
+    for &o in &owners {
+        let i = lsm_info(o);
+        assert_eq!((i.entries, i.tombstones), (2, 0), "core {o}, restarted: {i:?}");
+    }
+    check("after the restart");
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// The case ADR 0013 rejects "dropping whatever is expired" for: a value with an expiry lives in a table, a PERSIST
+/// (or an APPEND) of it is in the memtable and in the log only, the old expiry passes, a compaction rewrites the
+/// table, and the core restarts before any flush. The compaction must keep the table's copy (a memtable has an
+/// entry for the key): replayed over it, the persisted key is alive with its value and the appended one is gone with
+/// its expiry. Replayed over nothing, the PERSIST finds no key (an acknowledged key lost) and the APPEND makes a
+/// value that never expires. A key with a tombstone in the memtable is kept as well; one without an entry is dropped
+/// by the same compaction.
+///
+/// With `reboot_first` the cores restart once more before the compaction: the entries the rule looks for are then
+/// the ones the boot replayed from the log (the rule needs nothing persisted), the APPEND's among them replayed over
+/// a base that had expired by then.
+fn compaction_keeps_what_a_memtable_entry_builds_on(reboot_first: bool) {
+    let _s = Session::start();
+    hold_compactions();
+    let me = get_cpu_id();
+    let owners = [me, (me + 1) % cpu_count()];
+    let at = time::wall::wall_ms() + HOUR;
+    let keys = owners.map(|o| {
+        let k = |group: &str| keys_of(o, 1, &format!("exp-rejected-{group}")).remove(0);
+        [k("persist"), k("append"), k("del"), k("none"), k("plain")]
+    });
+    for k in &keys {
+        let timed: Vec<(&[u8], &[u8], u64)> = k[..4].iter().map(|key| (key.as_slice(), &b"val"[..], at)).collect();
+        put_timed(&timed);
+        expect(&cmd(&[b"SET", &k[4], b"plain"]), OK, "SET");
+    }
+    flush_to_tables(&owners);
+    // In the memtable and the log only. The APPEND and the DEL read the table; their replies make the PERSIST's
+    // record durable too.
+    for k in &keys {
+        persist(&k[0], Some((b"val", at)), 3);
+        let mut s = Script::default();
+        s.add(&[b"APPEND", &k[1], b"+x"], &int(5)).add(&[b"DEL", &k[2]], &int(1));
+        s.run("before the expiry");
+    }
+    advance_to(at);
+    let check = |what: &str| {
+        for k in &keys {
+            let mut s = Script::default();
+            s.add(&[b"GET", &k[0]], &bulk(b"val")).add(&[b"GET", &k[1]], NIL).add(&[b"GET", &k[2]], NIL);
+            s.add(&[b"GET", &k[3]], NIL).add(&[b"GET", &k[4]], &bulk(b"plain"));
+            s.run(what);
+        }
+    };
+    if reboot_first {
+        for &o in &owners {
+            let replayed = recover(o);
+            assert!(replayed >= 3, "core {o}: {replayed} records replayed, the test wrote 3 after the flush");
+        }
+        check("after the restart before the compaction");
+    }
+    for &o in &owners {
+        let before = lsm_info(o);
+        // The one table as the flush left it: nothing was flushed or compacted since.
+        assert_eq!((before.l0, before.entries, before.frozen), (1, 5, 0), "core {o}: {before:?}");
+        assert_eq!(run_on(o, in_memory_here, 0), Ok(3), "core {o}: the three writes are not in its active store");
+        let i = force_compaction(o);
+        // The compaction ran to its commit and kept three of the four expired values.
+        assert_eq!(drops_since(&before.stats, &i.stats), (0, 1, 3, 0), "core {o}: {i:?}");
+        assert_eq!((i.l0, i.entries, i.tombstones), (0, 4, 0), "core {o}: {i:?}");
+        // No flush: the three writes are still in memory and in the log alone.
+        assert_eq!((i.stats.flushes, i.frozen), (before.stats.flushes, 0), "core {o}: a flush ran: {i:?}");
+        assert_eq!(run_on(o, in_memory_here, 0), Ok(3), "core {o}");
+    }
+    check("after the compaction");
+    for &o in &owners {
+        let replayed = recover(o);
+        assert!(replayed >= 3, "core {o}: {replayed} records replayed, the test wrote 3 after the flush");
+        let i = lsm_info(o);
+        assert_eq!((i.entries, i.frozen), (4, 0), "core {o}, restarted: {i:?}");
+    }
+    check("after the restart");
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+#[test_case]
+fn expiry_a_compaction_keeps_an_expired_table_value_that_a_memtable_entry_builds_on() {
+    compaction_keeps_what_a_memtable_entry_builds_on(false);
+}
+
+#[test_case]
+fn expiry_a_compaction_after_a_restart_keeps_what_the_replayed_records_build_on() {
+    compaction_keeps_what_a_memtable_entry_builds_on(true);
+}
+
+/// A FLUSHALL whose record is not durable yet (its log is held) while a compaction that began before it is still
+/// merging: the FLUSHALL emptied the memtables, so no entry stands for the PERSIST and the APPEND before it any
+/// more, yet a crash now replays them. The compaction is small enough never to yield, so it does not see that it is
+/// stale and commits: it must drop nothing while the removal waits. Then the log fails (the client gets the error,
+/// the tables stay) and the cores restart: the persisted key is alive, the appended one is gone with its expiry.
+#[test_case]
+fn expiry_a_compaction_drops_nothing_while_a_flushall_waits_for_its_record() {
+    let _s = Session::start();
+    hold_compactions();
+    let me = get_cpu_id();
+    for c in [me, (me + 1) % cpu_count()] {
+        let what = &format!("core {c}");
+        let at = time::wall::wall_ms() + HOUR;
+        let k = |group: &str| keys_of(c, 1, &format!("exp-held-{group}")).remove(0);
+        let (kp, ka, kx, plain) = (k("persist"), k("append"), k("none"), k("plain"));
+        put_timed(&[(&kp, b"val", at), (&ka, b"val", at), (&kx, b"val", at)]);
+        expect(&cmd(&[b"SET", &plain, b"plain"]), OK, "SET");
+        flush_to_tables(&[c]);
+        persist(&kp, Some((b"val", at)), 3);
+        expect(&cmd(&[b"APPEND", &ka, b"+x"]), &int(5), what);
+        advance_to(at);
+        pause_in_a_compaction(c);
+        // The FLUSHALL runs on the core and waits for its record.
+        wal::HOLD[c].store(true, Ordering::SeqCst);
+        let mut sh = Shared::new();
+        let mut cl = vec![Client::small(cmd(&[b"FLUSHALL"]))];
+        until(&mut cl, &mut sh, "the FLUSHALL to run", |_| info(c).pending_records > 0 && lsm_info(c).drop_tables);
+        let before = lsm_info(c);
+        assert!(before.compacting && before.tables == 1 && before.entries == 4, "{what}: {before:?}");
+        assert_eq!(run_on(c, in_memory_here, 0), Ok(0), "{what}: the FLUSHALL left memtable entries");
+        lsm::COMPACT_PAUSE[c].store(false, Ordering::SeqCst);
+        until(&mut cl, &mut sh, "the compaction's commit", |_| {
+            let i = lsm_info(c);
+            i.stats.compactions > before.stats.compactions && !i.compacting
+        });
+        let i = lsm_info(c);
+        // It committed (not abandoned as stale), with every expired value held.
+        assert_eq!(i.stats.compactions, before.stats.compactions + 1, "{what}: {i:?}");
+        assert_eq!(i.stats.compactions_stale, before.stats.compactions_stale, "{what}: {i:?}");
+        assert_eq!(drops_since(&before.stats, &i.stats), (0, 0, 0, 3), "{what}: {i:?}");
+        assert!(i.drop_tables && i.tables == 1 && i.entries == 4 && i.l0 == 0, "{what}: {i:?}");
+        assert!(cl[0].out.is_empty(), "{what}: answered before its record was durable: {:?}", cl[0].out);
+        // The "crash" before the FLUSHALL is durable: its batch fails, the tables stay, the cores restart.
+        fail_log(c);
+        until(&mut cl, &mut sh, "the FLUSHALL's error", |cl| one_reply(&cl[0].out));
+        assert_eq!(cl[0].out, IO, "{what}");
+        drop(cl);
+        restart(&(0..cpu_count()).collect::<Vec<_>>());
+        let i = lsm_info(c);
+        assert!(i.tables == 1 && i.entries == 4 && !i.drop_tables, "{what}, restarted: {i:?}");
+        let mut s = Script::default();
+        s.add(&[b"GET", &kp], &bulk(b"val")).add(&[b"GET", &ka], NIL).add(&[b"GET", &kx], NIL);
+        s.add(&[b"GET", &plain], &bulk(b"plain"));
+        s.run(&format!("{what}, after the restart"));
+        wait_quiet(&mut [], &mut sh);
+    }
+}
+
+/// A second FLUSHALL while the first one's table removal still waits (it finds nothing older, so it asks for no
+/// removal of its own) leaves the removal pending: a compaction paused before the first and released after the
+/// second still drops nothing, and commits. The removal then takes its outputs too.
+#[test_case]
+fn expiry_a_second_flushall_keeps_a_paused_compaction_held() {
+    let _s = Session::start();
+    hold_compactions();
+    let me = get_cpu_id();
+    for c in [me, (me + 1) % cpu_count()] {
+        let what = &format!("core {c}");
+        let at = time::wall::wall_ms() + HOUR;
+        let k = keys_of(c, 3, "exp-twice");
+        put_timed(&[(&k[0], b"val", at), (&k[1], b"val", at), (&k[2], b"val", at)]);
+        expect(&cmd(&[b"SET", &keys_of(c, 1, "exp-twice-plain").remove(0), b"plain"]), OK, "SET");
+        flush_to_tables(&[c]);
+        advance_to(at);
+        pause_in_a_compaction(c);
+        lsm::DROP_HOLD[c].store(true, Ordering::SeqCst);
+        expect(&cmd(&[b"FLUSHALL"]), OK, what);
+        let first = lsm_info(c);
+        assert!(first.drop_tables && first.tables == 1 && first.compacting, "{what}: {first:?}");
+        expect(&cmd(&[b"FLUSHALL"]), OK, what);
+        let before = lsm_info(c);
+        assert!(before.drop_tables && before.tables == 1 && before.compacting, "{what}: {before:?}");
+        lsm::COMPACT_PAUSE[c].store(false, Ordering::SeqCst);
+        let i =
+            wait_for(c, "the compaction's commit", |i| i.stats.compactions > before.stats.compactions && !i.compacting);
+        assert_eq!(i.stats.compactions_stale, before.stats.compactions_stale, "{what}: {i:?}");
+        assert_eq!(drops_since(&before.stats, &i.stats), (0, 0, 0, 3), "{what}: {i:?}");
+        assert!(i.drop_tables && i.tables == 1 && i.entries == 4, "{what}: {i:?}");
+        lsm::DROP_HOLD[c].store(false, Ordering::SeqCst);
+        run_on(c, kick_flusher_here, 0).expect("run_on");
+        let i = wait_for(c, "the table removal", |i| i.tables == 0 && !i.drop_tables);
+        assert!(!i.broken && i.stats.removals > before.stats.removals, "{what}: {i:?}");
+        expect(&[cmd(&[b"GET", &k[0]]), cmd(&[b"DBSIZE"])].concat(), &[NIL, &int(0)[..]].concat(), what);
+    }
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// A flush that runs while a FLUSHALL's table removal waits drops nothing (a defence: only the tests' freeze hook
+/// freezes a store then). Its store came after the FLUSHALL and nothing newer has its keys, so only the pending
+/// removal keeps its expired values; the flush itself completes. The removal then takes its table too.
+#[test_case]
+fn expiry_a_flush_drops_nothing_while_a_flushall_waits_for_its_table_removal() {
+    let _s = Session::start();
+    hold_compactions();
+    let me = get_cpu_id();
+    for c in [me, (me + 1) % cpu_count()] {
+        let what = &format!("core {c}");
+        let at = time::wall::wall_ms() + HOUR;
+        let k = keys_of(c, 4, "exp-removal");
+        expect(&cmd(&[b"SET", &k[3], b"old"]), OK, "SET");
+        flush_to_tables(&[c]);
+        lsm::DROP_HOLD[c].store(true, Ordering::SeqCst);
+        expect(&cmd(&[b"FLUSHALL"]), OK, what);
+        put_timed(&[(&k[0], b"val", at), (&k[1], b"val", at), (&k[2], b"val", at)]);
+        expect(&cmd(&[b"SET", &k[3], b"plain"]), OK, "SET");
+        advance_to(at);
+        let before = lsm_info(c);
+        assert!(before.drop_tables && before.tables == 1 && before.frozen == 0, "{what}: {before:?}");
+        freeze(c);
+        let i = wait_for(c, "the flush", |i| i.stats.flushes > before.stats.flushes && i.frozen == 0);
+        assert_eq!(i.stats.flushes, before.stats.flushes + 1, "{what}: {i:?}");
+        assert_eq!(i.stats.flushes_dropped, before.stats.flushes_dropped, "{what}: the flush was abandoned: {i:?}");
+        assert_eq!(drops_since(&before.stats, &i.stats), (0, 0, 0, 3), "{what}: {i:?}");
+        assert!(i.drop_tables && i.tables == 2 && i.tombstones == 0, "{what}: {i:?}");
+        lsm::DROP_HOLD[c].store(false, Ordering::SeqCst);
+        run_on(c, kick_flusher_here, 0).expect("run_on");
+        let i = wait_for(c, "the table removal", |i| i.tables == 0 && !i.drop_tables);
+        assert!(!i.broken, "{what}: {i:?}");
+    }
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// On this core, whose flusher has a frozen store to flush: passes until the flush has begun, which leaves the flusher
+/// at its first wait after its begin (nothing of this core runs between two passes); then this core's part of a
+/// FLUSHALL, as its command runs it, before the next pass. So the FLUSHALL lands inside the flush by construction,
+/// not by winning a race against it. Its record is made durable (the removal and the replies wait for it).
+fn flushall_at_the_first_wait_of_the_flush(me: usize) {
+    assert_eq!(me, get_cpu_id());
+    // A flush that finished its table in its first run would say so here instead of going on to its commit.
+    lsm::COMMIT_HOLD[me].store(true, Ordering::SeqCst);
+    let deadline = time::now() + Duration::from_secs(20);
+    while !lsm::inspect().is_some_and(|i| i.flushing) {
+        assert!(time::now() < deadline, "the flush never began: {:?}", lsm_info(me));
+        reactor::block_on(YieldNow(false));
+    }
+    assert!(!lsm::COMMIT_WAITING[me].load(Ordering::SeqCst), "the flush is past its finish: no wait inside it");
+    let ran = reactor::block_on(async { execute(Op::FlushAll, Args::None) });
+    assert!(matches!(ran, Ran::Done(Outcome::Ok)), "the FLUSHALL did not run: {ran:?}");
+    assert_eq!(in_memory_here(0), 0, "the FLUSHALL left the store of the flush in the memtables");
+    assert!(!lsm::COMMIT_WAITING[me].load(Ordering::SeqCst), "the flush went on during the FLUSHALL");
+    lsm::COMMIT_HOLD[me].store(false, Ordering::SeqCst);
+    run_on(me, kick_here, 0).expect("run_on");
+}
+
+/// A FLUSHALL in the middle of a flush whose store holds expired values: the flush is abandoned (its store was
+/// dropped; whatever it judged after the FLUSHALL it kept), and an abandoned flush counts no dropped values. Nothing
+/// comes back, also after a restart.
+#[test_case]
+fn expiry_a_flush_that_a_flushall_drops_counts_no_expired_values() {
+    let _s = Session::start();
+    hold_compactions();
+    freeze_at_all(8 << 20);
+    let me = get_cpu_id();
+    let at = time::wall::wall_ms() + HOUR;
+    let k = keys_of(me, 3000, "exp-mid");
+    // A third of the keys expire; the others keep the flush busy writing pages.
+    let mut plain = Vec::new();
+    for (i, key) in k.iter().enumerate() {
+        if i % 3 == 0 {
+            put_timed(&[(key, b"val", at)]);
+        } else {
+            plain.extend(cmd(&[b"SET", key, &value(key, 0)]));
+        }
+        if plain.len() >= 32 << 10 || i + 1 == k.len() {
+            let n = plain.windows(5).filter(|w| w == b"\r\nSET").count();
+            expect(&plain, &OK.repeat(n), "SET");
+            plain.clear();
+        }
+    }
+    advance_to(at);
+    let before = lsm_info(me);
+    assert_eq!((before.frozen, before.tables), (0, 0), "{before:?}");
+    freeze(me);
+    flushall_at_the_first_wait_of_the_flush(me);
+    let i = wait_for(me, "the FLUSHALL's end", |i| i.tables == 0 && i.frozen == 0 && !i.drop_tables && !i.flushing);
+    assert_eq!(i.stats.flushes_dropped, before.stats.flushes_dropped + 1, "the flush was not abandoned: {i:?}");
+    assert_eq!(i.stats.flushes, before.stats.flushes, "{i:?}");
+    // What it judged between the FLUSHALL and its next look at its generation it held: never "kept", which is the
+    // answer of the stores' rule. (How many depends on where its first wait was;
+    // `expiry_a_flush_holds_what_it_judges_after_a_flushall_dropped_its_store` has the exact count.)
+    let (flushed, compacted, kept, held) = drops_since(&before.stats, &i.stats);
+    assert_eq!((flushed, compacted, kept), (0, 0, 0), "an abandoned flush counted drops: {i:?}");
+    assert!(held > 0, "the flush judged nothing after the FLUSHALL: {i:?}");
+    info!("    the flush judged {held} expired values after the FLUSHALL");
+    let gone = |what: &str| {
+        let mut s = Script::default();
+        for key in k.iter().step_by(97) {
+            s.add(&[b"GET", key], NIL);
+        }
+        s.add(&[b"DBSIZE"], &int(0));
+        s.run(what);
+    };
+    gone("after the FLUSHALL");
+    restart(&[me]);
+    gone("after the restart");
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// A cleanup (the compaction of a full core: the bottom level rewritten against the tables above it), in its merge
+/// mode and in its shadow mode, follows the same rule at each committed step: an expired value of the bottom table
+/// that no memtable has an entry for is dropped, one that an APPEND or a PERSIST in a memtable builds on is kept,
+/// and after a restart those records are replayed over it.
+fn cleanup_keeps_what_the_memtables_build_on(shadow: bool) {
+    let _s = Session::start();
+    hold_compactions();
+    let c = get_cpu_id();
+    let at = time::wall::wall_ms() + HOUR;
+    let cfg = ::lsm::LevelConfig::for_area(lsm_info(c).area_pages);
+    // Values of about a page each. The shadow mode needs a bottom table of nearly the target size (below).
+    let n = if shadow { cfg.target_table_pages as usize - 20 } else { 120 };
+    // Deletes that make a cleanup worth it: more than one in `lsm::CLEANUP_DELETES` of the bottom level's entries.
+    let nd = n / ::lsm::CLEANUP_DELETES as usize + 1;
+    let k = keys_of(c, n, "exp-cleanup");
+    let (dels, timed, rest) = (&k[..nd], &k[nd..nd + 3], &k[nd + 3..]);
+    let (ke, ka, kp) = (&timed[0], &timed[1], &timed[2]);
+    // The bottom table: values of about a page and the three timed ones.
+    put_timed(&[(ke, b"val", at), (ka, b"val", at), (kp, b"val", at)]);
+    let big = |key: &[u8]| [key, &[b'c'; 4000][..]].concat();
+    for chunk in dels.iter().chain(rest).collect::<Vec<_>>().chunks(8) {
+        let mut s = Script::default();
+        for key in chunk {
+            s.add(&[b"SET", key, &big(key)], OK);
+        }
+        s.run("SET");
+    }
+    flush_to_tables(&[c]);
+    let i = force_compaction(c);
+    assert!(i.l0 == 0 && i.tables == 1 && i.entries == n as u64, "not one table below L0: {i:?}");
+    // Above it: enough tombstones to make a cleanup worth it.
+    let mut s = Script::default();
+    for key in dels {
+        s.add(&[b"DEL", key], &int(1));
+    }
+    s.run("DEL");
+    flush_to_tables(&[c]);
+    // In the memtable and the log only.
+    persist(kp, Some((b"val", at)), 3);
+    expect(&cmd(&[b"APPEND", ka, b"+x"]), &int(5), "APPEND");
+    advance_to(at);
+    let before = lsm_info(c);
+    let (n, nd) = (n as u64, nd as u64);
+    assert_eq!((before.l0, before.tables, before.entries, before.tombstones), (1, 2, n + nd, nd), "{before:?}");
+    // The merge mode is taken while the free pages, less what the cleanup leaves for a flush (`flush_pages`), hold
+    // `LevelConfig::room_for` every table: those above the bottom level and the bottom table.
+    assert_eq!(cfg.target_table_pages, before.target_pages, "{before:?}");
+    let merge_room = cfg.room_for(before.used_pages);
+    let free = before.area_pages - before.used_pages;
+    assert_eq!(before.reclaiming, 0, "{before:?}");
+    if shadow {
+        // The freeze size (which sets `flush_pages`: nine eighths of it and a page's slack) is chosen so that a
+        // little less than the merge's room is left: the shadow mode is taken, and its one output (an extent for a
+        // table of the target size, which the bottom table is just under) still fits.
+        let left = merge_room - 4;
+        assert!(free > left + 16, "{before:?}");
+        let pages = (free - left - 8) * 8 / 9;
+        run_on(c, freeze_at_here, pages as usize * 4096).expect("run_on");
+    }
+    let keep = lsm_info(c).flush_pages;
+    assert!(keep < free, "the cleanup leaves the whole area to a flush: {before:?}");
+    assert_eq!(merge_room <= free - keep, !shadow, "not the mode the test is about: {keep} of {free} pages kept");
+    if shadow {
+        let left = free - keep;
+        assert!(left > before.target_pages + 32, "no room for the output: {left} pages left: {before:?}");
+    }
+    // Its flush refused for room and the core full: the compactor's next run is a cleanup. The store with the two
+    // writes stays frozen, in memory.
+    lsm::TABLE_LIMIT[c].store(1, Ordering::SeqCst);
+    lsm::FLOOR_PAGES[c].store(before.area_pages, Ordering::SeqCst);
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    freeze(c);
+    let i = wait_for(c, "the cleanup's end", |i| i.stats.cleanups_done > before.stats.cleanups_done && !i.compacting);
+    lsm::COMPACT_HOLD[c].store(true, Ordering::SeqCst);
+    let s = &i.stats;
+    assert_eq!(
+        (s.cleanups, s.cleanup_steps, s.cleanups_done, s.compactions_stale),
+        (
+            before.stats.cleanups + 1,
+            before.stats.cleanup_steps + 1,
+            before.stats.cleanups_done + 1,
+            before.stats.compactions_stale
+        ),
+        "{i:?}"
+    );
+    // One step committed: one expired value dropped, two kept for the memtable's entries.
+    assert_eq!(drops_since(&before.stats, s), (0, 1, 2, 0), "{i:?}");
+    assert_eq!((i.frozen, s.flushes), (1, before.stats.flushes), "the store with the two writes was flushed: {i:?}");
+    if shadow {
+        // The tables above stay; the bottom lost the eight deleted keys and the dropped one.
+        assert_eq!((i.l0, i.entries, i.tombstones), (1, n - 1, nd), "not the shadow mode: {i:?}");
+    } else {
+        assert_eq!((i.l0, i.entries, i.tombstones), (0, n - nd - 1, 0), "not the merge mode: {i:?}");
+    }
+    let check = |what: &str| {
+        let mut s = Script::default();
+        s.add(&[b"GET", kp], &bulk(b"val")).add(&[b"GET", ka], NIL).add(&[b"GET", ke], NIL);
+        for key in dels {
+            s.add(&[b"GET", key], NIL);
+        }
+        for key in rest.iter().step_by(13) {
+            s.add(&[b"GET", key], &bulk(&big(key)));
+        }
+        s.run(what);
+    };
+    check("after the cleanup");
+    lsm::TABLE_LIMIT[c].store(0, Ordering::SeqCst);
+    lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+    let replayed = recover(c);
+    assert!(replayed >= 2, "{replayed} records replayed, the test wrote 2 after the last flush");
+    check("after the restart");
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+fn freeze_at_here(bytes: usize) -> u64 {
+    lsm::set_freeze_at(bytes);
+    0
+}
+
+#[test_case]
+fn expiry_a_cleanup_in_the_merge_mode_keeps_what_the_memtables_build_on() {
+    cleanup_keeps_what_the_memtables_build_on(false);
+}
+
+#[test_case]
+fn expiry_a_cleanup_in_the_shadow_mode_keeps_what_the_memtables_build_on() {
+    cleanup_keeps_what_the_memtables_build_on(true);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Drops, hardened (roadmap 8.2b-iii): a tombstone kept above a deeper copy, the boundary, counters of flushes and
+// compactions that a FLUSHALL made moot
+
+/// A core's range in `expiry_a_compaction_keeps_the_tombstone_of_an_expired_value_above_a_deeper_copy`: a table area
+/// small enough that 2 MiB outgrow its base level's size, so that L0 compacts into the level above the bottom one.
+const SMALL_RANGE: u64 = 36 << 20;
+
+/// An expired table value becomes a tombstone that *stays* while a deeper level may hold its key: the older copy
+/// there was not merged with it and must not come back, now or after a restart. (In the other tests L0 compacts
+/// straight into the last level, where the tombstone goes at once.) Here the bottom level is larger than the base
+/// level's size, so L0 compacts into the level above it: the expired value whose key lies in the bottom level's
+/// tables is written as a tombstone, as a DEL's is; the one whose key lies below all of them goes without one; both
+/// are counted. A second compaction then merges that table into the bottom level, where the tombstones go together
+/// with the copies they hid.
+#[test_case]
+fn expiry_a_compaction_keeps_the_tombstone_of_an_expired_value_above_a_deeper_copy() {
+    let _s = Session::start_with_range(SMALL_RANGE);
+    hold_compactions();
+    let c = (get_cpu_id() + 1) % cpu_count();
+    let base_pages = ::lsm::LevelConfig::for_area(lsm_info(c).area_pages).base_level_pages;
+    // Values of about a page each: a quarter more than the base level's size.
+    let n = (base_pages + base_pages / 4) as usize;
+    let mut k = keys_of(c, n + 1, "exp-deep");
+    k.sort();
+    // Below every key of the bottom level; in the middle of it (twice).
+    let low = k.remove(0);
+    let (mid, del) = (&k[n / 3], &k[2 * n / 3]);
+    let big = |key: &[u8]| [key, &[b'd'; 4000][..]].concat();
+    let old = |key: &Vec<u8>| if key == mid || key == del { b"old".to_vec() } else { big(key) };
+    for chunk in k.chunks(8) {
+        let mut s = Script::default();
+        for key in chunk {
+            s.add(&[b"SET", key, &old(key)], OK);
+        }
+        s.run("SET");
+    }
+    flush_to_tables(&[c]);
+    let bottom = force_compaction(c);
+    assert!(bottom.l0 == 0 && bottom.entries == n as u64, "core {c}: not everything below L0: {bottom:?}");
+    assert!(bottom.levels_pages > base_pages, "core {c}: the bottom level is within the base size: {bottom:?}");
+    let at = time::wall::wall_ms() + HOUR;
+    put_timed(&[(&low, b"new", at), (mid, b"new", at)]);
+    expect(&cmd(&[b"DEL", del]), &int(1), "DEL");
+    flush_to_tables(&[c]);
+    let mut s = Script::default();
+    s.add(&[b"GET", &low], &bulk(b"new")).add(&[b"GET", mid], &bulk(b"new")).add(&[b"GET", del], NIL);
+    s.run("before the expiry");
+    advance_to(at);
+    let before = lsm_info(c);
+    let n = n as u64;
+    assert_eq!((before.l0, before.entries, before.tombstones), (1, n + 3, 1), "core {c}: {before:?}");
+    let i = force_compaction(c);
+    // Both expired values were dropped as values; one left a tombstone, next to the DEL's, in a table of its own
+    // above the bottom level (merged into the bottom level they would both be gone, with the copies below them).
+    assert_eq!(drops_since(&before.stats, &i.stats), (0, 2, 0, 0), "core {c}: {i:?}");
+    assert_eq!((i.l0, i.tables, i.entries, i.tombstones), (0, before.tables, n + 2, 2), "core {c}: {i:?}");
+    let check = |what: &str| {
+        let mut s = Script::default();
+        s.add(&[b"GET", &low], NIL).add(&[b"GET", mid], NIL).add(&[b"GET", del], NIL);
+        s.add(&[b"EXISTS", mid], &int(0)).add(&[b"STRLEN", mid], &int(0));
+        for key in [&k[0], &k[n as usize / 3 + 1], &k[n as usize - 1]] {
+            s.add(&[b"GET", key], &bulk(&big(key)));
+        }
+        s.run(what);
+    };
+    check("after the compaction above the bottom level");
+    restart(&[c]);
+    let r = lsm_info(c);
+    assert_eq!((r.tables, r.entries, r.tombstones), (i.tables, n + 2, 2), "core {c}, restarted: {r:?}");
+    check("after the restart, from the tables alone");
+    // The table with the tombstones into the bottom level: they go, with the two copies they hid.
+    let j = force_compaction(c);
+    assert_eq!((j.l0, j.entries, j.tombstones), (0, n - 2, 0), "core {c}: {j:?}");
+    assert_eq!(drops_since(&r.stats, &j.stats), (0, 0, 0, 0), "core {c}: tombstones are not expired values: {j:?}");
+    check("after the compaction into the bottom level");
+    restart(&[c]);
+    check("after the second restart");
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// The three timed keys of one try of the boundary tests, in key order: one that expires at the try's time, one a
+/// millisecond later, and (last, so that it is judged last) one that expires at the try's time and that a memtable
+/// entry keeps.
+fn edge_keys(c: usize, tag: &str, i: usize) -> [Vec<u8>; 3] {
+    let mut k = keys_of(c, 3, &format!("{tag}-{i}"));
+    k.sort();
+    [k[0].clone(), k[1].clone(), k[2].clone()]
+}
+
+/// Empties core `c` between two tries of a boundary test.
+fn start_over(c: usize) {
+    expect(&cmd(&[b"FLUSHALL"]), OK, "FLUSHALL");
+    let i = wait_for(c, "the table removal", |i| i.tables == 0 && !i.drop_tables && i.frozen == 0 && !i.flushing);
+    assert!(!i.broken && !i.compacting, "core {c}: {i:?}");
+}
+
+/// On an AP, as a call (served at the start of a pass, right after the pass read the clock into the cached time):
+/// puts the clock exactly at `arg` (Unix ms, still ahead) at the start of a millisecond and this core's cached time
+/// with it, then moves the clock, and only the clock, one more millisecond ahead, and lets the flusher go. The
+/// flusher runs among the tasks of this same pass, whose cached time is the one returned: the expiry asked for, a
+/// millisecond behind the clock.
+fn flush_in_a_pass_at_here(arg: usize) -> u64 {
+    let at = arg as u64;
+    let tick = time::wall::wall_ms();
+    assert!(tick < at, "the clock is already past {at}");
+    while time::wall::wall_ms() == tick {
+        core::hint::spin_loop();
+    }
+    time::wall::advance_for_test(at - time::wall::wall_ms());
+    let cached = reactor::refresh_now();
+    time::wall::advance_for_test(1);
+    assert!(time::wall::wall_ms() > cached, "the clock is not ahead of the cached time");
+    lsm::FLUSH_HOLD[get_cpu_id()].store(false, Ordering::SeqCst);
+    lsm::kick_flusher_here();
+    cached
+}
+
+/// A flush judges by its core's cached time, the one the commands of that pass judge by, and exactly: in a pass
+/// whose cached time is `T` while the clock itself already reads `T + 1`, a value whose expiry is `T` goes in as a
+/// tombstone (`now >= expiry`) and a value whose expiry is `T + 1` goes in as it is. By the clock that second value
+/// has expired, but a command of the same pass still sees it alive and may log a record that builds on it.
+///
+/// The store is small, so the flusher judges all of it in its first run, in the pass of the call that woke it
+/// (`flush_in_a_pass_at_here`). A try counts when that pass's cached time came out as exactly `T` (it does unless
+/// the millisecond ended inside the call).
+#[test_case]
+fn expiry_a_flush_judges_by_the_cached_time_of_its_pass_exactly_at_the_expiry() {
+    const TRIES: usize = 16;
+    let _s = Session::start();
+    hold_compactions();
+    let c = (get_cpu_id() + 1) % cpu_count();
+    assert_ne!(c, 0, "the boot CPU serves no calls: its flusher would not run in the call's pass");
+    let base = time::wall::wall_ms();
+    let mut hit = None;
+    for n in 0..TRIES {
+        let at = base + (n as u64 + 1) * HOUR;
+        let what = &format!("try {n}");
+        let [a, b, m] = edge_keys(c, "exp-edge-flush", n);
+        lsm::FLUSH_HOLD[c].store(true, Ordering::SeqCst);
+        put_timed(&[(&a, b"v", at), (&b, b"v", at + 1), (&m, b"v", at)]);
+        freeze(c);
+        // A newer entry for the last key, in the active store; its reply makes every record durable, so the flusher
+        // waits for nothing before it judges.
+        expect(&cmd(&[b"DEL", &m]), &int(1), what);
+        let before = lsm_info(c);
+        assert_eq!((before.frozen, before.tables, before.flushing), (1, 0, false), "{what}: {before:?}");
+        let cached = run_on(c, flush_in_a_pass_at_here, at as usize).expect("run_on");
+        assert!(cached >= at, "{what}: core {c}'s cached time {cached} did not follow the clock to {at}");
+        let i = wait_for(c, "the flush", |i| i.stats.flushes > before.stats.flushes && !i.flushing);
+        assert_eq!((i.stats.flushes, i.frozen, i.tables), (before.stats.flushes + 1, 0, 1), "{what}: {i:?}");
+        assert_eq!(i.stats.flushes_dropped, before.stats.flushes_dropped, "{what}: {i:?}");
+        assert_eq!(i.stats.flush_restarts, before.stats.flush_restarts, "{what}: the counts below are per pass");
+        let (flushed, compacted, kept, held) = drops_since(&before.stats, &i.stats);
+        // The last key was judged as expired and kept for its newer entry: the store was judged at `at` or later.
+        assert_eq!((compacted, kept, held, i.entries), (0, 1, 0, 3), "{what}: {i:?}");
+        assert_eq!(flushed, i.tombstones, "{what}: {i:?}");
+        assert!(flushed >= 1, "{what}: a value whose expiry {at} is the cached time {cached} was not dropped: {i:?}");
+        if cached == at {
+            assert_eq!(
+                flushed,
+                1,
+                "{what}: the value expiring at {} was dropped in a pass whose cached time was {at}: judged by a \
+                 fresher clock than the pass's cached time (or not in the pass that woke the flusher): {i:?}",
+                at + 1
+            );
+            hit = Some(n);
+            break;
+        }
+        start_over(c);
+    }
+    let n = hit.unwrap_or_else(|| panic!("no call put the cached time exactly at the expiry in {TRIES} tries"));
+    info!("    a flush judged its store in a pass whose cached time was exactly the expiry in try {}", n + 1);
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// The cached time of the pass in which `watch_kept` saw the count it waited for (0: not yet).
+static KEPT_SEEN_AT: AtomicU64 = AtomicU64::new(0);
+
+/// A task for the test's own core: done once the core's `expiry_kept` is above `before`, leaving the cached time of
+/// that poll in `KEPT_SEEN_AT`. It asks to be polled again each time, which the executor does after the tasks queued
+/// before it, in the same pass while the pass's budget lasts: queued behind the compactor, it sees the count in the
+/// pass in which the compactor's step judged, at that pass's cached time. If it comes to look only in a later pass
+/// the time it leaves is later, never earlier.
+async fn watch_kept(before: u64) {
+    core::future::poll_fn(|cx| {
+        if lsm::inspect().is_some_and(|i| i.stats.expiry_kept > before) {
+            KEPT_SEEN_AT.store(reactor::now_ms(), Ordering::SeqCst);
+            core::task::Poll::Ready(())
+        } else {
+            cx.waker().wake_by_ref();
+            core::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+/// The boundary in a compaction: a step whose cached time is exactly `T` drops a table value whose expiry is `T`
+/// (`now >= expiry`) and keeps one whose expiry is `T + 1` (the rule's clock is the core's cached time, read once
+/// per step).
+///
+/// The compaction runs on the test's own core, where nothing runs between two passes that the test asks for. It is
+/// paused after its begin and let go for one pass, which sends its first read; time passes without a pass (the
+/// device reads); one pass takes the read in, which queues the compactor. Then the watcher is queued behind it
+/// (`watch_kept`), the clock is put exactly at `T`, at the start of a millisecond, and the next pass runs the
+/// compactor's merge step and the watcher. The first read is the block of the timed keys alone (the block after it
+/// holds one value larger than a read). A try counts when the watcher saw the last timed key judged (a memtable
+/// entry keeps it: `expiry_kept` counts it in that step) in a pass whose cached time was `T`; other tries show only
+/// that the value expiring at `T` goes.
+#[test_case]
+fn expiry_a_compaction_run_exactly_at_the_expiry_drops_that_value_and_keeps_the_next() {
+    const TRIES: usize = 48;
+    let _s = Session::start();
+    hold_compactions();
+    let me = get_cpu_id();
+    let base = time::wall::wall_ms();
+    // After the timed keys in key order: a value of more pages than one read takes (`LevelConfig::read_pages`), in
+    // a block of its own.
+    let large = keys_of(me, 1, "exp-edge-compact~large").remove(0);
+    let read_pages = ::lsm::LevelConfig::for_area(lsm_info(me).area_pages).read_pages as usize;
+    let mut hit = None;
+    for n in 0..TRIES {
+        let at = base + (n as u64 + 1) * HOUR;
+        let what = &format!("try {n}");
+        let [a, b, m] = edge_keys(me, "exp-edge-compact", n);
+        assert!(large > m, "{what}: the large value sorts before the timed keys");
+        put_timed(&[(&a, b"v", at), (&b, b"v", at + 1), (&m, b"v", at)]);
+        expect(&cmd(&[b"SET", &large, &vec![b'f'; (read_pages + 8) * 4096]]), OK, what);
+        flush_to_tables(&[me]);
+        // A memtable entry for the last timed key (the DEL reads the table: the value is alive).
+        expect(&cmd(&[b"DEL", &m]), &int(1), what);
+        let before = lsm_info(me);
+        assert_eq!((before.l0, before.tables, before.entries, before.compacting), (1, 1, 4, false), "{what}");
+        assert!(before.used_pages > read_pages as u64, "{what}: the table fits one read: {before:?}");
+        pause_in_a_compaction(me);
+        // One pass: the pause ends, the first step asks for the first read, and the pass's end sends it.
+        lsm::COMPACT_PAUSE[me].store(false, Ordering::SeqCst);
+        reactor::block_on(YieldNow(false));
+        assert!(time::wall::wall_ms() < at, "{what}: the expiry passed before the merge");
+        let read_by = time::now() + Duration::from_millis(5);
+        while time::now() < read_by {
+            core::hint::spin_loop();
+        }
+        // One pass: its end takes the read in and queues the compactor. Nothing was merged yet.
+        reactor::block_on(YieldNow(false));
+        let i = lsm::inspect().expect("this core's engine");
+        assert!(i.compacting && i.stats.expiry_kept == before.stats.expiry_kept, "{what}: merged already: {i:?}");
+        KEPT_SEEN_AT.store(0, Ordering::SeqCst);
+        assert!(reactor::spawn(watch_kept(before.stats.expiry_kept)).is_ok(), "{what}: no task slot for the watcher");
+        // The clock exactly at the expiry, from the start of a millisecond; then the pass that merges.
+        let tick = time::wall::wall_ms();
+        while time::wall::wall_ms() == tick {
+            core::hint::spin_loop();
+        }
+        time::wall::advance_for_test(at - time::wall::wall_ms());
+        let deadline = time::now() + Duration::from_secs(20);
+        let judged = loop {
+            reactor::block_on(YieldNow(false));
+            let seen = KEPT_SEEN_AT.load(Ordering::SeqCst);
+            if seen != 0 {
+                break seen;
+            }
+            let i = lsm::inspect().expect("this core's engine");
+            assert!(i.compacting, "{what}: the compaction ended and judged nothing: {i:?}");
+            assert!(time::now() < deadline, "{what}: nothing judged in 20 s: {i:?}");
+        };
+        assert!(judged >= at, "{what}: judged at {judged}, before the clock was put at {at}");
+        let i = wait_for(me, "the compaction", |i| i.stats.compactions > before.stats.compactions && !i.compacting);
+        assert_eq!(i.stats.compactions, before.stats.compactions + 1, "{what}: {i:?}");
+        assert_eq!(i.stats.compactions_stale, before.stats.compactions_stale, "{what}: abandoned: {i:?}");
+        assert_eq!(i.stats.flushes, before.stats.flushes, "{what}: a flush ran: {i:?}");
+        let (flushed, compacted, kept, held) = drops_since(&before.stats, &i.stats);
+        assert_eq!((flushed, kept, held, i.l0, i.tombstones), (0, 1, 0, 0, 0), "{what}: {i:?}");
+        // Nothing lies below: a dropped value leaves no tombstone.
+        assert_eq!(i.entries, 4 - compacted, "{what}: {i:?}");
+        assert!(compacted >= 1, "{what}: a value whose expiry is {at} was not dropped by {judged}: {i:?}");
+        if judged == at {
+            assert_eq!(compacted, 1, "{what}: judged at {at}, a value expiring at {} was dropped: {i:?}", at + 1);
+            hit = Some(n);
+            break;
+        }
+        // Judged at some cached time up to `judged`: the second value may have gone or not.
+        assert!(compacted <= 2, "{what}: {i:?}");
+        info!("    {what}: judged by {} ms after the expiry, {compacted} dropped", judged - at);
+        start_over(me);
+    }
+    let n = hit.unwrap_or_else(|| panic!("no compaction judged its table exactly at the expiry in {TRIES} tries"));
+    info!("    a compaction judged its table in a step whose cached time was exactly the expiry in try {}", n + 1);
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// The entries a flush judges after a FLUSHALL dropped its store are kept as they are and counted as held, not
+/// judged against the stores that came after the FLUSHALL (which have none of its keys: every one of these values
+/// would go, or, by the stores' own refusal, count as kept). The store's first entries in key order are values of
+/// more than a page without an expiry, more than one table write holds, so the flush waits for a table write before
+/// it comes to the expired values; the FLUSHALL lands in that wait (`flushall_at_the_first_wait_of_the_flush`). The
+/// store has fewer entries than the flush adds between two looks at its generation, so every expired value is
+/// judged after the FLUSHALL and before the flush sees that its store is gone. The flush is abandoned and counts no
+/// dropped value.
+///
+/// (What holds them is the FLUSHALL's pending table removal as much as the changed generation: a FLUSHALL that
+/// drops a frozen store always asks for a removal, and only the flusher, busy with this flush, carries it out. So
+/// the two checks of `judge_expired` cannot be told apart here; without both, the stores' own refusal counts the
+/// values as kept, which this test refuses.)
+#[test_case]
+fn expiry_a_flush_holds_what_it_judges_after_a_flushall_dropped_its_store() {
+    // Values of two pages each: more than the `IO_PAGES` of one table write.
+    const PLAIN: usize = lsm::IO_PAGES / 2 + 8;
+    const TIMED: usize = 100;
+    let _s = Session::start();
+    hold_compactions();
+    let me = get_cpu_id();
+    let at = time::wall::wall_ms() + HOUR;
+    // In key order: the plain values, then the timed ones.
+    let (plain, timed) = (keys_of(me, PLAIN, "exp-gen-a"), keys_of(me, TIMED, "exp-gen-b"));
+    for chunk in plain.chunks(8) {
+        let mut s = Script::default();
+        for key in chunk {
+            s.add(&[b"SET", key, &[b'g'; 5000]], OK);
+        }
+        s.run("SET");
+    }
+    let items: Vec<(&[u8], &[u8], u64)> = timed.iter().map(|key| (key.as_slice(), &b"val"[..], at)).collect();
+    put_timed(&items);
+    // Its reply waits for the log: every record is durable, the flusher waits for none.
+    expect(&cmd(&[b"DEL", &keys_of(me, 1, "exp-gen-none")[0]]), &int(0), "DEL");
+    advance_to(at);
+    let before = lsm_info(me);
+    assert_eq!((before.frozen, before.tables), (0, 0), "{before:?}");
+    freeze(me);
+    flushall_at_the_first_wait_of_the_flush(me);
+    let i = wait_for(me, "the FLUSHALL's end", |i| i.tables == 0 && i.frozen == 0 && !i.drop_tables && !i.flushing);
+    assert_eq!(i.stats.flushes_dropped, before.stats.flushes_dropped + 1, "the flush was not abandoned: {i:?}");
+    assert_eq!(i.stats.flushes, before.stats.flushes, "{i:?}");
+    let (flushed, compacted, kept, held) = drops_since(&before.stats, &i.stats);
+    assert_eq!((flushed, compacted), (0, 0), "an abandoned flush counted drops: {i:?}");
+    assert_eq!(kept, 0, "entries of a dropped store were judged against the stores after the FLUSHALL: {i:?}");
+    assert_eq!(held, TIMED as u64, "the expired values, all judged after the FLUSHALL: {i:?}");
+    let gone = [cmd(&[b"GET", &timed[0]]), cmd(&[b"GET", &plain[0]]), cmd(&[b"DBSIZE"])].concat();
+    expect(&gone, &[NIL, NIL, &int(0)[..]].concat(), "after the FLUSHALL");
+    restart(&[me]);
+    expect(&gone, &[NIL, NIL, &int(0)[..]].concat(), "after the restart");
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// A FLUSHALL after a flush finished its table and before its commit: the flush commits what it decided before (its
+/// expired values as tombstones, counted), and the removal takes that table with the others. Nothing comes back, the
+/// older copies in the older table included, also after a restart.
+#[test_case]
+fn expiry_a_flush_past_its_finish_commits_its_tombstones_and_a_flushall_removes_them() {
+    let _s = Session::start();
+    hold_compactions();
+    let me = get_cpu_id();
+    for c in [me, (me + 1) % cpu_count()] {
+        let what = &format!("core {c}");
+        let at = time::wall::wall_ms() + HOUR;
+        let k = keys_of(c, 4, "exp-commit");
+        let mut s = Script::default();
+        for key in &k {
+            s.add(&[b"SET", key, b"old"], OK);
+        }
+        s.run(what);
+        flush_to_tables(&[c]);
+        put_timed(&[(&k[0], b"new", at), (&k[1], b"new", at), (&k[2], b"new", at)]);
+        expect(&cmd(&[b"SET", &k[3], b"new"]), OK, what);
+        advance_to(at);
+        let before = lsm_info(c);
+        assert_eq!((before.tables, before.frozen), (1, 0), "{what}: {before:?}");
+        lsm::COMMIT_HOLD[c].store(true, Ordering::SeqCst);
+        freeze(c);
+        until(&mut [], &mut Shared::new(), "the flush to reach its commit", |_| {
+            lsm::COMMIT_WAITING[c].load(Ordering::SeqCst)
+        });
+        // Its table is built and finished: the three values were judged. Nothing is counted before the commit.
+        let built = lsm_info(c);
+        assert_eq!(drops_since(&before.stats, &built.stats), (0, 0, 0, 0), "{what}: {built:?}");
+        expect(&cmd(&[b"FLUSHALL"]), OK, what);
+        let waiting = lsm_info(c);
+        assert!(waiting.drop_tables && waiting.flushing && waiting.tables == 1, "{what}: {waiting:?}");
+        assert!(lsm::COMMIT_WAITING[c].load(Ordering::SeqCst), "{what}: the flush went on under its hold");
+        lsm::COMMIT_HOLD[c].store(false, Ordering::SeqCst);
+        let i = wait_for(c, "the FLUSHALL's end", |i| i.tables == 0 && i.frozen == 0 && !i.drop_tables && !i.flushing);
+        // Committed, not abandoned, with its three tombstones; then removed with the older table.
+        assert_eq!(i.stats.flushes, before.stats.flushes + 1, "{what}: {i:?}");
+        assert_eq!(i.stats.flushes_dropped, before.stats.flushes_dropped, "{what}: {i:?}");
+        assert_eq!(drops_since(&before.stats, &i.stats), (3, 0, 0, 0), "{what}: {i:?}");
+        assert!(i.stats.removals > before.stats.removals && !i.broken, "{what}: {i:?}");
+        let mut gone = Script::default();
+        for key in &k {
+            gone.add(&[b"GET", key], NIL);
+        }
+        gone.add(&[b"DBSIZE"], &int(0));
+        gone.run(what);
+        restart(&[c]);
+        let r = lsm_info(c);
+        assert_eq!((r.tables, r.frozen), (0, 0), "{what}, restarted: {r:?}");
+        gone.run(&format!("{what}, after the restart"));
+    }
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// A compaction that is abandoned counts the values it kept (the questions are counted step by step) and no dropped
+/// value (those are counted at a commit). The compaction is paused after its begin; a FLUSHALL removes its inputs;
+/// two of its keys are written again; released, it merges (two expired values have a memtable entry now, the third
+/// has none and would go) and finds its inputs gone when it comes to commit.
+#[test_case]
+fn expiry_a_compaction_abandoned_after_a_flushall_counts_what_it_kept_and_no_drops() {
+    let _s = Session::start();
+    hold_compactions();
+    let me = get_cpu_id();
+    for c in [me, (me + 1) % cpu_count()] {
+        let what = &format!("core {c}");
+        let at = time::wall::wall_ms() + HOUR;
+        let k = keys_of(c, 4, "exp-stale");
+        put_timed(&[(&k[0], b"val", at), (&k[1], b"val", at), (&k[2], b"val", at)]);
+        expect(&cmd(&[b"SET", &k[3], b"plain"]), OK, "SET");
+        flush_to_tables(&[c]);
+        advance_to(at);
+        pause_in_a_compaction(c);
+        expect(&cmd(&[b"FLUSHALL"]), OK, what);
+        let removed = wait_for(c, "the table removal", |i| i.tables == 0 && !i.drop_tables);
+        assert!(removed.compacting, "{what}: the compaction ended before the FLUSHALL: {removed:?}");
+        let mut s = Script::default();
+        s.add(&[b"SET", &k[0], b"again"], OK).add(&[b"SET", &k[1], b"again"], OK);
+        s.run(what);
+        let before = lsm_info(c);
+        assert!(before.compacting && !before.drop_tables, "{what}: {before:?}");
+        lsm::COMPACT_PAUSE[c].store(false, Ordering::SeqCst);
+        let i = wait_for(c, "the compaction's end", |i| !i.compacting);
+        assert_eq!(i.stats.compactions_stale, before.stats.compactions_stale + 1, "{what}: not abandoned: {i:?}");
+        assert_eq!(i.stats.compactions, before.stats.compactions, "{what}: {i:?}");
+        assert_eq!(drops_since(&before.stats, &i.stats), (0, 0, 2, 0), "{what}: {i:?}");
+        assert!(i.tables == 0 && !i.broken, "{what}: {i:?}");
+        let mut check = Script::default();
+        check.add(&[b"GET", &k[0]], &bulk(b"again")).add(&[b"GET", &k[1]], &bulk(b"again"));
+        check.add(&[b"GET", &k[2]], NIL).add(&[b"GET", &k[3]], NIL).add(&[b"DBSIZE"], &int(2));
+        check.run(what);
+        restart(&[c]);
+        check.run(&format!("{what}, after the restart"));
+        // The next core's FLUSHALL must find nothing here.
+        expect(&cmd(&[b"FLUSHALL"]), OK, what);
+        wait_for(c, "the second FLUSHALL's end", |i| i.tables == 0 && !i.drop_tables && i.frozen == 0);
+    }
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// A compaction that sees at a yield that a FLUSHALL came is abandoned there, with what it refused until then
+/// counted (as held: the FLUSHALL's table removal waits) and no dropped value. A compaction yields after
+/// `COMPACT_STEP` entries merged in one step without a page to write: here its first entries are three expired
+/// values, written as they are for the pending removal, and then tombstones that go (nothing lies below), more than
+/// a step's worth.
+#[test_case]
+fn expiry_a_compaction_stale_at_a_yield_counts_what_it_held_and_no_drops() {
+    const DELS: usize = lsm::COMPACT_STEP + 88;
+    let _s = Session::start();
+    hold_compactions();
+    let me = get_cpu_id();
+    for c in [me, (me + 1) % cpu_count()] {
+        let what = &format!("core {c}");
+        let at = time::wall::wall_ms() + HOUR;
+        // In key order: the timed keys, then the deleted ones.
+        let (timed, dels) = (keys_of(c, 3, "exp-yield-a"), keys_of(c, DELS, "exp-yield-b"));
+        // A table, so that a DEL leaves a tombstone in the memtable.
+        expect(&cmd(&[b"SET", &keys_of(c, 1, "exp-yield-c")[0], b"older"]), OK, what);
+        flush_to_tables(&[c]);
+        put_timed(&[(&timed[0], b"val", at), (&timed[1], b"val", at), (&timed[2], b"val", at)]);
+        for chunk in dels.chunks(64) {
+            let mut s = Script::default();
+            for key in chunk {
+                s.add(&[b"SET", key, b"x"], OK).add(&[b"DEL", key], &int(1));
+            }
+            s.run(what);
+        }
+        flush_to_tables(&[c]);
+        advance_to(at);
+        let tables = lsm_info(c);
+        assert_eq!((tables.l0, tables.entries, tables.tombstones), (2, DELS as u64 + 4, DELS as u64), "{what}");
+        pause_in_a_compaction(c);
+        lsm::DROP_HOLD[c].store(true, Ordering::SeqCst);
+        expect(&cmd(&[b"FLUSHALL"]), OK, what);
+        let before = lsm_info(c);
+        assert!(before.drop_tables && before.compacting && before.tables == 2, "{what}: {before:?}");
+        lsm::COMPACT_PAUSE[c].store(false, Ordering::SeqCst);
+        let i = wait_for(c, "the compaction's end", |i| !i.compacting);
+        assert_eq!(i.stats.compactions_stale, before.stats.compactions_stale + 1, "{what}: not abandoned: {i:?}");
+        assert_eq!(i.stats.compactions, before.stats.compactions, "{what}: it committed: {i:?}");
+        assert_eq!(drops_since(&before.stats, &i.stats), (0, 0, 0, 3), "{what}: {i:?}");
+        // Its inputs are as they were; the removal is still to come.
+        assert!(i.drop_tables && i.tables == 2 && i.entries == tables.entries && !i.broken, "{what}: {i:?}");
+        lsm::DROP_HOLD[c].store(false, Ordering::SeqCst);
+        run_on(c, kick_flusher_here, 0).expect("run_on");
+        let i = wait_for(c, "the table removal", |i| i.tables == 0 && !i.drop_tables);
+        assert!(!i.broken, "{what}: {i:?}");
+        expect(&[cmd(&[b"GET", &timed[0]]), cmd(&[b"DBSIZE"])].concat(), &[NIL, &int(0)[..]].concat(), what);
+    }
+    wait_quiet(&mut [], &mut Shared::new());
 }

@@ -2284,3 +2284,48 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
     all caught. Not tested: a one-key read from the device exactly at the boundary (it would race the real clock).
   - Seen once: the host test `open_and_echo_classify_refusals_mismatches_and_echoes` (`xtask/src/e2e.rs`) failed
     with EINTR on its probe read, then passed 6 of 6.
+
+### 8.2b-iii Drops
+
+- [x] **8.2b-iii Drops** (kernel; `crates/kv`: `to_table` takes the store being flushed). Flush and compaction turn
+  an expired value into a tombstone under ADR 0013's rule; a cleanup's worth still counts no expired entries
+  (8.2b-iv, split off this task with the baseline and the timer).
+  - The rule, checked in one synchronous stretch with the decision (`lsm.rs`, module docs "Expiry"): expired by the
+    core's cached time, no (newer) memtable entry for the key, no FLUSHALL waiting for its table removal. A refusal
+    keeps the value. A decision to drop stays right until the commit: the clock never goes back, so no later command
+    sees the value alive or logs a record relative to it.
+  - Flush (`flush_value`, `judge_expired`): each expired entry is judged once, before its first add, and the answer is
+    kept across that add's retries. `Memtables::to_table` answers only for the oldest frozen store (pointer
+    identity), so a store a FLUSHALL dropped is never judged against the stores after it. The pending-removal check
+    is a defence here: nothing freezes while a removal waits.
+  - Compaction (`Drops`, an `lsm::ExpiryRule` built for every step inside the step's borrow): the time and
+    `drop_tables` of that moment; it asks the store per expired key. The removal check is needed although a FLUSHALL
+    makes a compaction stale: staleness is looked at only at a yield, and a small compaction (or a cleanup's range)
+    that began before the FLUSHALL commits without one; a crash before the FLUSHALL's record is durable would
+    replay a relative record without its base.
+  - Borrow order: the LSM state may hold the store's borrow inside its own, never the other way round (written at
+    both helpers).
+  - Counters: `flush_expired`, `compact_expired` (committed work), `expiry_kept`, `expiry_held` (refusals; they count
+    questions, also of work abandoned later).
+  - Speed (`bench --wal on`, old and new alternating, three rounds; no key has an expiry, so this is the cost for
+    the others: one compare per flushed entry): the medians agree in every GET and PING case (GET P16 with 12
+    clients 184.5 and 184.5 thousand/s, over 500k keys 165.4 and 165.4) and the fill of 400k keys, where the flushes
+    run, took 30.3 to 31.3 s old and 30.1, 31.1 and 45.2 s new. That one new round was slow throughout (SET P16 with
+    8 clients 5.5 thousand/s against 9.8 old, 8.5 and 10.6 in the other two), also in SET cases that ran no flush
+    or compaction, where none of the changed code runs: taken as the host's disk. The timed cases themselves run no
+    flush.
+  - Tests (`kernel/src/kv/tests/expiry.rs`, 19 new; `crates/kv/tests/expiry.rs`): drops by a flush and by
+    a compaction, with the older copy still hidden after a restart; a PERSIST or an APPEND in a memtable keeps the
+    base through a flush, a compaction and a compaction after a reboot (a restart then reads the right value: with
+    the rule broken the key is lost, or the APPEND reads as its own bytes); a FLUSHALL waiting (log held, the
+    compaction commits, the log fails, restart), a second FLUSHALL, one after a flush's finish, a compaction stale
+    at a yield; a cleanup in merge and in shadow mode; a value larger than a page across the add's retries; the
+    boundary (`now == expiry`) and the cached time against the fresh clock in a flush. Mutations: 6 by the
+    implementer, 8 by the test engineer; one survived as equivalent (the generation check in `judge_expired`:
+    `drop_tables` is set alongside, and `to_table`'s identity check backs it).
+  - Not tested in the kernel: a flush that starts over in a larger extent with expired entries (no kernel test
+    reaches `Flush::restart`); the cached time against the fresh clock in a compaction (every merge step follows a
+    device read); judging again at an output split (host only, `crates/lsm/tests/expiry_merge.rs`).
+  - Known, not fixed: a split flush part's filter is sized before values become tombstones (`flush.rs`; the
+    false-positive rate only).
+  - Follow-up for 8.3: TTL commands in the e2e crash loop, the first end-to-end test of this rule.

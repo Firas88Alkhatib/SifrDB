@@ -17,7 +17,7 @@ use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 
 use common::{Disk, Lsm, Rng, WAL_BATCH, config, h};
 use kv::{
-    KvError, Log, Memtables,
+    KvError, Log, Memtables, Store,
     exec::{self, Args, Error, Exec, KeyList, Op, Outcome, TableState},
     gather::{GatherError, Reads, gather},
     mem::{FlushEntry, FreezeError, MAX_FROZEN},
@@ -116,6 +116,8 @@ counts! {
 /// A flush under way.
 struct Flushing {
     flush: Flush,
+    /// The store being flushed.
+    store: Rc<Store>,
     /// The store's entries in key order: hash, key, value.
     entries: Vec<(u64, Vec<u8>, Option<Val>)>,
     /// The next one to add.
@@ -471,7 +473,8 @@ impl Sim {
             Err(e) => panic!("{e:?}"),
         };
         let expiring = (plan.expiring, 0);
-        self.flushing = Some(Flushing { flush, entries, at: 0, cp, expiring, finished: false, stale: false });
+        self.flushing =
+            Some(Flushing { flush, store: store.clone(), entries, at: 0, cp, expiring, finished: false, stale: false });
     }
 
     /// Up to `steps` steps of the running flush (begins one if none runs): each writes, or judges and adds an entry,
@@ -495,7 +498,7 @@ impl Sim {
                 let value =
                     v.as_ref().map_or(Lookup::Deleted, |(data, expiry)| Lookup::Value { data, expiry: *expiry });
                 let e = FlushEntry { hash: *hash, key, value };
-                let to = self.mem.to_table(&e, self.now);
+                let to = self.mem.to_table(&f.store, &e, self.now);
                 if to != value {
                     assert_eq!(to, Lookup::Deleted);
                     assert!(value.is_expired(self.now));

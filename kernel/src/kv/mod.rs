@@ -197,7 +197,8 @@ fn setup_store(cap: usize) -> u64 {
     1
 }
 
-/// Runs `f` on this core's memtables; `None` before `init` (or on a core without one).
+/// Runs `f` on this core's memtables; `None` before `init` (or on a core without one). Borrow order: `f` must not
+/// borrow the LSM state (`lsm`'s `LsmCell::with` may hold this borrow inside its own, never the other way round).
 #[inline]
 pub(crate) fn with_store<R>(f: impl FnOnce(&mut Memtables) -> R) -> Option<R> {
     let p = STORES.get(get_cpu_id())?.load(Ordering::Acquire);

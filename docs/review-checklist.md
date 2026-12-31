@@ -199,3 +199,10 @@ these issues are fixed before review instead of after it. Add an item when a rev
   again where it is used.
 - A copy or allocation made before a judgment that can make it unnecessary (expired, absent) moves after the judgment,
   on every path (disk, cache, MGET).
+- A test that asserts "nothing was dropped (or committed)" also asserts that the operation ran to its end: an
+  abandoned compaction or flush drops nothing either.
+- A design names the call chain that reaches each check; a check that only a test hook can reach is marked as a
+  defence, in the design and in its comment.
+- A test that steers a policy branch through geometry (room, reserve, target size) takes the thresholds from the code,
+  not from a formula derived again, and asserts which branch ran.
+- Two borrows that assert on re-entry and nest (the LSM state, the store) have one order, written at both helpers.

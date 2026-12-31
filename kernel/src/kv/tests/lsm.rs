@@ -64,7 +64,7 @@ pub(super) fn freeze_at_all(bytes: usize) {
 }
 
 /// Reactor passes on this core until `ok(core c's state)` (20 s at most); that state.
-fn wait_for(c: usize, what: &str, ok: impl Fn(&LsmInfo) -> bool) -> LsmInfo {
+pub(super) fn wait_for(c: usize, what: &str, ok: impl Fn(&LsmInfo) -> bool) -> LsmInfo {
     let deadline = time::now() + Duration::from_secs(20);
     loop {
         let i = lsm_info(c);

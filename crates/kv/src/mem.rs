@@ -15,8 +15,8 @@
 //!
 //! **Expiry** (ADR 0013). An expired value reads as absent and hides older copies like a tombstone. A log record still
 //! needed may be relative to it, though, so a flush or a compaction may drop it only while no (newer) memtable has an
-//! entry for its key: [`Memtables::to_table`] decides for the store being flushed, [`Memtables::has_entry`] is the
-//! compaction's question (`lsm::ExpiryRule::may_drop`).
+//! entry for its key: [`Memtables::to_table`] decides for the store being flushed (the oldest frozen one, and only
+//! that one), [`Memtables::has_entry`] is the compaction's question (`lsm::ExpiryRule::may_drop`).
 //!
 //! **Merge scans** ([`scan`](crate::scan)) freeze the active store when they begin (if it has entries), so a scan
 //! reads only immutable stores, which it holds (`Rc`) until it ends, and the tables of its `lsm::Version`. Nothing in
@@ -154,16 +154,27 @@ impl Memtables {
         active.find(hash, key).is_some() || frozen.iter().any(|f| f.find(hash, key).is_some())
     }
 
-    /// What the flush of the oldest frozen store ([`to_flush`](Self::to_flush)) writes for its entry `e`: a tombstone
-    /// for a value expired at `now`, unless a newer memtable has an entry for the key (module docs, "Expiry"); else
-    /// the entry as it is. Ask when the entry is written, with the clock the commands judge by, and not while a
-    /// FLUSHALL waits for its table removal to be durable: it removed the memtable entries this rule looks for.
-    pub fn to_table<'f>(&self, e: &FlushEntry<'f>, now: u64) -> Lookup<'f> {
-        let newer = self.frozen.get(1..).unwrap_or_default();
-        if e.value.is_expired(now) && !Memtables::any_entry(&self.active, newer, e.hash, e.key) {
-            return Lookup::Deleted;
+    /// What the flush of the frozen store `of` writes for its entry `e`: a tombstone for a value expired at `now`,
+    /// unless a newer memtable has an entry for the key (module docs, "Expiry"); else the entry as it is. Only the
+    /// oldest frozen store ([`to_flush`](Self::to_flush)) is judged, by identity: for any other store (one a FLUSHALL
+    /// dropped, one already [`flushed`](Self::flushed), a newer frozen one) the stores here are not the ones newer
+    /// than it, and the answer is the entry as it is, which is always right. The caller holds `of` (its `Rc`) while
+    /// it flushes it, so its address names no other store meanwhile. Ask when the entry is written, with the clock
+    /// the commands judge by, and not while a FLUSHALL waits for its table removal to be durable: it removed the
+    /// memtable entries this rule looks for.
+    pub fn to_table<'f>(&self, of: &Store, e: &FlushEntry<'f>, now: u64) -> Lookup<'f> {
+        if !e.value.is_expired(now) {
+            return e.value;
         }
-        e.value
+        match self.frozen.split_first() {
+            Some((oldest, newer))
+                if core::ptr::eq(Rc::as_ptr(oldest), of)
+                    && !Memtables::any_entry(&self.active, newer, e.hash, e.key) =>
+            {
+                Lookup::Deleted
+            }
+            _ => e.value,
+        }
     }
 
     /// The key's state at `now` below the active store as far as memory knows: `Some` from the newest frozen store that
@@ -368,6 +379,11 @@ impl<'f> FlushOrder<'f> {
             max_lsn,
             checkpoint,
         })
+    }
+
+    /// The store being flushed ([`Memtables::to_table`] takes it).
+    pub fn store(&self) -> &'f Store {
+        self.store
     }
 
     /// The entries in key order (strictly ascending: keys are unique), for `lsm::Flush::add`; `None` until sorted.

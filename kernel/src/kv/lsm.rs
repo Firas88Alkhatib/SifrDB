@@ -114,6 +114,39 @@
 //! follow), then `compacted L<a> into L<b>: ...; table area <used>/<total> pages, levels <p> pages, L0 <n> tables`
 //! or `... abandoned (<why>)`; xtask's crash loop anchors kills on them.
 //!
+//! # Expiry
+//!
+//! A flush and a compaction turn an expired value into a tombstone (which then goes like any tombstone) under ADR
+//! 0013's rule, checked at that moment on this core, with no `await` between the checks and the decision:
+//!
+//! 1. the value is expired by this core's cached time (`reactor::now_ms`, the one the commands judge by; never a
+//!    fresher one: a command of this pass may just have seen the value alive and logged a record relative to it);
+//! 2. no memtable has an entry for the key (a flush: none newer than the store it flushes), since a relative record
+//!    (APPEND, a changed expiry) still in the log builds on the value and left an entry there; in the kernel a record
+//!    is appended and applied to the store in one synchronous stretch, so the entry is there whenever the record is;
+//! 3. no FLUSHALL waits for its table removal to be durable (`drop_tables`): it emptied the memtables, yet a crash
+//!    before its record is durable replays the records before it, with their bases.
+//!
+//! A refusal keeps the value as it is, which is always right. A decision to drop stays right until the table's
+//! commit: the clock never goes back, so no later command sees the value alive and none logs a record relative to
+//! it; before the commit the log (a flush) or the inputs (a compaction) still hold the value.
+//!
+//! - **Flush** (`flush_value`): each expired entry is judged once, before its first `Flush::add`, and the answer is
+//!   kept across that add's retries; a flush that starts over in a larger extent judges every entry again.
+//!   `Memtables::to_table` answers for the oldest frozen store only, so a store that a FLUSHALL dropped is never
+//!   judged against the stores that came after it; such a flush is abandoned before it finishes anyway (one already
+//!   past its finish commits what it decided before, and the removal takes its table). No frozen store exists with
+//!   a removal pending outside the tests (no freeze happens then), so (3) is a defence here.
+//! - **Compaction** ([`Drops`]): a rule built for every step inside the step's borrow of the engine, with the time
+//!   and `drop_tables` of that moment; it asks the store per expired key (the engine is borrowed: it borrows only
+//!   the store). (3) is needed although a FLUSHALL makes a compaction stale: staleness is looked at only where a
+//!   compaction yields, and a small one (or a cleanup's range) that began before the FLUSHALL merges and commits
+//!   without yielding.
+//!
+//! Counters ([`LsmStats`]): `flush_expired`, `compact_expired` (values that became tombstones in committed flushes,
+//! compactions and cleanup steps), `expiry_kept` and `expiry_held` (refusals by (2) and by (3); they count questions:
+//! a flush that starts over and a compaction that splits an output ask again).
+//!
 //! # Block cache
 //!
 //! One `lsm::BlockCache` per core (`Engine::set_cache`, charged with the heap's `footprint`), of fw_cfg
@@ -139,14 +172,14 @@ use core::{
 };
 
 use ::lsm::{
-    BlockCache, CachedStep, Checkpoint, CommitError, CompactError, CompactStep, Compaction, Engine, FlushError, Found,
-    KeepAll, LevelConfig,
+    BlockCache, CachedStep, Checkpoint, CommitError, CompactError, CompactStep, Compaction, Engine, ExpiryRule,
+    FlushError, Found, LevelConfig, Lookup,
 };
 use ::wal::superblock::Superblock;
 use kvstore::{
     Memtables,
     exec::{Known, TableState},
-    mem::MAX_FROZEN,
+    mem::{FlushEntry, MAX_FROZEN},
     scan::{Scan, ScanError, ScanStep},
     value::expired,
 };
@@ -345,6 +378,16 @@ pub struct LsmStats {
     pub cache_misses: u64,
     pub cache_inserts: u64,
     pub cache_evictions: u64,
+    /// Expired values that became tombstones in flushes that committed (module docs, "Expiry").
+    pub flush_expired: u64,
+    /// The same in committed compactions and cleanup steps (written as tombstones or dropped with them).
+    pub compact_expired: u64,
+    /// Expired values a flush or a compaction kept as they are because a memtable has an entry for the key. Counts
+    /// questions, not entries (a flush that starts over in a larger extent and a compaction that splits an output
+    /// ask again), also of flushes and compactions abandoned later.
+    pub expiry_kept: u64,
+    /// The same, kept because a FLUSHALL waits for its table removal (also a flush whose store a FLUSHALL dropped).
+    pub expiry_held: u64,
 }
 
 struct LsmCore {
@@ -628,6 +671,8 @@ struct LsmCell {
 }
 
 impl LsmCell {
+    /// Runs `f` on this core's engine state. Borrow order: `f` may borrow the store inside (`kv::with_store`; a
+    /// flush's and a compaction's expiry rule do), never the other way round.
     fn with<R>(&self, f: impl FnOnce(&mut LsmCore) -> R) -> Option<R> {
         assert!(!self.lent.replace(true), "kv: LSM state re-entered on CPU {}", get_cpu_id());
         // SAFETY: `lent` was false, so this is the only reference to the state; it ends before `lent` is cleared.
@@ -796,6 +841,10 @@ pub(crate) static PIECE_FAIL: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(
 /// Test hook: the full state's floor in pages instead of `LsmCore::full_floor`'s (per core, 0: off).
 #[cfg(test)]
 pub(crate) static FLOOR_PAGES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Test counter: adds a core's flushes tried again after writing the pages the entry before staged
+/// (`FlushError::Pending` in `build_table`).
+#[cfg(test)]
+pub(crate) static FLUSH_PENDING: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Admission and freezing
@@ -1003,6 +1052,12 @@ pub(crate) fn after_flush_all() {
     let lsn = wal::freeze_point().map_or(0, |(_, lsn)| lsn);
     debug_assert!(!dropped || lsn != 0, "kv: a FLUSHALL dropped tables without a log record");
     with_core(|l| {
+        // Tables exist only below older data or with a removal pending: a compaction's rule holds expired values
+        // by `drop_tables` alone (module docs, "Expiry"), which rests on it.
+        debug_assert!(
+            dropped || l.drop_tables || l.engine.version().tables().is_empty(),
+            "kv: a FLUSHALL found tables that no memtable knew of and no removal waits for"
+        );
         l.close_window();
         l.ncps = 0;
         l.frozen_charged = 0;
@@ -1699,19 +1754,20 @@ async fn flush_one(cell: &LsmCell, pages: &mut Pages) {
         cell.with(|l| flush.abandon(&mut l.engine));
     };
     let mut batch = Batch { lba: 0, n: 0 };
-    let bytes = match build_table(cell, &order, &mut flush, &mut batch, pages, generation, headroom).await {
-        Ok(bytes) => bytes,
-        Err(stop) => {
-            abandon(cell, flush);
-            match stop {
-                Some(why) => fail(cell, why),
-                None => {
-                    cell.with(|l| l.stats.flushes_dropped += 1);
+    let Built { bytes, expired } =
+        match build_table(cell, &order, &mut flush, &mut batch, pages, generation, headroom).await {
+            Ok(built) => built,
+            Err(stop) => {
+                abandon(cell, flush);
+                match stop {
+                    Some(why) => fail(cell, why),
+                    None => {
+                        cell.with(|l| l.stats.flushes_dropped += 1);
+                    }
                 }
+                return;
             }
-            return;
-        }
-    };
+        };
     let table = flush.pages();
     #[cfg(test)]
     while COMMIT_HOLD[get_cpu_id()].load(Ordering::Relaxed) {
@@ -1754,6 +1810,7 @@ async fn flush_one(cell: &LsmCell, pages: &mut Pages) {
         s.flushes += 1;
         s.flushed_entries += entries;
         s.flushed_bytes += bytes;
+        s.flush_expired += expired;
         s.table_pages += table;
         s.flush_ns += took;
         s.flush_max_ns = s.flush_max_ns.max(took);
@@ -1784,10 +1841,70 @@ async fn flush_one(cell: &LsmCell, pages: &mut Pages) {
     }
 }
 
+/// What [`build_table`] wrote: the bytes of keys and values, and the expired values it wrote as tombstones.
+struct Built {
+    bytes: u64,
+    expired: u64,
+}
+
+/// What a flush of generation `generation` writes for entry `e` of its store (module docs, "Expiry"): a tombstone
+/// for a value that has expired by this core's cached time, unless a FLUSHALL came since the flush began or waits for
+/// its table removal (counted in `expiry_held`), or a newer memtable has an entry for the key (`expiry_kept`); else
+/// the entry as it is. One synchronous stretch: the time, the checks and the answer belong together. A value that
+/// became a tombstone is counted in `expired`. An entry without an expiry costs one compare.
+#[inline]
+fn flush_value<'f>(
+    cell: &LsmCell,
+    order: &kvstore::FlushOrder<'f>,
+    e: &FlushEntry<'f>,
+    generation: u64,
+    expired: &mut u64,
+) -> Lookup<'f> {
+    if !matches!(e.value, Lookup::Value { expiry: 1.., .. }) {
+        return e.value;
+    }
+    let now = reactor::now_ms();
+    if !e.value.is_expired(now) {
+        return e.value;
+    }
+    let to = judge_expired(cell, order, e, generation, now);
+    // `e` is a value: a tombstone here is that value, dropped.
+    *expired += u64::from(matches!(to, Lookup::Deleted));
+    to
+}
+
+/// [`flush_value`] for a value that has expired at `now`, this core's cached time.
+#[inline(never)]
+fn judge_expired<'f>(
+    cell: &LsmCell,
+    order: &kvstore::FlushOrder<'f>,
+    e: &FlushEntry<'f>,
+    generation: u64,
+    now: u64,
+) -> Lookup<'f> {
+    cell.with(|l| {
+        // The generation: a FLUSHALL dropped the store (the flush is abandoned at its next look; `to_table` would
+        // refuse too, by the store's identity). `drop_tables` is a defence only: no frozen store exists while a
+        // removal waits, since nothing freezes then (only the tests' `freeze_now_here` does).
+        if l.generation != generation || l.drop_tables {
+            l.stats.expiry_held += 1;
+            return e.value;
+        }
+        // The engine's borrow holds the store's inside it, as a compaction's rule does (`Drops`).
+        let to = super::with_store(|m| m.to_table(order.store(), e, now)).unwrap_or(e.value);
+        if !matches!(to, Lookup::Deleted) {
+            l.stats.expiry_kept += 1;
+        }
+        to
+    })
+    .unwrap_or(e.value)
+}
+
 /// Adds the sorted store's entries to `flush` and finishes it (its last pages staged or gathered into `batch`); a
 /// table that outgrows its extent (`FlushError::Outgrown`) starts over in a larger one (in the headroom too if
-/// `headroom`: the flush began there). Returns the bytes of keys and
-/// values; `Err(None)` when a FLUSHALL or a restart dropped the store meanwhile. On an error the caller abandons the
+/// `headroom`: the flush began there). An expired value may go in as a tombstone ([`flush_value`]: judged once per
+/// entry, before its first add; a table that starts over judges every entry again). Returns what the last pass
+/// wrote; `Err(None)` when a FLUSHALL or a restart dropped the store meanwhile. On an error the caller abandons the
 /// flush.
 async fn build_table(
     cell: &LsmCell,
@@ -1797,21 +1914,24 @@ async fn build_table(
     pages: &mut Pages,
     generation: u64,
     headroom: bool,
-) -> Result<u64, Option<FlushFail>> {
+) -> Result<Built, Option<FlushFail>> {
     let current = |cell: &LsmCell| cell.with(|l| l.generation == generation && !l.stop).unwrap_or(false);
     let no_space = |needed, largest| Some(FlushFail::NoSpace { needed, largest });
     // Once per extent.
     loop {
         let Some(entries) = order.entries() else { return Err(Some("no sorted entries".into())) };
-        let mut bytes = 0u64;
+        let (mut bytes, mut expired) = (0u64, 0u64);
         let mut outgrown = false;
         'entries: for (n, e) in entries.enumerate() {
-            let (k, v) = (e.key, e.value);
+            // Decided here, once: the retries below (awaits) add what was decided.
+            let (k, v) = (e.key, flush_value(cell, order, &e, generation, &mut expired));
             bytes += (k.len() + v.stored_len()) as u64;
             loop {
                 match flush.add(k, v) {
                     Ok(()) => break,
                     Err(FlushError::Pending) => {
+                        #[cfg(test)]
+                        FLUSH_PENDING[get_cpu_id()].fetch_add(1, Ordering::Relaxed);
                         flush_io(cell, flush, batch, pages).await.map_err(Some)?;
                     }
                     Err(FlushError::Outgrown) => {
@@ -1840,10 +1960,12 @@ async fn build_table(
                 return Err(None);
             }
             match cell.with(|l| flush.finish(&mut l.engine)) {
-                Some(Ok(())) => return Ok(bytes),
+                Some(Ok(())) => return Ok(Built { bytes, expired }),
                 // An empty flush stages its commit here: a compaction's staged commit (`Busy`) or a full manifest
                 // leaves it waiting, and `flush_io` retries it (yields on `Busy`, forces a compaction on `Full`).
-                Some(Err(FlushError::Commit(CommitError::Busy | CommitError::Full))) => return Ok(bytes),
+                Some(Err(FlushError::Commit(CommitError::Busy | CommitError::Full))) => {
+                    return Ok(Built { bytes, expired });
+                }
                 Some(Err(FlushError::Outgrown)) => {}
                 Some(Err(FlushError::NoSpace { needed, largest })) => return Err(no_space(needed, largest)),
                 _ => return Err(Some("a flush could not finish".into())),
@@ -2120,6 +2242,7 @@ fn committed(cell: &LsmCell, done: &::lsm::CompactDone, took: u64, step: bool) {
         }
         s.compact_read_bytes += read;
         s.compact_written_bytes += written;
+        s.compact_expired += done.stats.expired;
         s.compact_ns += took;
         s.compact_max_ns = s.compact_max_ns.max(took);
         // More may be due; a refused flush tries again (and forces the next one if still refused: forced
@@ -2271,6 +2394,51 @@ impl Stop {
     }
 }
 
+/// When a compaction step may turn an expired value into a tombstone (module docs, "Expiry"; `lsm::ExpiryRule`):
+/// built for one step, inside that step's borrow of the engine, from this core's cached time and `drop_tables` at
+/// that moment. It asks the store, which nobody holds during a step (the compactor is a task of its own, and a step
+/// is synchronous); never the engine.
+struct Drops {
+    now: u64,
+    /// A FLUSHALL waits for its table removal: nothing goes.
+    hold: bool,
+    /// Questions refused because a memtable has the key, and because of `hold` (`LsmStats::expiry_kept`,
+    /// `expiry_held`).
+    kept: Cell<u64>,
+    held: Cell<u64>,
+}
+
+impl Drops {
+    fn new(l: &LsmCore) -> Drops {
+        Drops { now: reactor::now_ms(), hold: l.drop_tables, kept: Cell::new(0), held: Cell::new(0) }
+    }
+
+    /// Adds the step's refusals to the counters.
+    fn count(&self, s: &mut LsmStats) {
+        s.expiry_kept += self.kept.get();
+        s.expiry_held += self.held.get();
+    }
+}
+
+impl ExpiryRule for Drops {
+    fn now(&self) -> u64 {
+        self.now
+    }
+
+    fn may_drop(&self, key: &[u8]) -> bool {
+        if self.hold {
+            self.held.set(self.held.get() + 1);
+            return false;
+        }
+        // No store (it cannot be): keep.
+        let free = super::with_store(|m| !m.has_entry(super::hasher().hash(key), key)) == Some(true);
+        if !free {
+            self.kept.set(self.kept.get() + 1);
+        }
+        free
+    }
+}
+
 /// Steps compaction `c` to its end (module docs, "Compaction"): reads into `buf`, writes gathered from `pages`.
 async fn run_compaction(
     cell: &LsmCell,
@@ -2283,7 +2451,14 @@ async fn run_compaction(
     let mut committing = false;
     let mut t0 = time::now();
     let r = loop {
-        let step = cell.with(|l| c.step(&mut l.engine, COMPACT_STEP, &KeepAll)).ok_or(Stop::Stopped)?;
+        let step = cell
+            .with(|l| {
+                let rule = Drops::new(l);
+                let step = c.step(&mut l.engine, COMPACT_STEP, &rule);
+                rule.count(&mut l.stats);
+                step
+            })
+            .ok_or(Stop::Stopped)?;
         match step {
             Ok(CompactStep::Read { lba, blocks }) => {
                 #[cfg(test)]
@@ -3000,6 +3175,11 @@ pub(crate) struct LsmInfo {
     pub cached_blocks: usize,
     /// Pages of removed tables reads still hold.
     pub reclaiming: u64,
+    /// The entries of every table, and those that are tombstones.
+    pub entries: u64,
+    pub tombstones: u64,
+    /// Pages a flush of a full store takes (`LsmCore::flush_pages`): what a cleanup leaves free.
+    pub flush_pages: u64,
 }
 
 #[cfg(test)]
@@ -3027,5 +3207,8 @@ pub(crate) fn inspect() -> Option<LsmInfo> {
         headroom: l.engine.headroom(0),
         cached_blocks: l.engine.cache().len(),
         reclaiming: l.engine.reclaiming().map(|e| e.pages).sum(),
+        entries: l.engine.version().tables().iter().map(|t| t.meta().entries).sum(),
+        tombstones: l.engine.version().tables().iter().map(|t| t.meta().tombstones).sum(),
+        flush_pages: l.flush_pages(),
     })
 }
