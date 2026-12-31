@@ -51,15 +51,18 @@
 //!   the active store has room; DEL is accepted (logged and durable like any write) while the active store is under
 //!   its hard cap (`kv::MEMORY_CAP`, past its freeze size while a store waits) and the memory budget, and the log has
 //!   room for it and a FLUSHALL's record; with no store waiting, a DEL freezes the active store at its freeze size or
-//!   once its entries make the tombstones above the bottom level worth a cleanup (those a shadow-mode cleanup already
-//!   ran against left out; not when they are worth one without it); FLUSHALL always (it needs only log room) and
-//!   removes every table;
+//!   once its entries make the deletes above the bottom level worth a cleanup (`deletes_worth`: the tombstones, and
+//!   the entries of tables whose every expiry has passed by this core's cached time; the tables a shadow-mode cleanup
+//!   already ran against left out, whenever their entries expire: `lsm` compaction docs, "Baseline"; not when they are
+//!   worth one without it); FLUSHALL always (it needs only log room) and removes every table;
 //! - a flush the headroom refused may go into the headroom (`LevelConfig::headroom`) if at least half of it stays
 //!   free afterwards: so the stores that met the full area and the deletes behind them still reach the tables;
 //! - the compactor tries a cleanup first (picks only rewrite in a nearly full area, and do not drop what the deletes
-//!   free in the bottom level; one abandoned for room resumes where it stopped while the tables above stay); with
-//!   no compaction to run and no store waiting it freezes the active store (once worth a cleanup, as above) so its
-//!   deletes reach the tables;
+//!   free in the bottom level; a shadow-mode one abandoned for room resumes where it stopped while the tables above
+//!   and the bottom level stay, a merge-mode one starts over); with no compaction to run and no store waiting it
+//!   freezes the active store (once worth a cleanup, as above) so its deletes reach the tables. An expiry that
+//!   passes makes a cleanup worth it by time alone, but wakes nobody: the compactor looks again at the next change
+//!   (roadmap 8.2b-v adds the timer);
 //! - the state ends once the free pages hold the headroom (or the floor, if larger) plus a flush, after a compaction
 //!   or cleanup step commits, a flush, or a reclaim; or with a table removal (FLUSHALL); reads keep working.
 //!
@@ -434,11 +437,9 @@ struct LsmCore {
     /// commits (all its tables), a compaction commits, or a removal (FLUSHALL) ends: the stall holds again, so the
     /// next store waits and the compactor (woken by the commit) may try the cleanup the landed deletes are worth.
     stall_waived: bool,
-    /// The tombstones above the bottom level a shadow-mode cleanup last ran to its end against (they stay there):
-    /// the next cleanup waits for enough new ones (`Engine::cleanup_worth`). Lowered as compactions move them down.
-    cleaned: u64,
-    /// Where a cleanup abandoned partway stopped, with the tables above the bottom level it ran against
-    /// (`upper_tables`): one over the same tables resumes there (`Engine::begin_cleanup`'s `after`).
+    /// Where a shadow-mode cleanup abandoned partway stopped, with the tables above the bottom level it ran against
+    /// and that level (`upper_tables`): one over the same tables resumes there (`Engine::begin_cleanup`'s `after`).
+    /// (Which deletes a cleanup already ran against is the engine's to know: `Engine::cleanup_new`.)
     cleanup_resume: Option<(Upper, Vec<u8>)>,
     compactor: Option<Waker>,
     /// A table or manifest write failed: no more flushes until a restart.
@@ -838,6 +839,14 @@ pub(crate) static STRANDED: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(
 pub(crate) static PIECES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 #[cfg(test)]
 pub(crate) static PIECE_FAIL: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Test hook: a cleanup stops for want of room (`Stop::NoRoom`) right after this many of its steps committed (per
+/// core, 0: off; taken once): an abandoned pass with ranges done, as one whose next output found no room.
+#[cfg(test)]
+pub(crate) static CLEANUP_STOP_AFTER: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Test counter: the looks of a core's compactor at what to do (`compact_one`), whether or not one began something:
+/// a test that expects no cleanup shows with it that the compactor did look.
+#[cfg(test)]
+pub(crate) static COMPACT_RUNS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Test hook: the full state's floor in pages instead of `LsmCore::full_floor`'s (per core, 0: off).
 #[cfg(test)]
 pub(crate) static FLOOR_PAGES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -2045,6 +2054,8 @@ async fn compact_one(cell: &LsmCell, buf: &mut ReadBuf, pages: &mut Pages) {
         let force = core::mem::take(&mut l.compact_force);
         l.compact_want = false;
         #[cfg(test)]
+        COMPACT_RUNS[get_cpu_id()].fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
         let hooked = COMPACT_NOSPACE[get_cpu_id()].load(Ordering::Relaxed);
         #[cfg(not(test))]
         let hooked = false;
@@ -2107,8 +2118,6 @@ async fn compact_one(cell: &LsmCell, buf: &mut ReadBuf, pages: &mut Pages) {
     };
     let (level, out_level) = c.levels();
     let cleanup = c.cleanup();
-    // The tombstones above the bottom level it runs against: a shadow-mode pass leaves them there.
-    let against = if cleanup.is_some() { cell.with(|l| l.engine.cleanup_counts(0).0).unwrap_or(0) } else { 0 };
     let (inputs, in_pages) = cell
         .with(|l| {
             let v = l.engine.version();
@@ -2152,7 +2161,8 @@ async fn compact_one(cell: &LsmCell, buf: &mut ReadBuf, pages: &mut Pages) {
         Ok(done) => done,
         Err(stop) => {
             cell.with(|l| {
-                // A cleanup abandoned partway resumes where it stopped if the tables above stay (`begin_cleanup`).
+                // A shadow-mode cleanup abandoned partway resumes where it stopped if the tables above and the bottom
+                // level stay (`begin_cleanup`); a merge-mode one leaves no resume point.
                 if cleanup.is_some() {
                     l.cleanup_resume = c.cleanup_resume().and_then(|key| Some((upper_tables(l)?, key)));
                 }
@@ -2216,11 +2226,9 @@ async fn compact_one(cell: &LsmCell, buf: &mut ReadBuf, pages: &mut Pages) {
     };
     drop(c);
     let took = time::now().saturating_duration_since(t0).as_nanos() as u64;
-    if let Some(p) = done.cleanup {
-        cell.with(|l| {
-            l.cleanup_resume = None;
-            l.cleaned = if p.dropped { 0 } else { against };
-        });
+    if done.cleanup.is_some() {
+        // What it ran against the engine noted at its end (`lsm` compaction docs, "Baseline").
+        cell.with(|l| l.cleanup_resume = None);
     }
     committed(cell, &done, took, false);
 }
@@ -2300,34 +2308,44 @@ fn committed(cell: &LsmCell, done: &::lsm::CompactDone, took: u64, step: bool) {
     );
 }
 
-/// The tables above the deepest level holding tables (what a cleanup merges or drops against): largest id, count,
-/// sum of ids (ids are never reused, so equal values mean the same tables).
-type Upper = (u64, usize, u64);
+/// The tables above the deepest level holding tables (what a cleanup merges or drops against) and that level:
+/// largest id, count, sum of ids (ids are never reused, so equal values mean the same tables), the level (a
+/// compaction that moves the bottom level's tables one down leaves the tables above as they are).
+type Upper = (u64, usize, u64, usize);
 
 /// The [`Upper`] of the current version (`None`: no level below L0 holds tables).
 fn upper_tables(l: &LsmCore) -> Option<Upper> {
     let v = l.engine.version();
-    let bottom = (1..::lsm::LEVELS).rev().find(|&level| !v.level(level).is_empty())?;
+    let bottom = v.bottom()?;
     let above = v.tables().iter().filter(|t| usize::from(t.meta().level) < bottom);
     let max = above.clone().map(|t| t.id()).max().unwrap_or(0);
-    Some((max, above.clone().count(), above.map(|t| t.id()).fold(0u64, u64::wrapping_add)))
+    Some((max, above.clone().count(), above.map(|t| t.id()).fold(0u64, u64::wrapping_add), bottom))
 }
 
-/// Whether the tombstones above the bottom level, with `more` deletes yet to reach the tables, are worth a cleanup
-/// (`Engine::cleanup_worth`, less those the last shadow-mode cleanup ran against). Lowers that baseline when
-/// compactions moved tombstones down meanwhile.
-fn deletes_worth(l: &mut LsmCore, more: u64) -> bool {
-    let (tombstones, entries) = l.engine.cleanup_counts(0);
-    l.cleaned = l.cleaned.min(tombstones);
-    let new = (tombstones + more).saturating_sub(l.cleaned);
+/// Whether the deletes above the bottom level that no shadow-mode cleanup ran against yet, with `more` deletes yet
+/// to reach the tables, are worth a cleanup (`Engine::cleanup_new`, `Engine::cleanup_worth`). Deletes are the
+/// tombstones and the entries of tables whose every expiry has passed by this core's cached time: the time the
+/// commands judge by and the one the drop rule uses (`Drops`), so the count promises no drop the rule would refuse
+/// for the time. It runs per DEL on a full core (`admit`): one walk over the tables.
+fn deletes_worth(l: &LsmCore, more: u64) -> bool {
+    let (new, entries) = l.engine.cleanup_new(reactor::now_ms());
+    worth(new.saturating_add(more), entries)
+}
+
+/// The rule of `Engine::cleanup_worth`: `new` deletes for a bottom level of `entries`.
+fn worth(new: u64, entries: u64) -> bool {
     new > 0 && new.saturating_mul(::lsm::CLEANUP_DELETES) >= entries
 }
 
 /// Whether the active store's `entries` (deletes, while full) should freeze now to reach the tables: with them a
 /// cleanup is worth it and without them not yet (else one runs or is due already, and freezing would only add small
-/// tables).
-fn deletes_wait(l: &mut LsmCore, entries: u64) -> bool {
-    entries > 0 && deletes_worth(l, entries) && !deletes_worth(l, 0)
+/// tables). One walk over the tables (per DEL on a full core).
+fn deletes_wait(l: &LsmCore, entries: u64) -> bool {
+    if entries == 0 {
+        return false;
+    }
+    let (new, bottom) = l.engine.cleanup_new(reactor::now_ms());
+    worth(new.saturating_add(entries), bottom) && !worth(new, bottom)
 }
 
 /// Whether a store waits for a flush that cannot happen now: refused for room, or stalled.
@@ -2337,12 +2355,13 @@ fn flush_waits_now(l: &LsmCore) -> bool {
 
 /// Begins a cleanup that leaves a flush's room free, if one is worth it (`Ok(None)`: it does not apply).
 fn begin_cleanup(l: &mut LsmCore) -> Result<Option<Compaction>, CompactError> {
-    // What a cleanup frees comes from deletes: without enough new ones (beyond those the last shadow-mode pass ran
-    // against, which stay above) it would only rewrite.
+    // What a cleanup frees comes from deletes: without enough new ones (the tables a shadow-mode pass ran against
+    // stay above and count no more) it would only rewrite.
     if !deletes_worth(l, 0) {
         return Ok(None);
     }
-    // One abandoned over the same tables above resumes where it stopped (the ranges done are not rewritten).
+    // A shadow-mode one abandoned over the same tables above the same bottom level resumes where it stopped (the
+    // ranges done are not rewritten).
     let upper = upper_tables(l);
     let after = l.cleanup_resume.take().filter(|(u, _)| Some(*u) == upper).map(|(_, key)| key);
     let r = l.engine.begin_cleanup(l.flush_pages(), after.as_deref());
@@ -2522,6 +2541,17 @@ async fn run_compaction(
                 let now = time::now();
                 committed(cell, &done, now.saturating_duration_since(t0).as_nanos() as u64, true);
                 t0 = now;
+                #[cfg(test)]
+                {
+                    let after = &CLEANUP_STOP_AFTER[get_cpu_id()];
+                    let left = after.load(Ordering::Relaxed);
+                    if left > 0 {
+                        after.store(left - 1, Ordering::Relaxed);
+                        if left == 1 {
+                            break Err(Stop::of(CompactError::NoSpace { needed: 1, free: 0 }));
+                        }
+                    }
+                }
             }
             Ok(CompactStep::Done(done)) => break Ok(done),
             Err(e) => break Err(Stop::of(e)),
@@ -2988,7 +3018,6 @@ pub(crate) fn install(mut engine: Engine, sb: Superblock) -> Result<(), &'static
         compact_force: false,
         compact_cleanup: false,
         stall_waived: false,
-        cleaned: 0,
         cleanup_resume: None,
         compactor: None,
         broken: false,
@@ -3180,6 +3209,18 @@ pub(crate) struct LsmInfo {
     pub tombstones: u64,
     /// Pages a flush of a full store takes (`LsmCore::flush_pages`): what a cleanup leaves free.
     pub flush_pages: u64,
+    /// What the engine keeps about cleanups (`Engine::cleanup_baseline`): the bottom level its flags refer to and
+    /// the credit; the tables flagged (a shadow-mode cleanup ran to its end against them).
+    pub baseline: (Option<usize>, u64),
+    pub cleaned: usize,
+    /// At this core's cached time: the deletes above the bottom level a cleanup would count as new and the bottom
+    /// level's entries (`Engine::cleanup_new`), and all of them (`Engine::cleanup_counts`).
+    pub new_deletes: (u64, u64),
+    pub all_deletes: (u64, u64),
+    /// What decides the mode of a cleanup begun now from its first range (`Engine::begin_cleanup`): the pages the
+    /// merge mode needs free (`room_for` of the tables above the bottom level and its largest table), and the free
+    /// pages less a flush's. `None`: no level below L0 holds tables.
+    pub merge_room: Option<(u64, u64)>,
 }
 
 #[cfg(test)]
@@ -3210,5 +3251,19 @@ pub(crate) fn inspect() -> Option<LsmInfo> {
         entries: l.engine.version().tables().iter().map(|t| t.meta().entries).sum(),
         tombstones: l.engine.version().tables().iter().map(|t| t.meta().tombstones).sum(),
         flush_pages: l.flush_pages(),
+        baseline: l.engine.cleanup_baseline(),
+        cleaned: l.engine.version().tables().iter().filter(|t| t.is_cleaned()).count(),
+        new_deletes: l.engine.cleanup_new(reactor::now_ms()),
+        all_deletes: l.engine.cleanup_counts(reactor::now_ms()),
+        merge_room: {
+            let v = l.engine.version();
+            v.bottom().map(|bottom| {
+                let above = v.tables().iter().filter(|t| usize::from(t.meta().level) < bottom);
+                let upper: u64 = above.map(|t| t.extent().pages).sum();
+                let largest = v.level(bottom).iter().map(|t| t.extent().pages).max().unwrap_or(0);
+                let free = l.engine.extents().free_pages().saturating_sub(l.flush_pages());
+                (l.engine.level_config().room_for(upper + largest), free)
+            })
+        },
     })
 }

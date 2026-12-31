@@ -1888,7 +1888,7 @@ fn lsm_disk_full_only_beyond_the_area_deletes_and_flushall_then() {
     );
 }
 
-const DISK_FULL: &[u8] = b"-ERR disk full: no room to flush, write refused\r\n";
+pub(super) const DISK_FULL: &[u8] = b"-ERR disk full: no room to flush, write refused\r\n";
 
 /// SETs of `len`-byte values of `k` on this core (16 to a pipeline) until one is refused `-ERR disk full`: the
 /// indexes of the acknowledged ones.

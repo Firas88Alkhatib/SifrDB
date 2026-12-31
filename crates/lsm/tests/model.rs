@@ -6,7 +6,9 @@
 //! too) under every crash mode, recoveries; every read and a full merge scan must match the model (a batch in flight
 //! at a crash all there or all absent), the extents the tables, and the levels below L0 must hold tables apart and
 //! sorted. Without compaction (the 7.3a mode) flushes pile up in L0. Some keys are longer than the 256 bytes a table
-//! bound keeps and share those 256 bytes, so reads and compactions run on cut bounds.
+//! bound keeps and share those 256 bytes, so reads and compactions run on cut bounds. After every op what the engine
+//! keeps about cleanups holds too (`Db::check_baseline`: nothing a shadow-mode cleanup ran against counts as a new
+//! delete, and no table it flagged holds a key the bottom level still has).
 
 mod common;
 
@@ -153,6 +155,12 @@ struct Ran {
     /// Expired values merges turned into tombstones, and keys found expired but still stored at a check.
     expired: u64,
     dead_kept: u64,
+    /// Shadow-mode cleanups that ran to their end, those that set the baseline, and the checks of it after ops that
+    /// had something to check (`Db::check_baseline`: flagged tables; the tables as such a cleanup left them).
+    shadow_ends: u64,
+    baselines: u64,
+    flag_checks: u64,
+    quiet_checks: u64,
 }
 
 /// How a run compacts.
@@ -317,6 +325,8 @@ fn run(ops: &[Op], step_sort: bool, wal_sectors: u64, how: Mode, interleave: boo
         ran.cleanups_done += db.counts.cleanups_done;
         ran.cleanups_no_room += db.counts.cleanups_no_room;
         ran.expired += db.counts.expired;
+        ran.shadow_ends += db.counts.shadow_ends;
+        ran.baselines += db.counts.baselines;
         ran.ties += ties(&db.engine.version());
         for (a, b) in ran.into.iter_mut().zip(db.counts.into) {
             *a += b;
@@ -326,6 +336,11 @@ fn run(ops: &[Op], step_sort: bool, wal_sectors: u64, how: Mode, interleave: boo
         ran.most_l0 = ran.most_l0.max(db.engine.version().level(0).len());
         if r.is_ok() {
             db.check_extents();
+            // What the engine keeps about cleanups (which deletes are new) holds after every op.
+            db.check_baseline();
+            ran.flag_checks += db.counts.flag_checks;
+            ran.quiet_checks += db.counts.quiet_checks;
+            db.counts = Counts::default();
         } else {
             let crash = if db.disk.is_dead() { cut.take().unwrap_or(CrashMode::LoseAll) } else { CrashMode::LoseAll };
             let image = db.disk.crash(crash);
@@ -442,9 +457,12 @@ fn long_run_with_compaction() {
     assert!(r.most_l0 <= 5 && r.most < 30, "{r:?}");
     // Tiny levels: compactions into at least three levels.
     assert!(r.expired > 50 && r.dead_kept > 0, "{r:?}");
+    // Shadow-mode cleanups set the baseline, and it was checked while tables were flagged.
+    assert!(r.baselines > 3 && r.flag_checks > 50 && r.quiet_checks > 20, "{r:?}");
     let r = run(&ops, true, 32, Mode::Tiny, false);
     eprintln!("{r:?}");
     assert!(r.expired > 50 && r.dead_kept > 0, "{r:?}");
+    assert!(r.baselines > 3 && r.flag_checks > 50 && r.quiet_checks > 20, "{r:?}");
     assert!(r.compactions > 100 && r.into.iter().filter(|&&n| n > 0).count() >= 3, "{r:?}");
     assert!(r.cleanups_done > 0 && r.cleanup_steps > 0, "{r:?}");
     assert!(r.most_l0 <= 3 && r.ties > 0, "{r:?}");
@@ -478,6 +496,8 @@ fn long_run_with_interleaved_compaction() {
         eprintln!("{how:?}: {r:?}");
         assert!(r.flushes > 100 && r.recoveries > 100 && r.compactions > 20, "{r:?}");
         assert!(r.open_reads > 100 && r.expired > 50, "{r:?}");
+        // Cleanups advanced in steps between flushes and compactions: the baseline was set and checked.
+        assert!(r.baselines > 3 && r.flag_checks > 50 && r.quiet_checks > 10, "{r:?}");
         busy += r.commit_busy;
         stale += r.stale;
         steps += r.cleanup_steps;

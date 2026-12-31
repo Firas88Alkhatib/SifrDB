@@ -538,34 +538,51 @@ fn a_shadow_cleanup_out_of_room_resumes_without_redoing_ranges() {
     assert!(db.scan() == m.acked);
 }
 
-/// A merge-mode cleanup out of room after a step: the retry over the same tables takes the shadow mode (less free),
-/// resumes, ends with the tables above still there, and reads stay exact throughout.
+/// The bottom level's entries whose key a table above it holds too.
+fn copies_under_the_tables_above(db: &mut Db) -> usize {
+    let stored = db.table_entries();
+    let above: Vec<&Vec<u8>> = stored.iter().filter(|e| usize::from(e.1) < BOTTOM).map(|e| &e.2).collect();
+    stored.iter().filter(|e| usize::from(e.1) == BOTTOM && above.contains(&&e.2)).count()
+}
+
+/// A merge-mode cleanup out of room after a step leaves no resume point (its done range holds copies of the tables
+/// above, which a resumed pass would skip): the retry over the same tables starts over, in the shadow mode (less
+/// free), does every range again, ends with the tables above still there and no copy of theirs under them, and
+/// reads stay exact throughout.
 #[test]
-fn a_merge_cleanup_out_of_room_retries_in_the_shadow_mode() {
+fn a_merge_cleanup_out_of_room_starts_over_in_the_shadow_mode() {
     let (m, mut db) = with_deletes();
     // The most kept free that still takes the merge mode: taking the largest free run leaves none for outputs.
     let keep = db.shadow_keep().unwrap() - 1;
     let mut c = db.engine.begin_cleanup(keep, None).unwrap().unwrap();
     assert!(c.cleanup().unwrap().merge);
+    let ranges = c.cleanup().unwrap().ranges;
     let mut outs = Vec::new();
     assert!(step_cleanup(&mut db, &mut c, 1, &mut outs).unwrap().is_none());
     assert!(db.scan() == m.acked);
     let f = take_free(&mut db);
     let e = step_cleanup(&mut db, &mut c, usize::MAX, &mut outs).unwrap_err();
     assert!(matches!(e, CompactError::NoSpace { .. }), "{e:?}");
-    let after = c.cleanup_resume();
+    assert_eq!(c.cleanup_resume(), None, "a merge-mode cleanup left a resume point");
     c.abandon(&mut db.engine);
     f.abandon(&mut db.engine);
     assert!(db.scan() == m.acked);
+    // The done range took the newest version of its keys: the value written above the bottom level is there twice.
+    assert!(copies_under_the_tables_above(&mut db) >= 1, "the merge-mode step left no copy: the test shows nothing");
     let keep = db.shadow_keep().unwrap();
-    let mut c = db.engine.begin_cleanup(keep, after.as_deref()).unwrap().unwrap();
+    let mut c = db.engine.begin_cleanup(keep, None).unwrap().unwrap();
     let p = c.cleanup().unwrap();
-    assert!(!p.merge && p.resumed >= 1, "{p:?}");
+    assert!(!p.merge && p.resumed == 0, "{p:?}");
     let d = step_cleanup(&mut db, &mut c, usize::MAX, &mut outs).unwrap().unwrap();
     c.abandon(&mut db.engine);
-    assert!(!d.cleanup.unwrap().dropped);
+    let p = d.cleanup.unwrap();
+    assert!(!p.dropped);
+    assert_eq!(p.steps + p.skipped, ranges, "the pass that started over left a range out: {p:?}");
     assert!(!db.engine.version().level(0).is_empty(), "the shadow mode keeps the tables above");
+    assert_eq!(copies_under_the_tables_above(&mut db), 0, "a copy of a table above stayed in the bottom level");
+    assert_eq!(db.engine.cleanup_baseline(), (Some(BOTTOM), 0));
     db.engine.reclaim();
+    db.check_baseline();
     db.check_extents();
     db.check_levels();
     assert!(db.scan() == m.acked);
@@ -612,40 +629,51 @@ fn expiring_above() -> Db {
 }
 
 /// A merge-mode cleanup that dropped expired winners (and the live copies under them) in its first range is abandoned;
-/// the clock moves past more expiries, and the resumed one takes the shadow mode: no copy under an expired value comes
-/// back, then or when a later merge drops the expired values above.
+/// the clock moves past more expiries, and the next one starts over in the shadow mode (a merge-mode pass leaves no
+/// resume point): no copy under an expired value comes back, then or when a later merge drops the expired values
+/// above.
 #[test]
-fn a_merge_cleanup_that_dropped_expired_values_resumes_in_the_shadow_mode() {
+fn a_merge_cleanup_that_dropped_expired_values_starts_over_in_the_shadow_mode() {
     let mut db = expiring_above();
     let before = stored(&mut db);
     let mut c = db.engine.begin_cleanup(0, None).unwrap().unwrap();
     assert!(c.cleanup().unwrap().merge);
+    let ranges = c.cleanup().unwrap().ranges;
     let mut outs = Vec::new();
     assert!(step_cleanup_under(&mut db, &mut c, 1, &mut outs, &At(60)).unwrap().is_none());
-    let after = c.cleanup_resume().expect("a range was done");
+    assert_eq!(c.cleanup_resume(), None, "a merge-mode cleanup left a resume point");
     c.abandon(&mut db.engine);
-    // The done range lost its expired keys at the bottom: only the expired copies above are left of them.
+    // The done range lost its expired keys at the bottom: only the expired copies above are left of them. Those that
+    // expire later it took as they are: copies of the tables above.
     let bottom: Vec<Vec<u8>> =
         db.table_entries().into_iter().filter(|e| usize::from(e.1) == BOTTOM).map(|e| e.2).collect();
     let gone: Vec<u64> = (0..80).filter(|&i| !bottom.contains(&key(i))).collect();
-    assert!(gone.len() >= 2 && gone.iter().all(|i| i % 4 == 1 && key(*i) <= after), "{gone:?}");
+    assert!(gone.len() >= 2 && gone.iter().all(|i| i % 4 == 1), "{gone:?}");
+    assert!((0..80).any(|i| i % 4 == 1 && bottom.contains(&key(i))), "the step did every range");
     assert!(stored(&mut db) == before, "the tables above answer as before");
 
-    let mut c = db.engine.begin_cleanup(0, Some(&after)).unwrap().unwrap();
+    let keep = db.shadow_keep().unwrap();
+    let mut c = db.engine.begin_cleanup(keep, None).unwrap().unwrap();
     let p = c.cleanup().unwrap();
-    assert!(!p.merge && p.resumed >= 1, "{p:?}");
+    assert!(!p.merge && p.resumed == 0, "{p:?}");
     let d = step_cleanup_under(&mut db, &mut c, usize::MAX, &mut outs, &At(100)).unwrap().unwrap();
     c.abandon(&mut db.engine);
-    assert!(!d.cleanup.unwrap().dropped && !db.engine.version().level(0).is_empty());
+    let p = d.cleanup.unwrap();
+    assert!(!p.dropped && !db.engine.version().level(0).is_empty());
+    assert_eq!(p.steps + p.skipped, ranges, "{p:?}");
     db.engine.reclaim();
     db.check_extents();
+    db.check_baseline();
+    // The pass did every range again: no key of the tables above is left at the bottom, the copies the merge-mode
+    // step wrote included.
+    assert_eq!(copies_under_the_tables_above(&mut db), 0, "a copy of a table above stayed in the bottom level");
     let now = stored(&mut db);
     for i in 0..80u64 {
         let (k, was) = (key(i), &before[&key(i)]);
-        // Only the bottom's own expired values may be gone (those of the done range, judged at 60, are still there).
+        // Only the bottom's own expired values are gone, in every range.
         match now.get(&k) {
-            Some(v) => assert!(v == was && (i % 8 != 6 || k <= after), "key {i}"),
-            None => assert!(i % 8 == 6 && k > after, "key {i} is lost"),
+            Some(v) => assert!(v == was && i % 8 != 6, "key {i}"),
+            None => assert!(i % 8 == 6, "key {i} is lost"),
         }
     }
     // The tables above go down: their expired values with them, and nothing under them shows.
@@ -659,8 +687,8 @@ fn a_merge_cleanup_that_dropped_expired_values_resumes_in_the_shadow_mode() {
         match i {
             // All of these had expired above: neither they nor the live copies under them.
             _ if i % 2 == 1 => assert!(got.is_none(), "a copy of key {i} came back"),
-            // The bottom's own expired ones may stay until a merge reaches them.
-            _ if i % 8 == 6 => assert!(got.is_none_or(|v| *v == before[&key(i)]), "key {i}"),
+            // The bottom's own expired ones went with the shadow-mode pass.
+            _ if i % 8 == 6 => assert!(got.is_none(), "key {i}"),
             _ => assert!(got == before.get(&key(i)), "key {i} is lost"),
         }
     }

@@ -2329,3 +2329,56 @@ grep this file for a task's ID (e.g. `4.3`) before starting it.
   - Known, not fixed: a split flush part's filter is sized before values become tombstones (`flush.rs`; the
     false-positive rate only).
   - Follow-up for 8.3: TTL commands in the e2e crash loop, the first end-to-end test of this rule.
+
+### 8.2b-iv Cleanup by expiry
+
+- [x] **8.2b-iv Cleanup by expiry** (`crates/lsm`, a few call sites in the kernel; the timer was split off as
+  8.2b-v). A cleanup's worth counts expired entries in the kernel (`deletes_worth` at `reactor::now_ms()`, the
+  drop rule's time), and what a shadow-mode cleanup already ran against is kept per table by the engine, no longer
+  as a tombstone count in the kernel (a count cannot tell entries that expire after a pass ran against their table
+  from new ones: a wasted pass per table).
+  - Baseline (`compact.rs`, module docs "Baseline"): `OpenTable::cleaned`, set for the tables above the bottom level
+    when a shadow-mode cleanup ends; `Engine::cleanup_new(now)` counts the deletes of the unflagged tables only.
+    Applied by the engine where commits are installed: a pick above the bottom flags its outputs if every input
+    was flagged; a mixed pick keeps a tombstone credit so only the new ones count; a merge-mode step, a change of
+    the deepest level holding tables and a removal forget everything; a shadow-mode end that emptied its own
+    bottom level sets nothing. In memory only: after a restart everything counts as new.
+  - A resumed pass flags only the tables its first begin saw (`OpenTable::in_pass`): tables flushed during an
+    abandoned pass are in the resumed one's set, but the ranges done before never ran against them. Not by ids:
+    they are taken when a flush or an output begins, not at its commit.
+  - No resume after merge-mode steps (`Compaction::cleanup_resume` is `None`): the merged ranges hold copies of
+    the tables above, which a shadow-mode resume would skip; the next cleanup starts over.
+  - A pick into the bottom level keeps the flags and counts nothing. Tried and dropped: forgetting the flags (a
+    pass over every bottom table they overlap each time L0's oldest table goes down on a full core), and counting
+    the flagged deletes up to the entries that moved (`lsm_disk_full_only_beyond…` then ran 2 to 3 cleanups before
+    writes came back instead of 1, one of them 94 steps and 1.3 s that freed nothing, while the store with the real
+    deletes was not frozen). So the baseline may hide bottom copies, at most `Engine::cleanup_moved` of them, as
+    the count baseline did; they go when the flagged table is compacted down or with the next cleanup.
+  - Without expiry the worth is as before except where the count was wrong (a resume after a flush, the merge
+    resume). E2E overwrite run: levels within 1.26x (before 1.26x to 1.28x), no `-ERR disk full`.
+  - Speed (`bench --wal on`, old and new alternating, three rounds; the benchmark never fills a core, so this
+    only checks that nothing moved): every GET and PING median equal (GET P16 with 12 clients 184.5 and 184.4
+    thousand/s, over 500k keys 165.4 and 165.4). The SET cases and the fills scattered with the host's disk on both
+    kernels (SET P16 with 12 clients: old 12.8, 5.5, 10.6; new 13.7, 13.7, 12.8; one fill of 400k keys took 45.9 s
+    on the new kernel against 29.3 to 30.5 s in the other five, one fill of 100k keys 13.9 s on the old against
+    7.1 to 7.9 s).
+  - `lsm_disk_full_only_beyond…`, 12 runs alone on each kernel, alternating: all passed; writes came back after
+    one cleanup in 8 runs and after two in 4, on both.
+  - Tests: `crates/lsm/tests/baseline.rs` (each rule alone on three levels; random flushes, picks, cleanups in both
+    modes cut at any step and resumed as the kernel does, removals, a moving clock, with two properties after
+    every operation: nothing a cleanup ran against counts as new at any later time, and the flagged tables hold no
+    more keys of the bottom level than entries moved under them), kernel (`tests/expiry.rs`: a full core gets room
+    again once a table's entries expired; no second pass over a table already run against, with a control that
+    does begin one; a FLUSHALL forgets; a table flushed during an abandoned pass stays unflagged). Mutations: 7 and
+    4 by the implementer, 1 by me, all caught. Not tested in the kernel: `cleanup_moved`, a chain of resumes; two
+    kernel tests steer the second cleanup's mode by geometry (the precondition is asserted from the code).
+  - For 8.2b-v (from the design check): arm only while the core is full and the compactor may run (`may` without
+    the stuck term, incl. `is_poisoned`); the next wake is the smallest `max_expiry` after the cached time of the
+    last attempt among the unflagged tables above the bottom with expiring entries; a wake clears `compact_stuck`
+    and sets `compact_want`; cap the `Sleep` (an hour, then look again); the wall-to-monotonic conversion goes
+    into `crates/timeconv` and subtracts the tests' clock advance; a ready `Sleep` with the cached time still
+    behind wakes itself; `compactions_refused` must not grow per wake. Tests: the timer armed and `now < t`
+    asserted before waiting (a counter for arming), seconds of margin for TCG, an expiry of `u64::MAX` leaves the
+    core sleeping, one attempt per expiry.
+  - Found, not fixed: `lapic.rs` arms the TSC deadline with `wrapping_add` of a saturated count, so a deadline
+    about 195 years out wraps into the past and the timer fires at every sleep (no caller reaches it today).

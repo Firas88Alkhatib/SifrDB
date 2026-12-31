@@ -206,3 +206,12 @@ these issues are fixed before review instead of after it. Add an item when a rev
 - A test that steers a policy branch through geometry (room, reserve, target size) takes the thresholds from the code,
   not from a formula derived again, and asserts which branch ran.
 - Two borrows that assert on re-entry and nest (the LSM state, the store) have one order, written at both helpers.
+- A timer deadline derived from stored or user data (an expiry) is capped, and the arming code saturates instead of
+  wrapping.
+- A baseline kept by identity ("already handled") states what a merge of handled and unhandled items becomes, and is
+  tested for counting too much and for hiding what is left; a bound that replaces a count is checked against what
+  the passes it starts actually free.
+- "Older than" derived from ids taken at an operation's begin is not commit order when two tasks interleave: use
+  identity, or prove the allocations serial.
+- A resume token taken at an abandon describes the state then; what the resumed operation claims at its end is
+  bounded by the snapshot of its first begin.

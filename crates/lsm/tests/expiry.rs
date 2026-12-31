@@ -403,10 +403,11 @@ fn cleanup_counts_expired_tables_like_tombstones() {
     db.flush().unwrap();
     for (now, deletes) in [(0, 1), (50, 1), (59, 1), (60, 2), (79, 2), (80, 4), (u64::MAX, 4)] {
         assert_eq!(db.engine.cleanup_counts(now), (deletes, 64), "at {now}");
+        // No cleanup ran against any of them: all are new.
+        assert_eq!(db.engine.cleanup_new(now), (deletes, 64), "at {now}");
         // One in 16 of 64 entries: 4.
-        assert_eq!(db.engine.cleanup_worth(0, now), deletes >= 4, "at {now}");
+        assert_eq!(db.engine.cleanup_worth(now), deletes >= 4, "at {now}");
     }
-    assert!(!db.engine.cleanup_worth(1, 80), "less those a cleanup ran against");
 }
 
 /// Entries whose block is just full, or just not, with their expiry, each alone in an output and in pairs, written by

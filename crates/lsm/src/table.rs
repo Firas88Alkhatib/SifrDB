@@ -1,7 +1,7 @@
 //! Open tables (their index and filter decoded in memory), the table list a read sees, and the I/O-free [`Get`].
 
 use alloc::{rc::Rc, vec::Vec};
-use core::{cmp::Ordering, mem::size_of};
+use core::{cell::Cell, cmp::Ordering, mem::size_of};
 
 use crc32c::Crc32c;
 use sstable::{Block, BlockHandle, Filter, Footer, Index, Lookup, PAGE};
@@ -93,6 +93,14 @@ pub struct OpenTable {
     pub(crate) index: OwnedIndex,
     /// The filter's pages (CRC checked at open).
     filter: Vec<u8>,
+    /// A shadow-mode cleanup ran to its end against this table (`compact` module docs, "Baseline"): none of its
+    /// entries is a new delete for the next one, whenever they expire. In memory only, set and cleared by the engine
+    /// where commits are installed; it lives and dies with the table (an `Rc<OpenTable>` never leaves its core).
+    pub(crate) cleaned: Cell<bool>,
+    /// This table was above the bottom level when the shadow-mode cleanup that runs now, or the one abandoned last,
+    /// began from its first range: every range the pass (resumed or not) did, it did against this table, so its end
+    /// may flag it. A table that came in while the pass ran, or while it lay abandoned, is a new `Rc` without it.
+    pub(crate) in_pass: Cell<bool>,
 }
 
 impl OpenTable {
@@ -117,7 +125,7 @@ impl OpenTable {
         let mut bits = Vec::new();
         bits.try_reserve_exact(filter.len()).map_err(|_| OpenError::OutOfMemory)?;
         bits.extend_from_slice(filter);
-        Ok(OpenTable { meta, footer: f, index, filter: bits })
+        Ok(OpenTable { meta, footer: f, index, filter: bits, cleaned: Cell::new(false), in_pass: Cell::new(false) })
     }
 
     pub fn meta(&self) -> &TableMeta {
@@ -134,6 +142,12 @@ impl OpenTable {
 
     pub fn extent(&self) -> Extent {
         self.meta.extent
+    }
+
+    /// Whether a shadow-mode cleanup ran to its end against this table (`compact` module docs, "Baseline"; tests and
+    /// diagnostics).
+    pub fn is_cleaned(&self) -> bool {
+        self.cleaned.get()
     }
 
     fn filter(&self) -> Option<Filter<'_>> {
@@ -204,6 +218,11 @@ impl Version {
     /// The tables of level `level` in read order (empty past [`MAX_LEVEL`](crate::MAX_LEVEL)).
     pub fn level(&self, level: usize) -> &[Rc<OpenTable>] {
         if level >= LEVELS { &[] } else { &self.tables[self.starts[level]..self.starts[level + 1]] }
+    }
+
+    /// The deepest level below L0 that holds tables (a cleanup's *bottom* level), `None` if none does.
+    pub fn bottom(&self) -> Option<usize> {
+        (1..LEVELS).rev().find(|&l| self.starts[l] < self.starts[l + 1])
     }
 
     /// Pages of level `level`'s tables.

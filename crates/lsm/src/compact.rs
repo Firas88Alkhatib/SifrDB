@@ -50,9 +50,10 @@
 //! most of the data is dead. A *cleanup* ([`Engine::begin_cleanup`]) frees that space one bottom table at a time. The
 //! caller starts one only as the fallback, when no compaction of a pick fits (refused [`CompactError::NoSpace`] at its
 //! begin or mid-way) or none can drop what the deletes free, and only when it is worth it ([`Engine::cleanup_worth`]:
-//! the tables above hold tombstones, or tables of expired entries, for at least one in [`CLEANUP_DELETES`] of the
-//! bottom level's entries; without deletes a cleanup only rewrites). It does not apply when no level below L0 holds
-//! tables or no table lies above the deepest one that does (the *bottom* level here).
+//! the tables above hold new tombstones, or tables of expired entries, for at least one in [`CLEANUP_DELETES`] of the
+//! bottom level's entries; without deletes a cleanup only rewrites; "Baseline" below says which are new). It does not
+//! apply when no level below L0 holds tables or no table lies above the deepest one that does (the *bottom* level
+//! here).
 //!
 //! - **Snapshot** (in memory only): the set `S` of every table above the bottom level, and a partition of the key
 //!   space by the bottom tables `T_0..T_n` in key order: `T_i` owns the keys above `T_{i-1}`'s largest key up to its
@@ -73,9 +74,42 @@
 //!     and tombstones shadow alike), less the expired ones the rule lets go; `S` stays for good (later compactions move
 //!     it down as usual). A step never writes more than `T_i`, so it frees what the deletes free and needs room for
 //!     that much only.
-//! - **Resume**: one abandoned partway (out of room) leaves its done ranges committed; the caller may start the next
-//!   one over the same `S` after the last done range ([`Compaction::cleanup_resume`], `after`), which skips them and
-//!   takes the shadow mode (a done shadow range lacks `S`'s keys, which a merge mode's final drop would lose).
+//! - **Resume**: one abandoned partway (out of room) leaves its done ranges committed. After a shadow-mode one the
+//!   caller may start the next one over the same `S` and the same bottom level after the last done range
+//!   ([`Compaction::cleanup_resume`], `after`), which skips them and takes the shadow mode (a done shadow range lacks
+//!   `S`'s keys, which a merge mode's final drop would lose). A merge-mode one leaves no resume point: its done
+//!   ranges hold copies of `S`'s entries, which a resumed (shadow-mode) pass would skip and leave there under `S`; the
+//!   next cleanup starts over (merge again if it fits, else shadow over every range, which drops those copies). A
+//!   resumed pass runs over the tables above as they are then: those flushed since the pass first began are in its
+//!   snapshot, but the ranges done before never ran against them.
+//! - **Baseline** (in memory only; after a restart everything counts as new): what [`Engine::cleanup_new`] counts.
+//!   A shadow-mode cleanup that ran to its end against `S` left no bottom copy that an entry of `S` shadows
+//!   (tombstones, values and expired values alike), so nothing in a table of `S` is a new delete for the next
+//!   cleanup, whenever its entries expire: each table of `S` is *flagged* ([`OpenTable::is_cleaned`]) and counts
+//!   nothing while the bottom level stays the one the pass ran over ([`Engine::cleanup_baseline`]). The engine keeps
+//!   this up where commits are installed:
+//!   - a shadow-mode cleanup's end (also a resumed one that finds nothing left to do) flags `S` if its output level
+//!     still is the deepest one holding tables (not when the pass emptied it). Of a resumed pass's `S`, only the
+//!     tables that were above the bottom level when the pass began from its first range: the others came in after
+//!     some ranges were done, which may still hold copies they shadow (the begin marks its tables; a table flushed
+//!     later is a new one without the mark, whatever its id: ids are taken when a flush begins, not when it
+//!     commits);
+//!   - a compaction of a pick above the bottom level whose inputs are all flagged flags its outputs (they hold the
+//!     inputs' newest entries and nothing else); with only some flagged the outputs are not, and the flagged inputs'
+//!     tombstones (at most the outputs') are remembered as a *credit* taken off the unflagged tombstones, so only the
+//!     new ones count (entries of a flagged input that expire later inside such an output do count once the output's
+//!     last expiry passed: a wasted pass at most);
+//!   - a compaction of a pick into the bottom level moves data from above under the newer flagged tables, whose
+//!     deletes never ran against it. The flags stay, and those deletes still count nothing: forgetting the flags
+//!     would begin a pass over every bottom table the flagged ones overlap each time L0's oldest table goes down on
+//!     a full core, and counting them up to what moved begins passes that free nothing. So the baseline may hide
+//!     bottom copies, at most as many as the entries of such inputs from above, which are counted as *moved*
+//!     ([`Engine::cleanup_moved`]): a flagged table can shadow no more bottom copies than came in under it. They
+//!     go when the flagged table itself is compacted down, or with the next cleanup that new deletes are worth;
+//!   - everything is forgotten (no flag, no credit, nothing moved) by a merge-mode cleanup's step (copies of `S`'s
+//!     entries go into the bottom level) and its final drop, by any commit after which another level is the deepest
+//!     one holding tables, and by a removal; a shadow-mode end starts the credit and the count of moved entries at 0;
+//!   - every commit lowers the credit to the tombstones the unflagged tables above the bottom level still hold.
 //!
 //! Why it is right:
 //! - Between steps a read sees `S` above the bottom level unchanged; in range `i` the outputs hold, for a key `S`
@@ -500,8 +534,8 @@ pub struct Compaction {
     cleanup: Option<Cleanup>,
 }
 
-/// [`Engine::cleanup_worth`]: deletes (tombstones, and expired entries as counted there) above the bottom level for at
-/// least one in `CLEANUP_DELETES` of its entries.
+/// [`Engine::cleanup_worth`]: new deletes (tombstones, and expired entries as counted there) above the bottom level
+/// for at least one in `CLEANUP_DELETES` of its entries.
 pub const CLEANUP_DELETES: u64 = 16;
 
 /// The new tables' sizing and LSNs from the tables a merge reads: the entries (bounds the filters), the expected keys
@@ -668,30 +702,130 @@ impl Engine {
     /// them: how many passed is not known).
     pub fn cleanup_counts(&self, now: u64) -> (u64, u64) {
         let v = &self.version;
-        let Some(bottom) = (1..crate::LEVELS).rev().find(|&l| !v.level(l).is_empty()) else { return (0, 0) };
+        let Some(bottom) = v.bottom() else { return (0, 0) };
         // No overflow per table: `tombstones + expiring <= entries` (`sstable::expiry_counts_ok`).
         let expired = |t: &crate::TableMeta| if t.max_expiry <= now { t.expiring } else { 0 };
         let deletes: u64 = v.tables[..v.starts[bottom]].iter().map(|t| t.meta.tombstones + expired(&t.meta)).sum();
         (deletes, v.level(bottom).iter().map(|t| t.meta.entries).sum())
     }
 
+    /// The deletes above the deepest level holding tables that no shadow-mode cleanup ran against yet, and that
+    /// level's entries (0, 0 when no level below L0 holds tables): [`cleanup_counts`](Self::cleanup_counts) at `now`
+    /// over the tables that are not flagged, their tombstones less the credit (module docs, "Baseline"). The same
+    /// walk over the tables, one more branch each.
+    pub fn cleanup_new(&self, now: u64) -> (u64, u64) {
+        let v = &self.version;
+        let Some(bottom) = v.bottom() else { return (0, 0) };
+        // No overflow: per table `tombstones + expiring <= entries` (`cleanup_counts`).
+        let (mut tombstones, mut expired) = (0u64, 0u64);
+        for t in v.tables[..v.starts[bottom]].iter().filter(|t| !t.cleaned.get()) {
+            tombstones += t.meta.tombstones;
+            expired += if t.meta.max_expiry <= now { t.meta.expiring } else { 0 };
+        }
+        let new = tombstones.saturating_sub(self.credit).saturating_add(expired);
+        (new, v.level(bottom).iter().map(|t| t.meta.entries).sum())
+    }
+
     /// Whether a cleanup is worth it (module docs, "Cleanup"): the tables above the deepest level holding tables hold
-    /// more than `cleaned` deletes ([`cleanup_counts`](Self::cleanup_counts) at `now`; `cleaned`: those a shadow-mode
-    /// cleanup already ran against, 0 for none), and the rest are at least one in [`CLEANUP_DELETES`] of its entries
-    /// (what a cleanup frees comes from deletes: while full only deletes come in). Limit: entries that expire after a
-    /// shadow-mode cleanup ran against them count as new, though a second one frees nothing for them.
-    pub fn cleanup_worth(&self, cleaned: u64, now: u64) -> bool {
-        let (deletes, entries) = self.cleanup_counts(now);
-        let new = deletes.saturating_sub(cleaned);
+    /// new deletes ([`cleanup_new`](Self::cleanup_new) at `now`: those no shadow-mode cleanup ran against yet), for
+    /// at least one in [`CLEANUP_DELETES`] of its entries (what a cleanup frees comes from deletes: while full only
+    /// deletes come in).
+    pub fn cleanup_worth(&self, now: u64) -> bool {
+        let (new, entries) = self.cleanup_new(now);
         new > 0 && new.saturating_mul(CLEANUP_DELETES) >= entries
     }
 
+    /// The bottom level the tables' flags refer to (module docs, "Baseline"; `None`: no table is flagged), and the
+    /// credit: tombstones in unflagged tables that a cleanup already ran against (tests and diagnostics).
+    pub fn cleanup_baseline(&self) -> (Option<usize>, u64) {
+        (self.baseline, self.credit)
+    }
+
+    /// The entries compactions of picks moved into the baseline's bottom level, under the flagged tables, since the
+    /// flags were set: the most bottom copies the baseline may hide (module docs, "Baseline"; tests and
+    /// diagnostics).
+    pub fn cleanup_moved(&self) -> u64 {
+        self.moved
+    }
+
+    /// Forgets what cleanups ran against (module docs, "Baseline"): no table of the version is flagged, no credit,
+    /// nothing moved.
+    pub(crate) fn clear_baseline(&mut self) {
+        if self.baseline.take().is_some() {
+            for t in &self.version.tables {
+                t.cleaned.set(false);
+            }
+        }
+        self.credit = 0;
+        self.moved = 0;
+    }
+
+    /// A shadow-mode cleanup into `out_level` ran to its end over `upper` (its `S`): the tables of `S` that were
+    /// above the bottom level when the pass began from its first range are flagged (all of `S`, unless the pass was
+    /// resumed: the tables flushed before a resume are in `S`, but the ranges done before it never ran against
+    /// them), unless the pass (or a removal) left another level as the deepest one holding tables. The tables
+    /// flushed meanwhile stay unflagged; no credit is left (every table it stood for was there at the first begin)
+    /// and nothing counts as moved.
+    fn cleanup_ended(&mut self, out_level: usize, upper: &[Rc<OpenTable>]) {
+        if self.version.bottom() != Some(out_level) {
+            return self.clear_baseline();
+        }
+        // One a removal took meanwhile is in no version any more: its flag is never read.
+        for t in upper.iter().filter(|t| t.in_pass.get()) {
+            t.cleaned.set(true);
+        }
+        self.baseline = Some(out_level);
+        self.credit = 0;
+        self.moved = 0;
+    }
+
+    /// A compaction of a pick replaced `inputs` with `outputs` in `out_level` (module docs, "Baseline"). Judged here,
+    /// at the install: a flag set or cleared while the compaction ran counts.
+    fn picked(&mut self, out_level: usize, inputs: &[Rc<OpenTable>], outputs: &[Rc<OpenTable>]) {
+        let Some(bottom) = self.baseline else { return };
+        if out_level >= bottom {
+            // Data from above went under the newer flagged tables, whose deletes never ran against it: they may
+            // shadow that many bottom copies more, which the baseline hides (module docs). (Into a deeper level:
+            // `settle_baseline` forgets everything.)
+            let from_above = inputs.iter().filter(|t| usize::from(t.meta.level) < bottom).map(|t| t.meta.entries);
+            self.moved = from_above.fold(self.moved, u64::saturating_add);
+            return;
+        }
+        let flagged = inputs.iter().filter(|t| t.cleaned.get());
+        match flagged.clone().count() {
+            0 => {}
+            // The outputs hold exactly the inputs' newest entries.
+            n if n == inputs.len() => outputs.iter().for_each(|t| t.cleaned.set(true)),
+            _ => {
+                let old: u64 = flagged.map(|t| t.meta.tombstones).sum();
+                let out: u64 = outputs.iter().map(|t| t.meta.tombstones).sum();
+                self.credit = self.credit.saturating_add(old.min(out));
+            }
+        }
+    }
+
+    /// After every installed commit of a compaction: the flags hold only while their bottom level is the deepest one
+    /// holding tables, and the credit never exceeds the tombstones of the unflagged tables above it.
+    fn settle_baseline(&mut self) {
+        let bottom = self.version.bottom();
+        if self.baseline.is_some() && self.baseline != bottom {
+            self.clear_baseline();
+        }
+        if self.credit > 0 {
+            let v = &self.version;
+            let above = &v.tables[..bottom.map_or(0, |b| v.starts[b])];
+            let unflagged: u64 = above.iter().filter(|t| !t.cleaned.get()).map(|t| t.meta.tombstones).sum();
+            self.credit = self.credit.min(unflagged);
+        }
+    }
+
     /// Starts a cleanup (module docs, "Cleanup"): the fallback when no compaction of a pick fits; its outputs leave
-    /// `keep` pages free (an output that would take them fails [`CompactError::NoSpace`]). With `after`, it resumes one
-    /// abandoned over the same tables above the bottom level ([`Compaction::cleanup_resume`]: the caller checks they
-    /// are the same): ranges ending at or below that key are done, and it takes the shadow mode. `Ok(None)` when it
-    /// does not apply: no level below L0 holds tables, no table lies above the deepest one that does, or nothing is
-    /// left to do.
+    /// `keep` pages free (an output that would take them fails [`CompactError::NoSpace`]). With `after`, it resumes a
+    /// shadow-mode one abandoned over the same tables above the same bottom level ([`Compaction::cleanup_resume`]:
+    /// the caller checks they are the same): ranges ending at or below that key are done, and it takes the shadow
+    /// mode. `Ok(None)` when it does not apply: no level below L0 holds tables, no table lies above the deepest one
+    /// that does, or nothing is left to do (a resumed one: the pass is at its end then, and the tables it first began
+    /// with are flagged as at any shadow-mode end; module docs, "Baseline").
     pub fn begin_cleanup(&mut self, keep: u64, after: Option<&[u8]>) -> Result<Option<Compaction>, CompactError> {
         if self.manifest.is_poisoned() {
             return Err(CompactError::Commit(CommitError::Poisoned));
@@ -701,7 +835,7 @@ impl Engine {
         }
         self.reclaim();
         let v = self.version.clone();
-        let Some(bottom) = (1..crate::LEVELS).rev().find(|&l| !v.level(l).is_empty()) else { return Ok(None) };
+        let Some(bottom) = v.bottom() else { return Ok(None) };
         let above = v.starts[bottom];
         if above == 0 || v.level(bottom).iter().any(|t| t.index.largest().is_none()) {
             return Ok(None);
@@ -779,9 +913,19 @@ impl Engine {
                 *t = None;
             }
         }
+        // A pass from its first range: its end may flag these tables, and no others (`cleanup_ended`). A resumed one
+        // keeps the marks of the pass it resumes; a merge-mode one flags nothing.
+        if let (None, Some(cl)) = (after, &c.cleanup) {
+            for t in &cl.upper {
+                t.in_pass.set(!merge);
+            }
+        }
         match c.start_range(self) {
-            // Nothing to drop anywhere (the shadow mode).
+            // Nothing (more) to drop anywhere (the shadow mode): the pass ran to its end.
             Ok(()) if c.phase == Phase::Ended => {
+                if let Some(cl) = &c.cleanup {
+                    self.cleanup_ended(c.out_level, &cl.upper);
+                }
                 c.abandon(self);
                 Ok(None)
             }
@@ -829,10 +973,12 @@ impl Compaction {
         self.cleanup.as_ref().map(|c| c.progress)
     }
 
-    /// Of a cleanup about to be abandoned: the largest key of the last range done or skipped (`None` before any),
-    /// for [`Engine::begin_cleanup`]'s `after` when the next one runs over the same tables above the bottom level.
+    /// Of a shadow-mode cleanup about to be abandoned: the largest key of the last range done or skipped (`None`
+    /// before any), for [`Engine::begin_cleanup`]'s `after` when the next one runs over the same tables above the same
+    /// bottom level. `None` for a merge-mode one: its done ranges hold copies of the tables above, which a resumed
+    /// pass would leave there (module docs, "Resume").
     pub fn cleanup_resume(&self) -> Option<Vec<u8>> {
-        let cl = self.cleanup.as_ref()?;
+        let cl = self.cleanup.as_ref().filter(|c| !c.progress.merge)?;
         let last = cl.progress.range.checked_sub(1)?;
         // The last range runs to the largest key: a resume does it again.
         (last < cl.ends.len()).then(|| cl.key(last).to_vec())
@@ -1028,6 +1174,9 @@ impl Compaction {
             Phase::Ended => {
                 self.phase = Phase::Done;
                 engine.compacting = false;
+                if let Some(cl) = &self.cleanup {
+                    engine.cleanup_ended(self.out_level, &cl.upper);
+                }
                 let progress = self.cleanup.as_ref().map(|c| c.progress);
                 Ok(CompactStep::Done(CompactDone {
                     level: self.level,
@@ -1389,6 +1538,15 @@ impl Compaction {
             }
         }
         self.taken.clear();
+        // What the next cleanup counts as new (module docs, "Baseline").
+        match &self.cleanup {
+            None => engine.picked(self.out_level, &self.inputs, &self.outputs),
+            // A merge-mode step wrote copies of the tables above into the bottom level; its final drop removed them.
+            Some(cl) if cl.progress.merge => engine.clear_baseline(),
+            // A shadow-mode step only dropped bottom entries the tables above shadow.
+            Some(_) => {}
+        }
+        engine.settle_baseline();
         // A cleanup holds the engine until its final drop.
         if self.cleanup.as_ref().is_none_or(Cleanup::finishing) {
             engine.compacting = false;

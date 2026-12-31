@@ -166,10 +166,12 @@ struct Seen {
     dropped: u64,
     merges: u64,
     shadows: u64,
-    /// Cleanups abandoned after a range and resumed, by the mode of the first pass (shadow, merge).
+    /// Cleanups abandoned after a range and taken up again, by the mode of the first pass: a shadow-mode one resumed,
+    /// a merge-mode one started over (it leaves no resume point).
     resumed: [u64; 2],
-    /// Of them, those that took ranges as done.
+    /// Of the resumed ones, those that took ranges as done; of those started over, those that took the shadow mode.
     skipped_done: u64,
+    over_in_shadow: u64,
 }
 
 /// A compaction of a pick: the output level's new tables hold exactly the inputs' newest copies, as the last answers
@@ -214,7 +216,8 @@ fn pick(db: &mut Db, rule: &Fickle, budget: usize, seen: &mut Seen) {
     assert_eq!(s.entries_read, s.entries_written + s.tombstones_dropped + s.shadowed);
 }
 
-/// A cleanup to its end, or abandoned after a range and resumed.
+/// A cleanup to its end, or abandoned after a range and taken up again: a shadow-mode one resumed where it stopped,
+/// a merge-mode one started over (in either mode).
 fn cleanup(db: &mut Db, rule: &Fickle, budget: usize, stop: bool, shadow: bool, seen: &mut Seen) {
     let before = raw(db);
     let keep = if shadow { db.shadow_keep().unwrap_or(0) } else { 0 };
@@ -222,7 +225,9 @@ fn cleanup(db: &mut Db, rule: &Fickle, budget: usize, stop: bool, shadow: bool, 
     let bottom = c.levels().1;
     let above = newest(db, |_, l| l < bottom);
     let first_merge = c.cleanup().unwrap().merge;
-    let mut resumed = false;
+    // The mode of the pass that runs now.
+    let mut merge = first_merge;
+    let mut again = false;
     loop {
         let r = advance(db, &mut c, budget, rule).unwrap();
         // The tables above are as they were, whatever expired in them, until the merge mode's final drop.
@@ -231,28 +236,37 @@ fn cleanup(db: &mut Db, rule: &Fickle, budget: usize, stop: bool, shadow: bool, 
             Stop::Committed(_) => {
                 assert!(after == above, "a step changed the tables above");
                 check_reads(db, &before, rule, "between steps");
-                let at = c.cleanup_resume();
-                if stop && !resumed && at.is_some() {
+                if stop && !again {
+                    let at = c.cleanup_resume();
+                    // A merge-mode pass leaves no resume point: its done ranges hold copies of the tables above.
+                    assert_eq!(at.is_none(), first_merge, "a resume point after a step, merge {first_merge}");
                     c.abandon(&mut db.engine);
                     db.engine.reclaim();
                     db.check_extents();
-                    let Some(next) = db.engine.begin_cleanup(0, at.as_deref()).unwrap() else { return };
+                    db.check_baseline();
+                    // Started over, every other time with room for the shadow mode only.
+                    let over_in_shadow = first_merge && seen.resumed[1] % 2 == 0;
+                    let keep = if over_in_shadow { db.shadow_keep().unwrap_or(0) } else { 0 };
+                    let Some(next) = db.engine.begin_cleanup(keep, at.as_deref()).unwrap() else { return };
                     let p = next.cleanup().unwrap();
                     // (0 resumed: the done range left no table, or the one range is done again.)
-                    assert!(!p.merge, "{p:?}");
+                    assert!(first_merge || !p.merge, "{p:?}");
+                    assert!(!first_merge || p.resumed == 0, "{p:?}");
                     seen.skipped_done += u64::from(p.resumed > 0);
+                    seen.over_in_shadow += u64::from(first_merge && !p.merge);
                     c = next;
-                    resumed = true;
+                    merge = p.merge;
+                    again = true;
                     seen.resumed[usize::from(first_merge)] += 1;
                 }
             }
             Stop::Done(d) => {
                 c.abandon(&mut db.engine);
-                let merge = first_merge && !resumed;
                 assert_eq!(d.cleanup.unwrap().dropped, merge);
                 assert!(if merge { after.is_empty() } else { after == above }, "merge {merge}");
-                if !first_merge {
-                    // What the tables above hold is at the bottom no more (skipped ranges hold none of it).
+                if !merge {
+                    // What the tables above hold is at the bottom no more (skipped ranges hold none of it), also
+                    // after a merge-mode pass wrote copies of it there and a shadow-mode one started over.
                     let left = newest(db, |_, l| l == bottom);
                     assert!(above.keys().all(|k| !left.contains_key(k)), "a shadowed copy stayed");
                 }
@@ -291,6 +305,7 @@ fn merges_follow_the_last_answer_about_each_key() {
             check_reads(&mut db, &before, &rule, "a merge");
             db.check_extents();
             db.check_levels();
+            db.check_baseline();
             clock = rule.now.get();
             seen.asked += rule.asked.get();
             seen.to_no += rule.to_no.get();
@@ -301,6 +316,7 @@ fn merges_follow_the_last_answer_about_each_key() {
     assert!(seen.asked > 1000 && seen.to_no > 5 && seen.to_yes > 20, "{seen:?}");
     assert!(seen.written > 20 && seen.dropped > 200 && seen.merges > 20 && seen.shadows > 20, "{seen:?}");
     assert!(seen.resumed[0] > 5 && seen.resumed[1] > 5 && seen.skipped_done > 5, "{seen:?}");
+    assert!(seen.over_in_shadow > 2 && seen.resumed[1] > seen.over_in_shadow, "{seen:?}");
 }
 
 /// Every value expired: a compaction and both modes of a cleanup write nothing where nothing is left, and the tables

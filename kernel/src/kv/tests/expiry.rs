@@ -15,6 +15,12 @@
 //! waiting for its table removal), and keep it otherwise. What a wrong drop loses shows after a "reboot" of the
 //! owner: a record still in the log that builds on the value (a PERSIST, an APPEND) is replayed without its base.
 //! No command changes an expiry before roadmap 8.3, so the PERSISTs go through the store as the timed SETs do.
+//!
+//! The fourth part (roadmap 8.2b-iv, "Cleanup by expiry") is about what makes a cleanup worth it on a full core: the
+//! entries of a table above the bottom level count as deletes once all of them have expired by the owner's cached
+//! time, and a table a shadow-mode cleanup already ran against counts nothing, whenever its entries expire (`lsm`
+//! compaction docs, "Baseline"). A test that expects no cleanup shows that the compactor did look
+//! (`lsm::COMPACT_RUNS`).
 
 use alloc::{boxed::Box, format, vec, vec::Vec};
 use core::{
@@ -33,8 +39,8 @@ use super::{
     holds::{IO, NIL, OK, del, fail_log, int, jobs_on, one_reply, until, wait_quiet},
     keys_of,
     lsm::{
-        SMALL, flush_all, freeze_at_all, freeze_now_here, hold_compactions, kick_compactor, kick_flusher_here,
-        lsm_info, set_cache_on, value, wait_for,
+        DISK_FULL, SMALL, flush_all, freeze_at_all, freeze_now_here, hold_compactions, kick_compactor,
+        kick_flusher_here, lsm_info, set_cache_on, value, wait_for,
     },
     mget::{Cap, GATHER_OOM, Line, array, expect, mget, no_charge, passes},
     mset::msetnx,
@@ -3044,5 +3050,504 @@ fn expiry_a_compaction_stale_at_a_yield_counts_what_it_held_and_no_drops() {
         assert!(!i.broken, "{what}: {i:?}");
         expect(&[cmd(&[b"GET", &timed[0]]), cmd(&[b"DBSIZE"])].concat(), &[NIL, &int(0)[..]].concat(), what);
     }
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Cleanup by expiry (roadmap 8.2b-iv): what a cleanup is worth counts expired entries, and no table twice
+
+/// A value of about a page for `key`.
+fn page_value(key: &[u8]) -> Vec<u8> {
+    [key, &[b'c'; 4000][..]].concat()
+}
+
+/// One table below L0 on core `c` (the tests' own core), nothing above it: `n` keys with values of about a page.
+fn bottom_table(c: usize, n: usize, tag: &str) -> Vec<Vec<u8>> {
+    let k = keys_of(c, n, tag);
+    for chunk in k.chunks(8) {
+        let mut s = Script::default();
+        for key in chunk {
+            s.add(&[b"SET", key, &page_value(key)], OK);
+        }
+        s.run("SET");
+    }
+    flush_to_tables(&[c]);
+    let i = force_compaction(c);
+    assert!(i.l0 == 0 && i.tables == 1 && i.entries == n as u64, "not one table below L0: {i:?}");
+    k
+}
+
+/// DEL of every key in `keys`, each deleting one.
+fn del_each(keys: &[Vec<u8>], what: &str) {
+    for chunk in keys.chunks(32) {
+        let mut s = Script::default();
+        for key in chunk {
+            s.add(&[b"DEL", key], &int(1));
+        }
+        s.run(what);
+    }
+}
+
+/// Sets core `c`'s freeze size (it sets `flush_pages`, what a cleanup leaves free: nine eighths of it and a page's
+/// slack) so that a little less than a merge-mode cleanup's room is left: the next cleanup takes the shadow mode, and
+/// its one output (an extent for a table of the target size, which the bottom table is under) still fits. As in
+/// `cleanup_keeps_what_the_memtables_build_on`.
+fn leave_room_for_the_shadow_mode_only(c: usize) {
+    let i = lsm_info(c);
+    let cfg = ::lsm::LevelConfig::for_area(i.area_pages);
+    assert_eq!(cfg.target_table_pages, i.target_pages, "{i:?}");
+    assert_eq!(i.reclaiming, 0, "{i:?}");
+    // What the merge mode needs free: room for the tables above the bottom level and its largest table.
+    let merge_room = i.merge_room.expect("a level below L0 holds tables").0;
+    let free = i.area_pages - i.used_pages;
+    let left = merge_room - 4;
+    assert!(free > left + 16, "{i:?}");
+    let pages = (free - left - 8) * 8 / 9;
+    run_on(c, freeze_at_here, pages as usize * 4096).expect("run_on");
+    let j = lsm_info(c);
+    let keep = j.flush_pages;
+    assert!(keep < free && merge_room > free - keep, "not the shadow mode: {keep} of {free} pages kept: {i:?}");
+    assert_eq!(j.merge_room, Some((merge_room, free - keep)), "{j:?}");
+    assert!(free - keep > i.target_pages + 32, "no room for the output: {} pages left: {i:?}", free - keep);
+}
+
+/// The cleanup core `c` would begin now takes the merge mode, by the engine's rule, with `margin` pages to spare
+/// (for a small table that lands before it begins).
+fn the_merge_mode_fits(c: usize, margin: u64, what: &str) {
+    let i = lsm_info(c);
+    assert_eq!(i.reclaiming, 0, "{what}: {i:?}");
+    let (needed, free) = i.merge_room.expect("a level below L0 holds tables");
+    assert!(needed + margin <= free, "{what}: not the merge mode ({needed} pages needed, {free} free): {i:?}");
+}
+
+/// Makes core `c` full for good with its active store (it has entries) waiting for a flush that is refused, as the
+/// 8.2b-iii cleanup tests do, and lets the compactor go: its next run is a cleanup. Returns the states before it
+/// and at its end; the compactor is held again.
+fn full_then_a_cleanup(c: usize) -> (lsm::LsmInfo, lsm::LsmInfo) {
+    let before = lsm_info(c);
+    lsm::TABLE_LIMIT[c].store(1, Ordering::SeqCst);
+    lsm::FLOOR_PAGES[c].store(before.area_pages, Ordering::SeqCst);
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    freeze(c);
+    let i = wait_for(c, "the cleanup's end", |i| i.stats.cleanups_done > before.stats.cleanups_done && !i.compacting);
+    lsm::COMPACT_HOLD[c].store(true, Ordering::SeqCst);
+    let s = &i.stats;
+    assert_eq!(
+        (s.cleanups, s.cleanup_steps, s.cleanups_done, s.compactions_stale),
+        (
+            before.stats.cleanups + 1,
+            before.stats.cleanup_steps + 1,
+            before.stats.cleanups_done + 1,
+            before.stats.compactions_stale
+        ),
+        "{i:?}"
+    );
+    assert!(i.disk_full && i.frozen == 1 && s.flushes == before.stats.flushes, "the store that waits: {i:?}");
+    (before, i)
+}
+
+/// Wakes core `c`'s compactor (the tests hold it otherwise) and waits until it looked at what to do after that wake
+/// and nothing runs any more: the state then. The compactor is held again.
+fn the_compactor_looks(c: usize) -> lsm::LsmInfo {
+    let runs = lsm::COMPACT_RUNS[c].load(Ordering::SeqCst);
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    kick_compactor(c, false);
+    until(&mut [], &mut Shared::new(), "the compactor to look", |_| lsm::COMPACT_RUNS[c].load(Ordering::SeqCst) > runs);
+    let i = wait_for(c, "the compactor's end", |i| !i.compacting);
+    lsm::COMPACT_HOLD[c].store(true, Ordering::SeqCst);
+    i
+}
+
+/// The store that waits on a full core lands in a table: the flush refused for the test's table limit goes ahead.
+/// The core is full again at its commit (the floor is the whole area).
+fn the_waiting_store_lands(c: usize) -> lsm::LsmInfo {
+    let before = lsm_info(c);
+    assert!(before.frozen == 1 && before.disk_full, "{before:?}");
+    lsm::TABLE_LIMIT[c].store(0, Ordering::SeqCst);
+    run_on(c, kick_flusher_here, 0).expect("run_on");
+    let i = wait_for(c, "the waiting store's flush", |i| i.frozen == 0 && !i.flushing && i.disk_full);
+    assert_eq!((i.stats.flushes, i.tables), (before.stats.flushes + 1, before.tables + 1), "{i:?}");
+    i
+}
+
+/// A table above the bottom level whose entries have all expired is worth a cleanup, by this core's cached time: on
+/// a full core where no delete came in, the compactor finds nothing to do while the expiry is ahead; once the clock
+/// passed it and a change event comes (a flush's commit), a cleanup runs, drops the expired values with the copies
+/// under them, and writes are accepted again.
+#[test_case]
+fn expiry_a_table_of_expired_entries_is_worth_a_cleanup_that_ends_the_full_state() {
+    let _s = Session::start();
+    hold_compactions();
+    let c = get_cpu_id();
+    let at = time::wall::wall_ms() + HOUR;
+    let (n, nt) = (120usize, 48usize);
+    let k = bottom_table(c, n, "exp-worth");
+    let filler = keys_of(c, 3, "exp-worth-filler");
+    // Above it: newer values of `nt` of its keys, all with the expiry, and one plain value. No tombstone.
+    let timed: Vec<(&[u8], &[u8], u64)> = k[..nt].iter().map(|key| (key.as_slice(), &b"new"[..], at)).collect();
+    put_timed(&timed);
+    expect(&cmd(&[b"SET", &filler[0], b"plain"]), OK, "SET");
+    flush_to_tables(&[c]);
+    // Full from the next commit on, until a cleanup frees more than a flush's pages: the floor is the free pages now.
+    run_on(c, freeze_at_here, SMALL).expect("run_on");
+    let i = lsm_info(c);
+    assert_eq!((i.l0, i.tables, i.tombstones), (1, 2, 0), "{i:?}");
+    let free = i.area_pages - i.used_pages;
+    assert!(i.flush_pages + 8 < nt as u64, "the cleanup frees too little to end the full state: {i:?}");
+    lsm::FLOOR_PAGES[c].store(free + 1, Ordering::SeqCst);
+    expect(&cmd(&[b"SET", &filler[1], b"plain"]), OK, "SET");
+    freeze(c);
+    let full = wait_for(c, "a full core", |i| i.frozen == 0 && !i.flushing && i.disk_full);
+    assert_eq!(full.stats.disk_fulls, i.stats.disk_fulls + 1, "{full:?}");
+    expect(&cmd(&[b"SET", &filler[2], b"x"]), DISK_FULL, "SET while full");
+    // The expiry is ahead: the compactor looks and finds no cleanup worth it (and no compaction due).
+    let looked = the_compactor_looks(c);
+    let s = &looked.stats;
+    assert_eq!((s.cleanups, s.compactions), (full.stats.cleanups, full.stats.compactions), "{looked:?}");
+    assert!(looked.disk_full, "{looked:?}");
+    advance_to(at);
+    // A change event: a DEL (accepted while full) and its store's flush. The flush's commit wakes the compactor.
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    expect(&cmd(&[b"DEL", &k[nt]]), &int(1), "DEL while full");
+    freeze(c);
+    let i = wait_for(c, "the cleanup's end", |i| i.stats.cleanups_done > full.stats.cleanups_done && !i.compacting);
+    lsm::COMPACT_HOLD[c].store(true, Ordering::SeqCst);
+    let s = &i.stats;
+    assert_eq!((s.cleanups, s.cleanups_done), (full.stats.cleanups + 1, full.stats.cleanups_done + 1), "{i:?}");
+    // The merge mode (the area has room): the expired values went with the copies under them and the tables above.
+    assert_eq!(drops_since(&full.stats, s), (0, nt as u64, 0, 0), "{i:?}");
+    let left = (n - nt - 1) as u64 + 2;
+    assert_eq!((i.l0, i.tables, i.entries, i.tombstones), (0, 1, left, 0), "{i:?}");
+    assert!(!i.disk_full, "the cleanup's room did not end the full state: {i:?}");
+    let mut s = Script::default();
+    s.add(&[b"SET", &filler[2], b"back"], OK).add(&[b"GET", &filler[2]], &bulk(b"back"));
+    for key in k[..=nt].iter().step_by(7) {
+        s.add(&[b"GET", key], NIL);
+    }
+    for key in k[nt + 1..].iter().step_by(11) {
+        s.add(&[b"GET", key], &bulk(&page_value(key)));
+    }
+    s.add(&[b"DBSIZE"], &int(left as usize + 1));
+    s.run("after the cleanup");
+    lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// The shape of the tests below on core `c`: a bottom table of nearly the target size, and above it a table with
+/// tombstones for `nd` of its keys (worth a cleanup: more than one in `lsm::CLEANUP_DELETES` of its entries), with
+/// what `more` writes (given the bottom table's other keys) and a plain value. Returns the bottom table's keys.
+fn bottom_and_deletes(c: usize, tag: &str, more: impl FnOnce(&[Vec<u8>])) -> (Vec<Vec<u8>>, usize) {
+    let cfg = ::lsm::LevelConfig::for_area(lsm_info(c).area_pages);
+    let n = cfg.target_table_pages as usize - 20;
+    let nd = n / ::lsm::CLEANUP_DELETES as usize + 1;
+    let k = bottom_table(c, n, tag);
+    del_each(&k[..nd], "DEL");
+    more(&k[nd..]);
+    expect(&cmd(&[b"SET", &keys_of(c, 1, &format!("{tag}-plain"))[0], b"plain"]), OK, "SET");
+    flush_to_tables(&[c]);
+    (k, nd)
+}
+
+/// No wasted pass: a shadow-mode cleanup ran against a table above the bottom level while that table's values had
+/// not expired; the clock passes their expiry, the compactor looks, and no second cleanup begins (the bottom copies
+/// those values shadowed are gone already). The control, so that the look provably leads to a cleanup when one is
+/// worth it: a table that came in after the pass, whose values expire later, counts once they did.
+#[test_case]
+fn expiry_no_second_cleanup_for_a_table_whose_entries_expire_after_a_pass_ran_against_it() {
+    let _s = Session::start();
+    hold_compactions();
+    let c = get_cpu_id();
+    let base = time::wall::wall_ms();
+    let (at, later) = (base + HOUR, base + 2 * HOUR);
+    let (ne, nc) = (30usize, 30usize);
+    // Above the bottom table: the tombstones, and values of `ne` more of its keys that expire at `at`.
+    let (k, nd) = bottom_and_deletes(c, "exp-twice", |rest| {
+        let timed: Vec<(&[u8], &[u8], u64)> = rest[..ne].iter().map(|key| (key.as_slice(), &b"new"[..], at)).collect();
+        put_timed(&timed);
+    });
+    let n = k.len();
+    let second = &k[nd + ne..nd + ne + nc];
+    // In the store that will wait while the core is full: values of `nc` other bottom keys that expire at `later`.
+    let timed: Vec<(&[u8], &[u8], u64)> = second.iter().map(|key| (key.as_slice(), &b"newer"[..], later)).collect();
+    put_timed(&timed);
+    expect(&cmd(&[b"SET", &keys_of(c, 1, "exp-twice-wait")[0], b"plain"]), OK, "SET");
+    leave_room_for_the_shadow_mode_only(c);
+    let (before, i) = full_then_a_cleanup(c);
+    let (n, nd, ne, nc) = (n as u64, nd as u64, ne as u64, nc as u64);
+    assert_eq!((before.l0, before.entries, before.tombstones), (1, n + nd + ne + 1, nd), "{before:?}");
+    // The shadow mode: the table above stays, the bottom lost the deleted keys and those under the newer values.
+    assert_eq!((i.l0, i.entries, i.tombstones), (1, n + 1, nd), "not the shadow mode: {i:?}");
+    assert_eq!(drops_since(&before.stats, &i.stats), (0, 0, 0, 0), "nothing had expired: {i:?}");
+    assert_eq!((i.baseline.0.is_some(), i.baseline.1, i.cleaned), (true, 0, 1), "the pass flagged no table: {i:?}");
+    // The store that waited lands (before its values expire: a table of values, not of tombstones).
+    let landed = the_waiting_store_lands(c);
+    assert_eq!((landed.l0, landed.entries, landed.cleaned), (2, n + 1 + nc + 1, 1), "{landed:?}");
+
+    advance_to(at);
+    // The table the pass ran against now holds `ne` expired values, enough for a cleanup by their number. The
+    // compactor looks: none begins.
+    assert!(ne * ::lsm::CLEANUP_DELETES >= n - nd - ne, "the expired values alone would not be worth a cleanup");
+    let looked = the_compactor_looks(c);
+    assert_eq!(
+        (looked.stats.cleanups, looked.stats.cleanup_steps, looked.stats.compactions),
+        (i.stats.cleanups, i.stats.cleanup_steps, i.stats.compactions),
+        "a second pass for the table the first one ran against: {looked:?}"
+    );
+    assert!(looked.disk_full && looked.cleaned == 1, "{looked:?}");
+    // What the compactor judged by, at its cached time: all the deletes above the bottom level are worth a cleanup
+    // (the tombstones and the expired values), and none of them is new.
+    let (all, bottom) = looked.all_deletes;
+    assert_eq!((all, bottom), (nd + ne, n - nd - ne), "{looked:?}");
+    assert!(all * ::lsm::CLEANUP_DELETES >= bottom, "the look had nothing to refuse: {looked:?}");
+    assert_eq!(looked.new_deletes, (0, bottom), "{looked:?}");
+
+    // The control: the other table's values expire, and the same look begins a cleanup for them.
+    advance_to(later);
+    the_merge_mode_fits(c, 0, "the control's cleanup");
+    assert_eq!(lsm_info(c).new_deletes, (nc, n - nd - ne), "the table that came in after the pass");
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    kick_compactor(c, false);
+    let j = wait_for(c, "the control's cleanup", |j| j.stats.cleanups_done > i.stats.cleanups_done && !j.compacting);
+    lsm::COMPACT_HOLD[c].store(true, Ordering::SeqCst);
+    assert_eq!(
+        (j.stats.cleanups, j.stats.cleanup_steps, j.stats.cleanups_done),
+        (i.stats.cleanups + 1, i.stats.cleanup_steps + 1, i.stats.cleanups_done + 1),
+        "{j:?}"
+    );
+    // The merge mode this time (the first pass made its room): the tables above went, with their expired values, the
+    // copies under them and the tombstones; their two plain values are in the bottom table.
+    assert_eq!(
+        (j.l0, j.entries, j.tombstones, j.cleaned),
+        (0, n - nd - ne - nc + 2, 0, 0),
+        "not the merge mode: {j:?}"
+    );
+    assert_eq!(drops_since(&i.stats, &j.stats), (0, ne + nc, 0, 0), "{j:?}");
+    let mut s = Script::default();
+    for key in k[..(nd + ne + nc) as usize].iter().step_by(5) {
+        s.add(&[b"GET", key], NIL);
+    }
+    for key in k[(nd + ne + nc) as usize..].iter().step_by(29) {
+        s.add(&[b"GET", key], &bulk(&page_value(key)));
+    }
+    s.run("after the cleanups");
+    lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// A table flushed while a shadow-mode cleanup runs is among the tables the resumed pass runs over, but the ranges
+/// done before the abandon never ran against it: the resumed pass's end flags only the table the pass began with.
+/// The flushed table's deletes stay new (the bottom level still holds their keys, in the range done first), and
+/// they begin the next cleanup, which drops them.
+#[test_case]
+fn expiry_a_table_flushed_during_an_abandoned_cleanup_is_not_flagged_at_its_resumed_end() {
+    let _s = Session::start();
+    hold_compactions();
+    let c = get_cpu_id();
+    let cfg = ::lsm::LevelConfig::for_area(lsm_info(c).area_pages);
+    // A bottom level of two tables or more: half as many keys again as a table holds.
+    let n = cfg.target_table_pages as usize * 3 / 2;
+    let mut k = keys_of(c, n, "exp-resume");
+    for chunk in k.chunks(8) {
+        let mut s = Script::default();
+        for key in chunk {
+            s.add(&[b"SET", key, &page_value(key)], OK);
+        }
+        s.run("SET");
+    }
+    flush_to_tables(&[c]);
+    let i = force_compaction(c);
+    assert!(i.l0 == 0 && i.tables >= 2 && i.entries == n as u64, "not two tables below L0: {i:?}");
+    // In key order: the first keys lie in the first bottom table's range, the last in the last one's.
+    k.sort();
+    let each = ::lsm::CLEANUP_DELETES as usize;
+    let (nd, nf) = (n / each + 2, n / each + 1);
+    let (lo, hi) = (nd / 2, nd - nd / 2);
+    assert!(lo + nf < n / 3, "the first deletes are not all in the first table's range");
+    // The table the pass begins with: deletes in the first range and in the last one, and a plain value.
+    del_each(&k[..lo], "DEL");
+    del_each(&k[n - hi..], "DEL");
+    expect(&cmd(&[b"SET", &keys_of(c, 1, "exp-resume-plain")[0], b"plain"]), OK, "SET");
+    flush_to_tables(&[c]);
+    // In the store that will wait while the core is full: more deletes in the first range, worth a cleanup alone.
+    let during = &k[lo..lo + nf];
+    del_each(during, "DEL");
+    leave_room_for_the_shadow_mode_only(c);
+    let before = lsm_info(c);
+    assert_eq!((before.l0, before.tombstones, before.new_deletes.0), (1, nd as u64, nd as u64), "{before:?}");
+
+    // Full, with the store waiting; the cleanup begins and waits before its first step.
+    lsm::COMPACT_PAUSE[c].store(true, Ordering::SeqCst);
+    lsm::TABLE_LIMIT[c].store(1, Ordering::SeqCst);
+    lsm::FLOOR_PAGES[c].store(before.area_pages, Ordering::SeqCst);
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    freeze(c);
+    until(&mut [], &mut Shared::new(), "the cleanup to begin", |_| lsm::COMPACT_PAUSED[c].load(Ordering::SeqCst));
+    lsm::COMPACT_HOLD[c].store(true, Ordering::SeqCst);
+    let begun = lsm_info(c);
+    assert!(begun.compacting && begun.stats.cleanups == before.stats.cleanups + 1, "{begun:?}");
+    // The store lands while the pass runs: a table above the bottom level that is not in the pass's snapshot.
+    let landed = the_waiting_store_lands(c);
+    assert_eq!((landed.l0, landed.tombstones), (2, (nd + nf) as u64), "{landed:?}");
+    // The pass does its first range and is abandoned (as for want of room).
+    lsm::CLEANUP_STOP_AFTER[c].store(1, Ordering::SeqCst);
+    lsm::COMPACT_PAUSE[c].store(false, Ordering::SeqCst);
+    let cut = wait_for(c, "the cleanup's abandon", |i| {
+        i.stats.compactions_refused > begun.stats.compactions_refused && !i.compacting
+    });
+    let s = &cut.stats;
+    assert_eq!(
+        (s.cleanups, s.cleanup_steps, s.cleanups_done),
+        (before.stats.cleanups + 1, before.stats.cleanup_steps + 1, before.stats.cleanups_done),
+        "{cut:?}"
+    );
+    assert_eq!((cut.baseline, cut.cleaned), ((None, 0), 0), "an abandoned pass flagged a table: {cut:?}");
+    assert_eq!(cut.entries, (n - lo + nd + 1 + nf) as u64, "the first range lost the keys its table deletes: {cut:?}");
+
+    // The compactor resumes it (the tables above are those of the abandon): it begins, and runs to its end.
+    lsm::COMPACT_PAUSE[c].store(true, Ordering::SeqCst);
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    kick_compactor(c, false);
+    until(&mut [], &mut Shared::new(), "the resumed cleanup to begin", |_| {
+        lsm::COMPACT_PAUSED[c].load(Ordering::SeqCst)
+    });
+    lsm::COMPACT_HOLD[c].store(true, Ordering::SeqCst);
+    lsm::COMPACT_PAUSE[c].store(false, Ordering::SeqCst);
+    let r =
+        wait_for(c, "the resumed cleanup's end", |i| i.stats.cleanups_done > cut.stats.cleanups_done && !i.compacting);
+    let s = &r.stats;
+    // One more step: the ranges after the first (a pass started over would do the first again).
+    assert_eq!(
+        (s.cleanups, s.cleanup_steps, s.cleanups_done),
+        (before.stats.cleanups + 2, before.stats.cleanup_steps + 2, before.stats.cleanups_done + 1),
+        "not resumed: {r:?}"
+    );
+    // The table the pass began with is flagged; the one flushed meanwhile is not, and its deletes are new.
+    assert_eq!((r.l0, r.tombstones, r.cleaned), (2, (nd + nf) as u64, 1), "{r:?}");
+    assert_eq!((r.baseline.0.is_some(), r.baseline.1), (true, 0), "{r:?}");
+    let bottom = (n - nd) as u64;
+    assert_eq!((r.all_deletes, r.new_deletes), (((nd + nf) as u64, bottom), (nf as u64, bottom)), "{r:?}");
+    // They are: the bottom level still holds every key the flushed table deletes.
+    assert_eq!(r.entries, bottom + (nd + 1 + nf) as u64, "{r:?}");
+    assert!(nf as u64 * ::lsm::CLEANUP_DELETES >= bottom, "the flushed table's deletes are not worth a cleanup");
+
+    // The next look begins the cleanup they are worth (the merge mode: the pass made its room).
+    the_merge_mode_fits(c, 0, "the next cleanup");
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    kick_compactor(c, false);
+    let j = wait_for(c, "the next cleanup", |j| j.stats.cleanups_done > r.stats.cleanups_done && !j.compacting);
+    lsm::COMPACT_HOLD[c].store(true, Ordering::SeqCst);
+    assert_eq!((j.stats.cleanups, j.stats.cleanups_done), (r.stats.cleanups + 1, r.stats.cleanups_done + 1), "{j:?}");
+    assert_eq!((j.l0, j.tombstones, j.cleaned), (0, 0, 0), "not the merge mode: {j:?}");
+    assert_eq!(j.entries, bottom - nf as u64 + 1, "the flushed table's deletes dropped nothing: {j:?}");
+    let mut s = Script::default();
+    for key in k[..lo + nf].iter().step_by(5).chain(k[n - hi..].iter().step_by(5)) {
+        s.add(&[b"GET", key], NIL);
+    }
+    for key in k[lo + nf..n - hi].iter().step_by(37) {
+        s.add(&[b"GET", key], &bulk(&page_value(key)));
+    }
+    s.run("after the cleanups");
+    lsm::TABLE_LIMIT[c].store(0, Ordering::SeqCst);
+    lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// A FLUSHALL forgets what cleanups ran against: nothing is flagged after it, and the tables that come next count
+/// in full (their deletes are worth a cleanup, which runs).
+#[test_case]
+fn expiry_a_flushall_forgets_what_a_cleanup_ran_against() {
+    let _s = Session::start();
+    hold_compactions();
+    let c = get_cpu_id();
+    let (_, nd) = bottom_and_deletes(c, "exp-forget", |_| {});
+    expect(&cmd(&[b"SET", &keys_of(c, 1, "exp-forget-wait")[0], b"plain"]), OK, "SET");
+    leave_room_for_the_shadow_mode_only(c);
+    let (_, i) = full_then_a_cleanup(c);
+    assert_eq!((i.l0, i.tombstones), (1, nd as u64), "not the shadow mode: {i:?}");
+    assert_eq!((i.baseline.0.is_some(), i.baseline.1, i.cleaned), (true, 0, 1), "the pass flagged no table: {i:?}");
+
+    lsm::TABLE_LIMIT[c].store(0, Ordering::SeqCst);
+    lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+    expect(&cmd(&[b"FLUSHALL"]), OK, "FLUSHALL");
+    let gone = wait_for(c, "the table removal", |i| i.tables == 0 && !i.drop_tables && i.frozen == 0 && !i.flushing);
+    assert_eq!((gone.baseline, gone.cleaned), ((None, 0), 0), "the removal left a baseline: {gone:?}");
+    assert!(!gone.disk_full && gone.stats.removals == i.stats.removals + 1, "{gone:?}");
+
+    // The next tables: a bottom table and deletes above it, on a core that is full again (a freeze size that leaves
+    // the merge mode its room).
+    run_on(c, freeze_at_here, 16 << 20).expect("run_on");
+    let n = 64usize;
+    let nd = n / ::lsm::CLEANUP_DELETES as usize + 1;
+    let k = bottom_table(c, n, "exp-forget-next");
+    del_each(&k[..nd], "DEL");
+    flush_to_tables(&[c]);
+    expect(&cmd(&[b"SET", &keys_of(c, 1, "exp-forget-wait2")[0], b"plain"]), OK, "SET");
+    let (before, j) = full_then_a_cleanup(c);
+    assert_eq!((before.baseline, before.cleaned, before.tombstones), ((None, 0), 0, nd as u64), "{before:?}");
+    // The merge mode (the area has room): the deleted keys are gone, with the table above.
+    assert_eq!((j.l0, j.entries, j.tombstones), (0, (n - nd) as u64, 0), "{j:?}");
+    lsm::TABLE_LIMIT[c].store(0, Ordering::SeqCst);
+    lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
+    wait_quiet(&mut [], &mut Shared::new());
+}
+
+/// Without any expiry a cleanup's worth is what it was with a count of tombstones as the baseline: after a
+/// shadow-mode cleanup, a few more deletes (fewer than one in `lsm::CLEANUP_DELETES` of the bottom level's entries)
+/// begin none, although the tombstones above the bottom level together would; the DEL that makes the new ones
+/// worth it freezes its store, and its flush is followed by the next cleanup. The counters step by one each time.
+#[test_case]
+fn expiry_without_expiries_only_new_deletes_are_worth_the_next_cleanup() {
+    let _s = Session::start();
+    hold_compactions();
+    let c = get_cpu_id();
+    let few = 2usize;
+    let (k, nd) = bottom_and_deletes(c, "exp-plain", |_| {});
+    let n = k.len();
+    // In the store that will wait while the core is full: a few more deletes.
+    del_each(&k[nd..nd + few], "DEL");
+    leave_room_for_the_shadow_mode_only(c);
+    let (before, i) = full_then_a_cleanup(c);
+    assert_eq!((before.l0, before.tombstones), (1, nd as u64), "{before:?}");
+    let bottom = (n - nd) as u64;
+    assert_eq!((i.l0, i.entries, i.tombstones, i.cleaned), (1, bottom + nd as u64 + 1, nd as u64, 1), "{i:?}");
+    assert_eq!(drops_since(&before.stats, &i.stats), (0, 0, 0, 0), "{i:?}");
+
+    // The few land: with the first table's tombstones they would be worth a cleanup, alone they are not.
+    let landed = the_waiting_store_lands(c);
+    assert_eq!((landed.l0, landed.tombstones), (2, (nd + few) as u64), "{landed:?}");
+    let each = ::lsm::CLEANUP_DELETES;
+    assert!((few as u64) * each < bottom && (nd + few) as u64 * each >= bottom, "the test's numbers show nothing");
+    let looked = the_compactor_looks(c);
+    assert_eq!(
+        (looked.stats.cleanups, looked.stats.cleanup_steps, looked.stats.compactions, looked.stats.freezes),
+        (i.stats.cleanups, i.stats.cleanup_steps, i.stats.compactions, landed.stats.freezes),
+        "a cleanup for deletes one already ran against: {looked:?}"
+    );
+
+    // More deletes, one at a time: none freezes its store until the new ones (the few, and those in the store) are
+    // worth a cleanup; then the store freezes, its flush lands and the cleanup follows.
+    let need = (bottom.div_ceil(each) as usize).saturating_sub(few);
+    assert!(need >= 4 && nd + few + need + 1 < n, "{need} more deletes needed");
+    // The cleanup that follows takes the merge mode, also once the store of those deletes is a small table.
+    the_merge_mode_fits(c, 32, "the next cleanup");
+    lsm::COMPACT_HOLD[c].store(false, Ordering::SeqCst);
+    for (j, key) in k[nd + few..nd + few + need + 1].iter().enumerate() {
+        expect(&cmd(&[b"DEL", key]), &int(1), "DEL while full");
+        let now = lsm_info(c);
+        // The DEL that finds `need` deletes in its store freezes it before it is applied.
+        assert_eq!(now.stats.freezes > looked.stats.freezes, j >= need, "DEL {j} of {need}: {now:?}");
+    }
+    let j = wait_for(c, "the next cleanup", |j| j.stats.cleanups_done > i.stats.cleanups_done && !j.compacting);
+    lsm::COMPACT_HOLD[c].store(true, Ordering::SeqCst);
+    assert_eq!(
+        (j.stats.cleanups, j.stats.cleanup_steps, j.stats.cleanups_done, j.stats.freezes),
+        (i.stats.cleanups + 1, i.stats.cleanup_steps + 1, i.stats.cleanups_done + 1, looked.stats.freezes + 1),
+        "{j:?}"
+    );
+    // The merge mode this time (the first pass made its room): the tables above went with every key they deleted;
+    // their one plain value is in the bottom table.
+    assert_eq!((j.l0, j.tombstones, j.cleaned), (0, 0, 0), "not the merge mode: {j:?}");
+    assert_eq!(j.entries, bottom - (few + need) as u64 + 1, "{j:?}");
+    lsm::FLOOR_PAGES[c].store(0, Ordering::SeqCst);
     wait_quiet(&mut [], &mut Shared::new());
 }

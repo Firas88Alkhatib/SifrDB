@@ -111,6 +111,16 @@ pub struct Engine {
     pub(crate) compact_ptr: Vec<Option<crate::TableMeta>>,
     /// Decoded data blocks for reads ([`Get::step_cached`]); disabled until [`set_cache`](Self::set_cache).
     pub(crate) cache: BlockCache,
+    /// The bottom level the tables' `cleaned` flags refer to (`compact` module docs, "Baseline"): the deepest level
+    /// holding tables whenever it is set. `None`: no table of the version is flagged.
+    pub(crate) baseline: Option<usize>,
+    /// Tombstones in unflagged tables above the bottom level that a shadow-mode cleanup already ran against (they
+    /// came out of flagged tables in a compaction that also took unflagged ones); 0 without a baseline.
+    pub(crate) credit: u64,
+    /// Entries that compactions of picks moved from above into the baseline's bottom level since the flags were set
+    /// (they lie under the flagged tables, whose deletes never ran against them: the bound of what the baseline
+    /// hides); 0 without a baseline.
+    pub(crate) moved: u64,
 }
 
 impl Engine {
@@ -149,6 +159,10 @@ impl Engine {
             compacting: false,
             compact_ptr: Vec::new(),
             cache: BlockCache::disabled(),
+            // In memory only: after a restart every delete counts as new.
+            baseline: None,
+            credit: 0,
+            moved: 0,
         })
     }
 
@@ -313,6 +327,8 @@ impl Commit {
             // No memory for the new list: keep reading the removed tables (their extents stay in use) rather than
             // fail; the manifest on disk no longer has them, so the next recovery frees them.
         }
+        // What a cleanup ran against is gone or lies over other tables now: every delete counts as new.
+        engine.clear_baseline();
         drop(old);
         engine.reclaim();
         true

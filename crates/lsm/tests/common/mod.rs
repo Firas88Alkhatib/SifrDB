@@ -414,6 +414,25 @@ pub struct Counts {
     pub headroom_flushes: u64,
     /// Expired values compactions and cleanups turned into tombstones.
     pub expired: u64,
+    /// Shadow-mode cleanups that ran to their end, and those of them that set the baseline (the others emptied their
+    /// bottom level).
+    pub shadow_ends: u64,
+    pub baselines: u64,
+    /// Checks of [`Db::check_baseline`] with flagged tables in the version (the under-count check ran), and with the
+    /// tables as a shadow-mode cleanup left them (the over-count check ran).
+    pub flag_checks: u64,
+    pub quiet_checks: u64,
+    /// Cleanups that resumed an abandoned shadow-mode pass ([`Db::begin_cleanup`]): begun, of them with a table
+    /// above the bottom level that came in after the pass first began, resumed ones that ran to their end (also
+    /// those that found nothing left), and of those the ends with such a later table (it must stay unflagged).
+    pub resumes: u64,
+    pub resumes_with_later: u64,
+    pub resumed_ends: u64,
+    pub resumed_ends_with_later: u64,
+    /// Checks of [`Db::check_baseline`] with flagged tables and entries moved under them since, and of those the
+    /// ones where a flagged table held a key of the bottom level (the bound was needed).
+    pub moved_checks: u64,
+    pub moved_hits: u64,
 }
 
 /// How a test database runs its engine.
@@ -527,6 +546,25 @@ pub struct Db {
     rng: Cell<u64>,
     /// Keys the rule let go since their last acknowledged write.
     pub dropped: RefCell<BTreeSet<Vec<u8>>>,
+    /// The ids of the tables above the bottom level when the last cleanup began (its `S`).
+    cleanup_upper: Vec<u64>,
+    /// The ids of every table when a shadow-mode cleanup ended with nothing left to count: while the tables are
+    /// these, no delete is new, whatever the time ([`check_baseline`](Self::check_baseline)).
+    quiet: Option<Vec<u64>>,
+    /// Where a shadow-mode cleanup abandoned partway stopped, with the tables above the bottom level and that level
+    /// as they were at the abandon: the kernel's rule for resuming one (`kv::lsm`, `Upper`).
+    resume: Option<(Upper, Vec<u8>)>,
+    /// The cleanup that runs (or ran last) resumed an abandoned one.
+    resumed: bool,
+}
+
+/// The ids of the tables above the deepest level holding tables, and that level.
+type Upper = (Vec<u64>, usize);
+
+/// A flush begun (its table id taken) and not yet written ([`Db::flush_begin`]).
+pub struct HeldFlush {
+    f: Flush,
+    frozen: Mem,
 }
 
 impl Drop for Db {
@@ -610,6 +648,10 @@ impl Db {
             refuse: 0,
             rng: Cell::new(7),
             dropped: RefCell::default(),
+            cleanup_upper: Vec::new(),
+            quiet: None,
+            resume: None,
+            resumed: false,
         }
     }
 
@@ -666,6 +708,10 @@ impl Db {
             refuse: 0,
             rng: Cell::new(7),
             dropped: RefCell::default(),
+            cleanup_upper: Vec::new(),
+            quiet: None,
+            resume: None,
+            resumed: false,
         })
     }
 
@@ -779,6 +825,19 @@ impl Db {
         } else {
             frozen.iter().collect()
         };
+        let plan = self.plan(&entries, min);
+        let r = self.flush_entries(plan, &entries);
+        if r.is_err() {
+            // Not flushed: the frozen memtable is still the data (a crash follows in these tests).
+            self.mem = frozen;
+            self.mem_min = min;
+            self.frozen.clear();
+        }
+        r
+    }
+
+    /// The plan of a flush of `entries`, whose first record's LSN is `min` (0: none).
+    fn plan(&mut self, entries: &[(&Vec<u8>, &Option<Val>)], min: u64) -> FlushPlan {
         let checkpoint = Checkpoint { position: self.wal.durable_position(), lsn: self.wal.durable_lsn() };
         let plan = FlushPlan {
             entries: entries.len() as u64,
@@ -790,14 +849,38 @@ impl Db {
             checkpoint,
         };
         self.flush_pages = self.flush_pages.max((plan.key_bytes + plan.value_bytes) / PAGE as u64 * 9 / 8 + 8);
-        let r = self.flush_entries(plan, &entries);
-        if r.is_err() {
-            // Not flushed: the frozen memtable is still the data (a crash follows in these tests).
-            self.mem = frozen;
-            self.mem_min = min;
-            self.frozen.clear();
-        }
-        r
+        plan
+    }
+
+    /// Begins a flush of the memtable and holds it: its table id is taken now, its table is written and committed by
+    /// [`flush_end`](Self::flush_end) (as a kernel flush that began before a compaction and commits after it). The
+    /// held entries are in no memtable and no table meanwhile: no reads until then. Room is the test's to leave.
+    pub fn flush_begin(&mut self) -> HeldFlush {
+        let frozen = std::mem::take(&mut self.mem);
+        let min = std::mem::replace(&mut self.mem_min, 0);
+        self.frozen = frozen.keys().cloned().collect();
+        let entries: Vec<(&Vec<u8>, &Option<Val>)> = frozen.iter().collect();
+        let plan = self.plan(&entries, min);
+        let f = self.engine.begin_flush(plan).expect("room for the held flush");
+        HeldFlush { f, frozen }
+    }
+
+    /// Writes and commits a held flush's table.
+    pub fn flush_end(&mut self, mut held: HeldFlush) -> Result<FlushDone, Dead> {
+        let entries: Vec<(&Vec<u8>, &Option<Val>)> = held.frozen.iter().collect();
+        let done = match self.build(&mut held.f, &entries) {
+            Ok(Some(done)) => done,
+            Ok(None) => panic!("no room for the held flush"),
+            Err(e) => {
+                held.f.abandon(&mut self.engine);
+                return Err(e);
+            }
+        };
+        self.frozen.clear();
+        self.wal.release(done.checkpoint.position).unwrap();
+        self.counts.flushes += 1;
+        self.counts.tables += u64::from(done.table.is_some());
+        Ok(done)
     }
 
     pub fn flush_entries(&mut self, plan: FlushPlan, entries: &[(&Vec<u8>, &Option<Val>)]) -> Result<FlushDone, Dead> {
@@ -859,7 +942,7 @@ impl Db {
             return Ok(());
         }
         // The fallback the kernel takes: a cleanup, one bottom table at a time (when deletes make it worth it).
-        if self.opts.compact && self.engine.cleanup_worth(0, self.now) && self.cleanup()?.is_some() {
+        if self.opts.compact && self.engine.cleanup_worth(self.now) && self.cleanup()?.is_some() {
             self.counts.forced += 1;
             return Ok(());
         }
@@ -1012,6 +1095,9 @@ impl Db {
                     if d.cleanup.is_some_and(|c| c.dropped) {
                         self.counts.cleanups_done += 1;
                     }
+                    if d.cleanup.is_some_and(|c| !c.merge) {
+                        self.shadow_ended(d.out_level);
+                    }
                     self.counts.compactions += 1;
                     self.counts.expired += d.stats.expired;
                     self.counts.into[d.out_level] += 1;
@@ -1063,12 +1149,12 @@ impl Db {
             // Only a cleanup gets here (`no_space_ok`).
             Ok(Progress::NoSpace) => {
                 self.counts.cleanups_no_room += 1;
-                c.abandon(&mut self.engine);
+                self.abandon(c);
             }
             Ok(Progress::Done(_)) => c.abandon(&mut self.engine),
             Ok(Progress::Stale) => {
                 self.counts.stale += 1;
-                c.abandon(&mut self.engine);
+                self.abandon(c);
             }
             Err(e) => {
                 c.abandon(&mut self.engine);
@@ -1076,6 +1162,34 @@ impl Db {
             }
         }
         Ok(())
+    }
+
+    /// Abandons `c` before its end, as the kernel does: a shadow-mode cleanup leaves its resume point with the
+    /// tables above the bottom level as they are now (those flushed while it ran included).
+    fn abandon(&mut self, c: Compaction) {
+        if c.cleanup().is_some() {
+            self.resume = c.cleanup_resume().and_then(|key| Some((self.upper()?, key)));
+        }
+        c.abandon(&mut self.engine);
+    }
+
+    /// Abandons the running compaction (if any) where it is; true if one ran. Not inside a write or a commit: it
+    /// goes on until none is pending (the kernel stops one between them; giving up a staged commit poisons the
+    /// manifest).
+    pub fn abandon_running(&mut self) -> Result<bool, Dead> {
+        while self.running.as_ref().is_some_and(|c| c.io(&self.engine).is_some()) {
+            self.step_running(1)?;
+        }
+        let Some(c) = self.running.take() else { return Ok(false) };
+        self.abandon(c);
+        Ok(true)
+    }
+
+    /// The tables above the deepest level holding tables, and that level (`None`: no level below L0 holds tables).
+    fn upper(&self) -> Option<Upper> {
+        let v = self.engine.version();
+        let bottom = v.bottom()?;
+        Some((v.tables().iter().filter(|t| usize::from(t.meta().level) < bottom).map(|t| t.id()).collect(), bottom))
     }
 
     /// Runs the running compaction (if any) to its end.
@@ -1114,14 +1228,35 @@ impl Db {
     }
 
     /// Starts a cleanup (after the running compaction; `None`: it does not apply). It runs alongside other ops,
-    /// advanced by [`step_running`](Self::step_running).
+    /// advanced by [`step_running`](Self::step_running). As in the kernel, it resumes a shadow-mode one abandoned
+    /// partway ([`abandon_running`](Self::abandon_running), or out of room) if the tables above the bottom level and
+    /// that level are what they were at the abandon.
     pub fn begin_cleanup(&mut self) -> Result<bool, Dead> {
         self.finish_running()?;
-        match self.engine.begin_cleanup(self.cleanup_keep.unwrap_or(self.flush_pages), None) {
+        let upper = self.upper();
+        let after = self.resume.take().filter(|(u, _)| Some(u) == upper.as_ref()).map(|(_, key)| key);
+        let (above, bottom) = upper.unwrap_or_default();
+        self.resumed = after.is_some();
+        // The tables that came in since the pass first began: in the resumed pass's snapshot, never to be flagged.
+        let later = above.iter().any(|id| !self.cleanup_upper.contains(id));
+        if after.is_none() {
+            self.cleanup_upper = above.clone();
+        }
+        match self.engine.begin_cleanup(self.cleanup_keep.unwrap_or(self.flush_pages), after.as_deref()) {
             Ok(Some(c)) => {
                 self.counts.cleanups += 1;
+                if after.is_some() {
+                    assert!(!c.cleanup().is_some_and(|p| p.merge), "a resumed cleanup in the merge mode");
+                    self.counts.resumes += 1;
+                    self.counts.resumes_with_later += u64::from(later);
+                }
                 self.running = Some(c);
                 Ok(true)
+            }
+            // A resumed pass that finds nothing left to do: that is its end.
+            Ok(None) if after.is_some() && !above.is_empty() => {
+                self.shadow_ended(bottom);
+                Ok(false)
             }
             Ok(None) => Ok(false),
             // No room to finish one: as full as it gets.
@@ -1141,12 +1276,115 @@ impl Db {
         }
         let Some(mut c) = self.running.take() else { unreachable!() };
         let r = self.drive_until_room(&mut c);
-        c.abandon(&mut self.engine);
-        match r? {
-            Some(Progress::Done(d)) => Ok(Some(d)),
-            None => Ok(None),
-            Some(p) => panic!("a cleanup alone ended {p:?}"),
+        match r {
+            Ok(Some(Progress::Done(d))) => {
+                c.abandon(&mut self.engine);
+                Ok(Some(d))
+            }
+            // Out of room: abandoned where it stopped.
+            Ok(None) => {
+                self.abandon(c);
+                Ok(None)
+            }
+            Ok(Some(p)) => panic!("a cleanup alone ended {p:?}"),
+            Err(e) => {
+                c.abandon(&mut self.engine);
+                Err(e)
+            }
         }
+    }
+
+    /// A shadow-mode cleanup into `out_level` just ran to its end (`compact` module docs, "Baseline"), checked
+    /// against what the harness knows: the tables above the bottom level when the pass began from its first range
+    /// are flagged and no others (not those that came in before a resume either: the ranges done by then never ran
+    /// against them), so the new deletes are exactly those of the tables that came in meanwhile, at any time; if
+    /// the pass emptied its bottom level, nothing is flagged.
+    fn shadow_ended(&mut self, out_level: usize) {
+        self.counts.shadow_ends += 1;
+        self.counts.resumed_ends += u64::from(self.resumed);
+        let v = self.engine.version();
+        let (baseline, credit) = self.engine.cleanup_baseline();
+        assert_eq!(self.engine.cleanup_moved(), 0, "entries count as moved right after a shadow-mode end");
+        if v.bottom() != Some(out_level) {
+            assert_eq!((baseline, credit), (None, 0), "a baseline over a bottom level that is gone");
+            assert!(v.tables().iter().all(|t| !t.is_cleaned()), "a flag without a baseline");
+            return;
+        }
+        self.counts.baselines += 1;
+        assert_eq!((baseline, credit), (Some(out_level), 0), "a shadow-mode end set no baseline");
+        let (mut later, mut tables) = (0, 0);
+        for t in v.tables().iter().filter(|t| usize::from(t.meta().level) < out_level) {
+            let ran = self.cleanup_upper.contains(&t.id());
+            assert_eq!(t.is_cleaned(), ran, "table {} (there when the pass first began: {ran})", t.id());
+            if !ran {
+                later += t.meta().tombstones + t.meta().expiring;
+                tables += 1;
+            }
+        }
+        self.counts.resumed_ends_with_later += u64::from(self.resumed && tables > 0);
+        assert_eq!(self.engine.cleanup_new(u64::MAX).0, later, "the new deletes right after a shadow-mode end");
+        if later == 0 {
+            self.quiet = Some(v.tables().iter().map(|t| t.id()).collect());
+        }
+    }
+
+    /// What the engine keeps about cleanups (`compact` module docs, "Baseline"), after any op:
+    /// - no over-count: while the tables are those a shadow-mode cleanup left with nothing to count, no delete is
+    ///   new, now or at any later time (their entries may expire: the pass already ran against them);
+    /// - no under-count: the keys of the baseline's bottom level that a flagged table also holds are at most the
+    ///   entries compactions moved into that level since the flags were set (a flag says the bottom copies its
+    ///   table shadowed are gone; what came in under it later counts again, up to that number): none while nothing
+    ///   moved;
+    /// - flags only above the baseline's level, which is the deepest one holding tables; none, no credit and
+    ///   nothing moved without a baseline; a credit of at most the unflagged tombstones.
+    pub fn check_baseline(&mut self) {
+        let v = self.engine.version();
+        let (baseline, credit) = self.engine.cleanup_baseline();
+        let ids: Vec<u64> = v.tables().iter().map(|t| t.id()).collect();
+        if self.quiet.as_ref() == Some(&ids) {
+            for now in [0, self.now, self.now + 1000, u64::MAX] {
+                assert_eq!(self.engine.cleanup_new(now).0, 0, "deletes a cleanup ran against count as new at {now}");
+            }
+            assert!(!self.engine.cleanup_worth(u64::MAX));
+            self.counts.quiet_checks += 1;
+        } else {
+            self.quiet = None;
+        }
+        let flagged: Vec<usize> = (0..ids.len()).filter(|&t| v.tables()[t].is_cleaned()).collect();
+        let moved = self.engine.cleanup_moved();
+        let Some(bottom) = baseline else {
+            assert!(flagged.is_empty(), "tables {flagged:?} are flagged without a baseline");
+            assert_eq!((credit, moved), (0, 0), "a credit or moved entries without a baseline");
+            return;
+        };
+        assert_eq!(v.bottom(), Some(bottom), "the baseline is not the deepest level holding tables");
+        let level = |t: usize| usize::from(v.tables()[t].meta().level);
+        assert!(flagged.iter().all(|&t| level(t) < bottom), "a flagged table at or below the baseline's level");
+        let unflagged: u64 = (0..ids.len())
+            .filter(|&t| level(t) < bottom && !flagged.contains(&t))
+            .map(|t| v.tables()[t].meta().tombstones)
+            .sum();
+        assert!(credit <= unflagged, "a credit of {credit} for {unflagged} unflagged tombstones");
+        if flagged.is_empty() {
+            return;
+        }
+        let entries = self.table_entries();
+        let at_bottom: BTreeSet<&[u8]> =
+            entries.iter().filter(|e| usize::from(e.1) == bottom).map(|e| e.2.as_slice()).collect();
+        let under: BTreeSet<&[u8]> = entries
+            .iter()
+            .filter(|e| flagged.contains(&e.0) && at_bottom.contains(e.2.as_slice()))
+            .map(|e| e.2.as_slice())
+            .collect();
+        assert!(
+            under.len() as u64 <= moved,
+            "flagged tables hold {} keys the bottom level still has, with {moved} entries moved under them: {:?}",
+            under.len(),
+            under.iter().take(4).map(|k| String::from_utf8_lossy(&k[..k.len().min(40)])).collect::<Vec<_>>()
+        );
+        self.counts.flag_checks += 1;
+        self.counts.moved_checks += u64::from(moved > 0);
+        self.counts.moved_hits += u64::from(!under.is_empty());
     }
 
     /// [`drive`](Self::drive) to the end; `None` if an output found no room and [`Opts::allow_full`] is set.

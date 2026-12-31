@@ -24,9 +24,9 @@ reads, recovery from manifest + WAL; 7.3b-ii) and the compaction and block cache
 8.1a), MSET, MSETNX (8.1b), MGET (8.1c), fair table reads (8.1d), resumable request parsing (8.1e) and FLUSHALL's
 durability fix (8.1f) and expiry in tables and in the store (`crates/sstable`, `crates/lsm`, `crates/kv`, ADR 0013; 8.2a)
 and the wall clock with a cached time per core (`kernel/src/time/wall.rs`, `crates/timeconv`; 8.2b-i), a table
-value's expiry in the kernel's reads (8.2b-ii) and expired entries dropped by flush and compaction (8.2b-iii) are
-done; next: roadmap 8.2b-iv (a cleanup's worth by expiry, its baseline keyed on table ids, a timer for a stuck
-compactor).
+value's expiry in the kernel's reads (8.2b-ii), expired entries dropped by flush and compaction (8.2b-iii) and a
+cleanup's worth by expiry with its baseline kept per table (`crates/lsm`, 8.2b-iv) are done; next: roadmap 8.2b-v
+(a timer for the compactor of a full core).
 Per-task details: [docs/history.md](docs/history.md).
 
 ## How we work

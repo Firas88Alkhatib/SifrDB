@@ -92,7 +92,7 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
     size bounds, expired entries dropped by compaction under the ADR's rule (given by the caller).
   - [x] **8.2a-ii Store** ([notes](history.md#82a-ii-expiry-in-the-store); host: `kv`): expiry in the value header, the `SetEx` and `Expire` records and their replay,
     expired keys absent to every command, expired entries dropped by flush.
-  - **8.2b Clock and kernel** (follow-ups for it in the 8.2a-i and 8.2a-ii notes), in four tasks:
+  - **8.2b Clock and kernel** (follow-ups for it in the 8.2a-i and 8.2a-ii notes), in five tasks:
     - [x] **8.2b-i Clock** ([notes](history.md#82b-i-clock)): the wall clock at boot (KVM's, else the RTC; logic in
       `crates/timeconv`), the cached time per core, read once per reactor pass, and the commands judging by it
       instead of a constant; E2E compares the guest's clock with the host's.
@@ -101,9 +101,11 @@ Notes of finished tasks (design, measurements, follow-ups) are in [history.md](h
       judged when the command runs.
     - [x] **8.2b-iii Drops** ([notes](history.md#82b-iii-drops)): flush and compaction drop expired entries under
       ADR 0013's rule (the commands' cached time, no entry in a memtable, no FLUSHALL waiting).
-    - [ ] **8.2b-iv Cleanup by expiry**: a cleanup's worth counts expired entries in the kernel, its baseline keyed
-      on table ids, and a timer for a compactor stuck on a full core (expiry makes a cleanup worthwhile by time
-      alone).
+    - [x] **8.2b-iv Cleanup by expiry** ([notes](history.md#82b-iv-cleanup-by-expiry)): a cleanup's worth counts
+      expired entries in the kernel, with its baseline kept per table (which tables a shadow-mode cleanup already
+      ran against) instead of as a count.
+    - [ ] **8.2b-v Compactor timer**: a timer for the compactor of a full core (expiry makes a cleanup worthwhile
+      by time alone), capped; design notes at the end of the 8.2b-iv notes.
 - [ ] **8.3 Expiry commands**: SET EX/PX/EXAT/PXAT/KEEPTTL/NX/XX/GET, SETEX/PSETEX, EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT,
   TTL/PTTL, PERSIST, GETEX; lazy expiry on read.
 - [ ] **8.4 Active expiry**: a background sweep per core, as Redis's active expire cycle.
